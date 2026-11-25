@@ -183,6 +183,11 @@ struct EventType
   double cost_miss{1.0};
   double cost_false{1.0};
   double theta_high{0.8};      // 我們加的（L5，2026-11-23）：dispatch.theta_high，信心 ≥ 它派完整範本、θ_low～它派 1 隻確認
+  // 我們加的（2026-11-25，照伯宇 event_bridge 與〈CBBA 指派、釋放與事件狀態確認設計〉）：
+  std::optional<double> theta_low;   // dispatch.theta_low：有寫就用它；沒寫才用 cost 算 false/(miss+false)
+  bool auto_promote{false};          // dispatch.auto_promote：中信心派出後信心升到 theta_high，true 加派完整範本、false 只通知值班
+  std::string resolution_mode{"operator_review"};   // resolution.mode：必要角色都完成後 operator_review（等值班判斷）／auto（自動結案）
+  double review_timeout_s{300.0};    // resolution.review_timeout_s：AWAITING_REVIEW 超過這麼久沒判斷就再提醒值班（不自動結案）
   std::string locate;          // projection、asset、zone
   std::string default_rule;    // event_rules.yaml 的範本
   int priority{3};             // P0～P3
@@ -272,6 +277,8 @@ struct Zone
   std::string name;
   std::string floor;
   bool restricted{false};      // 人員禁入（入侵判定，event_types 的 trigger.zone_attr）
+  // restricted 生效的時段（2026-11-25，照伯宇 8F 的 zones.geojson）：always／off_hours（下班時間）／on_hours
+  std::string restricted_hours{"always"};
   bool high_voltage{false};
   std::vector<std::string> no_entry;     // 哪些平台不能進（uav = 禁飛）
   std::optional<double> cruise_altitude_m;

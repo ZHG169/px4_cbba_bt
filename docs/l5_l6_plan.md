@@ -212,6 +212,40 @@ C 批的內容（照上面）：閘道發布角色進度 → event_manager 聚�
 `EscalatedWithoutFallbackRecoversAndThrottlesNotices`、`OperatorConfirmsReal`（20 項）；節點腳本 `swarm_events/test/watch_iface.sh`（W1～W4 轉換器、K1 遮罩）。itest group 的影響：事件 RESOLVED 時會取消
 還開著的 optional 角色（場景一火警的空中角色在地面角色做完後被取消，`finish_role` 多等 10 s 找不到持有者）。
 
+## 4.6 和伯宇的規則逐條對齊、事件狀態確認（2026-11-25；階段一測過：單元、`incident_iface.sh`、`watch_iface.sh`、`expand_iface.sh`、`reg_load.sh`、itest `20261125_153438_group` 31／31）
+
+依據：分析伯宇 bt_ws 快照（`docs/reference/bt_ws_2026-11-20_6273c0a`）的 `EVENT_BRIDGE.md` 逐條對照（16 點），使用者 11/25 的決定，
+以及使用者給的〈CBBA 指派、釋放與事件狀態確認設計〉PDF。分兩階段：階段一只動 event_manager、註冊表、展開器、場域；
+階段二（第 11 點，釋放原因）跨介面、協定、cbba_node、閘道，還沒做。
+
+| 點 | 決定 | 做法（階段一） |
+|---|---|---|
+| 6 | 判真只在 ON_SITE（PDF 第 4 節） | `confirmReal` 改窄；服務的錯誤訊息跟著改 |
+| 7 | 升級後只在**正式指派**時恢復並通知值班（PDF 第 4 節）；終態不恢復 | 所有「只通知值班」的升級都能恢復；節點的 `roleOf` 把 PENDING 當 PLANNED（只有 RESERVED／ACTIVE 算接手）；R2 到不了（任務已取消）、降級子事件還開著的不恢復 |
+| 8 | 展開器給 `go_to.location`、`standoff_m` 與 `inspect.location`；BT 在任務指派後用狗的實際位置算最終站點，Nav2 再確認可達 | `stepsJson` 沒寫 location 的 inspect 填看的目標（設備的位置，其他是事件位置）；itest 的假身體照 `standoff_m` 站開（收到任務時自己的位置連到目標）。**伯宇的 BT**：有 location 時也套用 `standoff_m` |
+| 9 | 門檻照伯宇：火、煙 0.7／0.2，其他 0.8／0.4 | `event_types.yaml` 的 `dispatch.theta_low`（有寫就用，沒寫才用 cost 算） |
+| 10 | 每種事件 `dispatch.auto_promote`（預設 false）；火、煙 true，入侵、遺留物、熱異常 false | false：信心升到 θ_high 時維持確認任務、只通知值班一次（`promote_notified`） |
+| 11 | 依釋放原因聚合；ON_SITE 要確認仍在現場（PDF 第 1～3、5 節） | **階段二**：`release_reason`（PREEMPTED、MANUAL_TAKEOVER、EMERGENCY_STOP、LOST_COMMUNICATION、BATTERY_LOW、REVISION_CHANGED、TASK_CANCELLED、UNKNOWN）由 cbba_node 用新封包 TASK_RELEASE（種類 16，協定 5 不用升版）送閘道；參數 `presence.onsite_radius_m` 5、`state_timeout_s` 1.5、`release_grace.manual_takeover_max_s` 60、`lost_communication_s` 10、`unknown_reason_s` 5 |
+| 12 | L2 只在 swarm_events 算 | 不用改（伯宇的 `watch_core` 留給畫面） |
+| 13 | L2 參數照伯宇 | 火、煙：θ_on 3.0、θ_off 1.0、至少 5 s、λ 0.8；火的關聯 3 m／5 s（人原本就一樣） |
+| 14 | 禁入時段寫在區域上 | `zones.geojson` 的 `restricted_hours`（always／off_hours／on_hours，預設 always）；yard 的 restricted 區域是 off_hours，`perimeter_intrusion` 的 `time_rule` 改 always（行為和原本一樣） |
+| 15 | 不認得的事件種類照 2-1b（開放事件、要核准） | 不用改 |
+| 16 | 加入「請看照片判斷」 | 每種事件 `resolution.mode`：operator_review（預設；火、煙、入侵、熱異常、遺留物）→ 必要角色都完成進 **AWAITING_REVIEW**：停止派新任務（目標移動不重新展開）、保留回報與照片、通知值班；值班「確認完成」RESOLVED、「未發現／誤報」FALSE_ALARM（照樣冷卻）、「重新派遣」（`ResolveIncident` 的 `VERDICT_REDISPATCH`，swarm_interfaces 2.14.0）；不過期，`review_timeout_s`（300）沒判斷就再提醒（不自動結案）。auto：直接 RESOLVED（例行巡檢、測試任務；告警風暴的區域巡查一律 auto） |
+
+重新派遣：原本的角色任務都結束了（閘道不會對已結束的任務改版），所以照同一個範本派**子事件** `<id>-rdN`（新的任務組），原本的事件回到
+DISPATCHED、之後的偵測交給子事件；子事件完成也等值班判斷，判定後原本的事件跟著結案。原本的事件先被判定時，還開著的子事件一起結案
+（`finish` 往下傳，降級子事件也一樣）。
+
+順便修的：一個偵測器發多種 label（`fire_smoke_yolo`：fire、smoke）時，只交給名稱或對象類別和 label 相同的事件類型（原本 smoke 的偵測也會開一個 fire 事件）。
+
+測試（使用者 11/25 跑過，全過）：
+- 單元：`test_incident_manager` 改了舊的（火要連續 5 s、完成後 AWAITING_REVIEW、判真只在 ON_SITE、入侵不自動加派），加
+  `AwaitingReviewWaitsForOperator`、`OperatorRedispatchesFromReview`、`AutoResolutionSkipsReview`、`ThetaLowAndAutoPromoteFromRegistry`、
+  `RestrictedHoursComeFromTheZone`；`test_expander` 加 `InspectLooksAtTheTargetNotTheStandPoint`；`test_registry` 加 `EventPolicyAndZoneHours`、
+  `ObjectAndEventErrors` 多 3 條
+- 節點：`incident_iface.sh`（N1 火 13 筆、N3 改成 AWAITING_REVIEW → 值班確認完成 → RESOLVED）、`watch_iface.sh`（W1 30 拍）
+- itest group：`review_and_resolve`（測試當值班按確認完成）取代等 RESOLVED；火的偵測串流 2～3 s → 6 s
+
 ## 5. 先不做（之後再說）
 
 - L1 偵測器（人員、煙霧、熱像、遺留物）、L4 的 VLM 模型與信心校準：要有影像、模型、GPU；照 2-1，感知用離線評估集另外驗證。

@@ -49,6 +49,18 @@ Action action(Action::Kind kind, const EventRecord & rec, const std::string & ru
   return a;
 }
 
+// auto_promote false（2026-11-25）：中信心先派的確認任務，信心升到 theta_high 時不加派，只通知值班一次
+void promoteNotice(EventRecord & rec, const swarm_cbba::EventType & et, double /*now*/, std::vector<Action> & out)
+{
+  const double p = sigmoid(rec.s);
+  if (rec.promote_notified || rec.rule.empty() || rec.rule == et.default_rule || p < et.theta_high) {
+    return;
+  }
+  rec.promote_notified = true;
+  out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + "（" + rec.event_type + "）信心升到 " + fmt(p) +
+    "（θ_high " + fmt(et.theta_high) + "），這種事件不自動加派（auto_promote false）：維持確認任務，請值班判斷是否加派"));
+}
+
 }  // namespace
 
 const char * stateName(EventState state)
@@ -68,13 +80,14 @@ const char * stateName(EventState state)
     case EventState::ESCALATED: return "ESCALATED";
     case EventState::MERGED: return "MERGED";
     case EventState::EXPIRED: return "EXPIRED";
+    case EventState::AWAITING_REVIEW: return "AWAITING_REVIEW";
   }
   return "?";
 }
 
 std::optional<EventState> stateFromName(const std::string & name)
 {
-  for (int i = 0; i <= static_cast<int>(EventState::EXPIRED); ++i) {
+  for (int i = 0; i <= static_cast<int>(EventState::AWAITING_REVIEW); ++i) {
     const auto s = static_cast<EventState>(i);
     if (name == stateName(s)) {
       return s;
@@ -167,6 +180,9 @@ const swarm_cbba::EventType * IncidentManager::typeOf(const EventRecord & rec) c
 
 double IncidentManager::thetaLow(const swarm_cbba::EventType & et) const
 {
+  if (et.theta_low) {
+    return *et.theta_low;   // dispatch.theta_low（2026-11-25，照伯宇的門檻）
+  }
   return et.has_cost ? et.cost_false / (et.cost_false + et.cost_miss) : 0.5;
 }
 
@@ -176,10 +192,15 @@ bool IncidentManager::triggered(const swarm_cbba::EventType & et, const Detectio
     if (!det.position_valid) {
       return false;
     }
+    const int h = config_.hour_of(now);
+    const bool on_hours = h >= config_.on_hours_start && h < config_.on_hours_end;
     bool ok = false;
     for (const auto & z : site_.zones) {
+      // restricted 只在區域自己的時段生效（restricted_hours，2026-11-25 照伯宇 8F：電梯廳 off_hours、西走廊 always）
+      const bool restricted_now = z.restricted && (z.restricted_hours == "always" ||
+        (z.restricted_hours == "off_hours" && !on_hours) || (z.restricted_hours == "on_hours" && on_hours));
       if (z.contains(det.x, det.y) &&
-        ((et.zone_attr == "restricted" && z.restricted) || (et.zone_attr == "high_voltage" && z.high_voltage)))
+        ((et.zone_attr == "restricted" && restricted_now) || (et.zone_attr == "high_voltage" && z.high_voltage)))
       {
         ok = true;
       }
@@ -323,13 +344,64 @@ void IncidentManager::finish(EventRecord & rec, EventState state, const std::str
       finish(it->second, state, "合併的區域巡查 " + rec.event_id + " " + stateName(state), now, out);
     }
   }
-  // fallback 子事件結案 → 原本的事件跟著結案
+  // 原本的事件結案 → 還開著的子事件（降級、重新派遣）一起結案
+  for (const auto & id : rec.children) {
+    const auto it = events_.find(id);
+    if (it != events_.end() && !isTerminal(it->second.state)) {
+      finish(it->second, state, "原本的事件 " + rec.event_id + " " + stateName(state), now, out);
+    }
+  }
+  // 子事件結案 → 原本的事件跟著結案
   if (!rec.parent.empty()) {
     const auto it = events_.find(rec.parent);
     if (it != events_.end() && !isTerminal(it->second.state)) {
       finish(it->second, state, "降級的 " + rec.event_id + " " + stateName(state), now, out);
     }
   }
+}
+
+void IncidentManager::complete(EventRecord & rec, double now, std::vector<Action> & out)
+{
+  const auto * et = typeOf(rec);
+  // 告警風暴合併出來的區域巡查是例行作業：一律自動結案
+  if (rec.storm || et == nullptr || et->resolution_mode == "auto") {
+    finish(rec, EventState::RESOLVED, "必要角色都完成", now, out);
+    return;
+  }
+  // operator_review：任務完成不等於事件解決，停止派新任務、保留回報與照片，等值班判斷
+  rec.review_t = now;
+  setState(rec, EventState::AWAITING_REVIEW, "必要角色都完成，等值班看回報與照片判斷", now);
+  std::string text = rec.event_id + "（" + rec.event_type + "）任務完成，請看回報與照片判斷：確認完成／未發現（誤報）／重新派遣";
+  if (!rec.evidence.snapshot_uri.empty()) {
+    text += "；偵測照片 " + rec.evidence.snapshot_uri;
+  }
+  out.push_back(action(Action::Kind::NOTIFY, rec, "", text));
+}
+
+EventRecord & IncidentManager::spawnChild(EventRecord & parent, const std::string & suffix, const std::string & rule,
+  double now, std::vector<Action> & out)
+{
+  EventRecord child;
+  child.event_id = parent.event_id + suffix;
+  child.event_type = parent.event_type;
+  child.first_t = now;
+  child.s_t = now;
+  child.last_t = now;
+  child.decided_t = now;
+  child.x = parent.x;
+  child.y = parent.y;
+  child.z = parent.z;
+  child.zone = parent.zone;
+  child.track_id = parent.track_id;
+  child.radius_m = parent.radius_m;
+  child.confidence = parent.confidence;
+  child.evidence = parent.evidence;
+  child.parent = parent.event_id;
+  parent.children.push_back(child.event_id);
+  EventRecord & c = events_.emplace(child.event_id, child).first->second;
+  log_.push_back(fmt(now, 3) + " " + c.event_id + " 子事件（" + parent.event_id + "）");
+  dispatch(c, rule, now, out);
+  return c;
 }
 
 Cooldown * IncidentManager::coolingDown(const std::string & event_type, double x, double y, double now)
@@ -344,15 +416,22 @@ Cooldown * IncidentManager::coolingDown(const std::string & event_type, double x
 
 void IncidentManager::aggregate(EventRecord & rec, const std::string & role, double now, std::vector<Action> & out)
 {
-  // R4：只通知值班的升級之後有載具接手 → 回到 DISPATCHED
-  if (rec.state == EventState::ESCALATED && rec.escalated_recoverable) {
+  // R4（2026-11-25 照〈事件狀態確認設計〉第 4 節）：升級之後有角色正式指派（閘道 assignments 的 RESERVED／ACTIVE，
+  // 節點只把它們報成 ASSIGNED 以上；只有出價、回到 AUTO 都不算）→ 回到 DISPATCHED 並通知值班。
+  // 不恢復：R2 到不了（任務已取消）、降級子事件還在處理（避免兩組同時做）
+  bool child_open = false;
+  for (const auto & id : rec.children) {
+    const auto c = events_.find(id);
+    child_open = child_open || (c != events_.end() && !isTerminal(c->second.state));
+  }
+  if (rec.state == EventState::ESCALATED && rec.escalated_recoverable && !child_open) {
     for (const auto & [name, st] : rec.roles) {
       if (st.state == RoleState::ASSIGNED || st.state == RoleState::ACTIVE || st.state == RoleState::ARRIVED ||
         st.state == RoleState::EXECUTING)
       {
         rec.escalated_recoverable = false;
         setState(rec, EventState::DISPATCHED, "升級後有載具接手（角色 " + name + "）", now);
-        out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 升級後有載具接手（角色 " + name + "）"));
+        out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 升級後已有載具正式接手（角色 " + name + "）"));
         break;
       }
     }
@@ -455,6 +534,11 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
     {
       continue;
     }
+    // 一個偵測器發多種 label（fire_smoke_yolo：fire、smoke）：只交給名稱或對象類別和 label 相同的事件類型
+    // （2026-11-25 修：原本 smoke 的偵測也會開一個 fire 事件）
+    if (detector->labels.size() > 1 && et.name != det.label && et.object_class != det.label) {
+      continue;
+    }
     // ---- L3 關聯 ----
     EventRecord * rec = nullptr;
     for (auto & [id, r] : events_) {
@@ -531,11 +615,28 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
       case EventState::DISPATCHED:
       case EventState::ON_SITE:
       case EventState::EXECUTING:
+        // 值班重新派遣過的：任務在子事件，位置的更新交給它（原本事件的角色任務都結束了）
+        for (const auto & cid : rec->children) {
+          const auto c = events_.find(cid);
+          if (c != events_.end() && !isTerminal(c->second.state)) {
+            c->second.x = rec->x;
+            c->second.y = rec->y;
+            c->second.z = rec->z;
+            c->second.zone = rec->zone;
+            c->second.s = rec->s;
+            rec = &c->second;
+            break;
+          }
+        }
+        if (!isDispatched(rec->state)) {
+          break;
+        }
         if (std::hypot(rec->x - rec->dispatched_x, rec->y - rec->dispatched_y) > config_.retarget_m) {
-          // 中信心派的確認任務：證據夠了直接升級成完整範本；否則照新位置重新展開
-          if (rec->rule != et.default_rule && sigmoid(rec->s) >= et.theta_high) {
+          // 中信心派的確認任務：證據夠了而且 auto_promote 直接升級成完整範本；否則照新位置重新展開
+          if (rec->rule != et.default_rule && sigmoid(rec->s) >= et.theta_high && et.auto_promote) {
             decide(*rec, et, sigmoid(rec->s), now, out);
           } else {
+            promoteNotice(*rec, et, now, out);
             rec->plan_version = static_cast<std::uint16_t>(rec->plan_version + 1);
             rec->dispatched_x = rec->x;
             rec->dispatched_y = rec->y;
@@ -544,7 +645,11 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
             out.push_back(action(Action::Kind::REPLAN, *rec, rec->rule));
           }
         } else if (rec->rule != et.default_rule && sigmoid(rec->s) >= et.theta_high) {
-          decide(*rec, et, sigmoid(rec->s), now, out);
+          if (et.auto_promote) {
+            decide(*rec, et, sigmoid(rec->s), now, out);
+          } else {
+            promoteNotice(*rec, et, now, out);
+          }
         }
         break;
       case EventState::ESCALATED:
@@ -652,6 +757,9 @@ std::vector<Action> IncidentManager::onRoleState(const std::string & event_id, c
     return out;
   }
   EventRecord & rec = it->second;
+  if (rec.state == EventState::AWAITING_REVIEW) {
+    return out;   // 任務都完成了，等值班判斷：晚到的角色狀態不改事件
+  }
   RoleStatus & rs = rec.roles[role];
   rs.state = state;
   if (state == RoleState::FAILED) {
@@ -689,7 +797,7 @@ std::vector<Action> IncidentManager::onRoleState(const std::string & event_id, c
     all_done = all_done && st.state == RoleState::DONE;
   }
   if (any_mandatory && all_done) {
-    finish(rec, EventState::RESOLVED, "必要角色都完成", now, out);
+    complete(rec, now, out);
   }
   return out;
 }
@@ -703,6 +811,9 @@ std::vector<Action> IncidentManager::onEscalate(const std::string & event_id, co
     return out;
   }
   EventRecord & rec = it->second;
+  if (rec.state == EventState::AWAITING_REVIEW) {
+    return out;   // 任務都完成了：晚到的孤兒、fallback 通知不升級
+  }
   if (rec.state == EventState::ESCALATED && config_.max_unreachable > 0 && rec.unreachable >= config_.max_unreachable) {
     return out;   // R2 已經升級、取消、不再派：之後閘道的孤兒、fallback 通知不再派降級子事件
   }
@@ -718,28 +829,10 @@ std::vector<Action> IncidentManager::onEscalate(const std::string & event_id, co
     out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 升級，請值班處理：" + reason));
     return out;
   }
-  rec.escalated_recoverable = false;
-  // 降級：派 fallback 範本的子事件（新的 event_id，閘道當成新的事件）
-  EventRecord child;
-  child.event_id = rec.event_id + "-fb" + std::to_string(rec.children.size() + 1);
-  child.event_type = rec.event_type;
-  child.first_t = now;
-  child.s_t = now;
-  child.last_t = now;
-  child.decided_t = now;
-  child.x = rec.x;
-  child.y = rec.y;
-  child.z = rec.z;
-  child.zone = rec.zone;
-  child.track_id = rec.track_id;
-  child.radius_m = rec.radius_m;
-  child.confidence = rec.confidence;
-  child.parent = rec.event_id;
-  rec.children.push_back(child.event_id);
+  // 降級：派 fallback 範本的子事件（新的 event_id，閘道當成新的事件）。子事件結束前原本的事件不會因正式指派恢復
+  rec.escalated_recoverable = true;
   out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 升級（" + reason + "），降級派 " + fb));
-  EventRecord & c = events_.emplace(child.event_id, child).first->second;
-  log_.push_back(fmt(now, 3) + " " + c.event_id + " 降級子事件（" + rec.event_id + "）");
-  dispatch(c, fb, now, out);
+  spawnChild(rec, "-fb" + std::to_string(rec.children.size() + 1), fb, now, out);
   return out;
 }
 
@@ -760,7 +853,8 @@ std::vector<Action> IncidentManager::confirmReal(const std::string & event_id, c
 {
   std::vector<Action> out;
   auto it = events_.find(event_id);
-  if (it == events_.end() || !isDispatched(it->second.state)) {
+  // 只有 ON_SITE（2026-11-25，〈事件狀態確認設計〉第 4 節）：DISPATCHED 還沒到場、沒有現場依據；EXECUTING 已經在處置
+  if (it == events_.end() || it->second.state != EventState::ON_SITE) {
     return out;
   }
   EventRecord & rec = it->second;
@@ -774,6 +868,22 @@ std::vector<Action> IncidentManager::confirmReal(const std::string & event_id, c
     return out;
   }
   out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 值班 " + who + " 判定為真，留在現場處理"));
+  return out;
+}
+
+std::vector<Action> IncidentManager::redispatch(const std::string & event_id, const std::string & who, double now)
+{
+  std::vector<Action> out;
+  auto it = events_.find(event_id);
+  if (it == events_.end() || it->second.state != EventState::AWAITING_REVIEW || it->second.rule.empty()) {
+    return out;
+  }
+  EventRecord & rec = it->second;
+  rec.redispatches += 1;
+  // 原本的角色任務都結束了（閘道不會對已結束的任務改版）：派一個新的子事件，原本的事件跟著它
+  setState(rec, EventState::DISPATCHED, "值班 " + who + " 重新派遣", now);
+  out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 值班 " + who + " 重新派遣（" + rec.rule + "）"));
+  spawnChild(rec, "-rd" + std::to_string(rec.redispatches), rec.rule, now, out);
   return out;
 }
 
@@ -806,6 +916,15 @@ std::vector<Action> IncidentManager::step(double now)
         rec.vlm_pending = false;
         log_.push_back(fmt(now, 3) + " " + rec.event_id + " VLM 逾時，用 L2 的信心決定");
         decide(rec, *et, sigmoid(rec.s), now, out);
+      }
+      continue;
+    }
+    if (rec.state == EventState::AWAITING_REVIEW) {
+      // 等值班判斷：不過期、不自動結案；review_timeout_s 沒判斷就再提醒
+      if (now - rec.review_t >= et->review_timeout_s) {
+        rec.review_t = now;
+        out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + "（" + rec.event_type + "）等值班判斷已超過 " +
+          fmt(et->review_timeout_s, 0) + " s：請確認完成／未發現（誤報）／重新派遣"));
       }
       continue;
     }
@@ -850,6 +969,9 @@ std::string IncidentManager::save() const
     e << YAML::Key << "unreachable" << YAML::Value << r.unreachable;
     e << YAML::Key << "escalated_recoverable" << YAML::Value << r.escalated_recoverable;
     e << YAML::Key << "verified_real" << YAML::Value << r.verified_real;
+    e << YAML::Key << "promote_notified" << YAML::Value << r.promote_notified;
+    e << YAML::Key << "review_t" << YAML::Value << r.review_t;
+    e << YAML::Key << "redispatches" << YAML::Value << r.redispatches;
     e << YAML::Key << "roles" << YAML::Value << YAML::BeginMap;
     for (const auto & [name, st] : r.roles) {
       e << YAML::Key << name << YAML::Value << YAML::Flow << YAML::BeginSeq << st.optional
@@ -919,6 +1041,9 @@ void IncidentManager::load(const std::string & yaml)
     r.unreachable = n["unreachable"] ? n["unreachable"].as<int>() : 0;
     r.escalated_recoverable = n["escalated_recoverable"] && n["escalated_recoverable"].as<bool>();
     r.verified_real = n["verified_real"] && n["verified_real"].as<bool>();
+    r.promote_notified = n["promote_notified"] && n["promote_notified"].as<bool>();   // 2026-11-25 加的欄位
+    r.review_t = n["review_t"] ? n["review_t"].as<double>() : 0.0;
+    r.redispatches = n["redispatches"] ? n["redispatches"].as<int>() : 0;
     if (const auto ev = n["evidence"]; ev && ev.size() == 4) {
       r.evidence.snapshot_uri = ev[0].as<std::string>();
       r.evidence.clip_uri = ev[1].as<std::string>();

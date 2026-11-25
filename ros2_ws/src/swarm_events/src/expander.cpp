@@ -105,9 +105,17 @@ std::string toJson(const YAML::Node & node, const Subst & subst)
   return "null";
 }
 
-// 一個角色的 steps → JSON 陣列。wait_for 的角色名稱換成 role_index；fill = true 時沒寫 location 的 go_to 填觀察點
+// 看的目標（inspect.location）：設備的位置，其他是事件位置（觀察點可能是 poi、設備觀察姿態、禁區外的安全點、偏移）
+struct LookAt
+{
+  double x{0.0}, y{0.0}, z{0.0};
+};
+
+// 一個角色的 steps → JSON 陣列。wait_for 的角色名稱換成 role_index；fill = true 時沒寫 location 的 go_to 填觀察點、
+// 沒寫 location 的 inspect 填看的目標（2026-11-25：展開器給 go_to.location、standoff_m 與 inspect.location，
+// 最終站點由 BT 用載具的實際位置算，Nav2 再確認可達）
 std::string stepsJson(const RoleRule & r, const Rule & rule, const Subst & subst, bool fill, double x, double y,
-  double z, std::vector<std::string> * actions, std::set<int> * waits)
+  double z, const LookAt & look, std::vector<std::string> * actions, std::set<int> * waits)
 {
   std::string out = "[";
   for (std::size_t i = 0; i < r.steps.size(); ++i) {
@@ -145,6 +153,9 @@ std::string stepsJson(const RoleRule & r, const Rule & rule, const Subst & subst
     }
     if (fill && action == "go_to" && !has_location) {
       s += ",\"location\":{\"x\":" + fmt2(x) + ",\"y\":" + fmt2(y) + ",\"z\":" + fmt2(z) + "}";
+    }
+    if (fill && action == "inspect" && !has_location) {
+      s += ",\"location\":{\"x\":" + fmt2(look.x) + ",\"y\":" + fmt2(look.y) + ",\"z\":" + fmt2(look.z) + "}";
     }
     s += "}";
     if (actions != nullptr && !action.empty()) {
@@ -341,6 +352,7 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     double x = incident.x + r.offset[0];
     double y = incident.y + r.offset[1];
     double z = incident.z;
+    LookAt look{incident.x, incident.y, incident.z};
     p.location_source = "incident";
     const std::string kind = r.location.kind;
     const std::string value = subst.apply(r.location.value);
@@ -373,6 +385,7 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
       x = dev->x;
       y = dev->y;
       z = dev->z;
+      look = LookAt{dev->x, dev->y, dev->z};
       if (r.platform == "quadruped" && dev->obs_quadruped) {
         x = (*dev->obs_quadruped)[0];
         y = (*dev->obs_quadruped)[1];
@@ -426,7 +439,7 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     // ---- 3 steps ----
     std::vector<std::string> actions;
     std::set<int> waits;
-    p.spec = roleSpec(*rule, r, stepsJson(r, *rule, subst, true, x, y, z, &actions, &waits));
+    p.spec = roleSpec(*rule, r, stepsJson(r, *rule, subst, true, x, y, z, look, &actions, &waits));
     for (const auto & [a, b] : rule->precedence) {
       if (b == r.role) {
         waits.insert(rule->roleIndex(a));

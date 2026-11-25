@@ -15,7 +15,15 @@
 #   vlm            VLM 驗證：prompt_id、samples（取幾張）、timeout_s；沒寫 = 不用 VLM
 #   cost           漏報（miss）與誤報（false）的相對代價，決定派遣門檻 θ_low：事件機率 ≥ false / (miss + false) 才派
 #   dispatch       （我們加的，L5）theta_high：信心 ≥ 它派完整範本；θ_low ≤ 信心 < 它只派 1 隻確認（範本的 fallback_template）；
-#                  再低只記錄。沒寫 = 0.8
+#                  再低只記錄。沒寫 = 0.8。
+#                  theta_low（2026-11-25）：有寫就用它當 θ_low，沒寫才用 cost 算。門檻照伯宇 event_bridge：火、煙 0.7／0.2，其他 0.8／0.4
+#                  auto_promote（2026-11-25，預設 false）：中信心先派 1 隻確認之後信心升到 theta_high，true 加派完整範本；
+#                  false 維持原本的確認任務、只通知值班
+#   resolution     （我們加的，2026-11-25）必要角色都完成之後：mode operator_review（預設：進 AWAITING_REVIEW，停止派新任務、
+#                  保留回報與照片、通知值班，由值班確認完成／未發現（誤報）／重新派遣）或 auto（自動結案 RESOLVED）；
+#                  review_timeout_s（預設 300）：AWAITING_REVIEW 這麼久沒判斷就再提醒值班一次（不會自動結案）。
+#                  安全事件（火、煙、入侵、熱異常、遺留物）用 operator_review；例行巡檢、區域巡查、測試任務用 auto
+#                  （告警風暴合併出來的區域巡查一律 auto）
 #   locate         事件位置怎麼來：projection（攝影機投影）／asset（設備清單）／zone（區域）
 #   default_rule   預設範本（event_rules.yaml 的名稱）；open 事件沒有
 #   priority       P0～P3（P0 最高）；展開的任務照這個（CBBA 的搶占、失聯接手看它）
@@ -49,11 +57,14 @@ event_types:
     id: 1
     category: template
     detectors: [person_yolo_v1, vms_line_crossing]
-    trigger: {zone_attr: restricted, time_rule: off_hours}
-    accumulate: {lambda: 0.8, theta_on: 3.0, theta_off: 1.0, min_duration_s: 1.5}
+    # 時段改由區域決定（zones.geojson 的 restricted_hours，2026-11-25 照伯宇 8F：每一區 always／off_hours）
+    trigger: {zone_attr: restricted, time_rule: always}
+    accumulate: {lambda: 0.8, theta_on: 3.0, theta_off: 1.0, min_duration_s: 1.5}   # 和伯宇 watch_core 的人一樣
     associate: {dt_s: 5, r_m: 3}
     vlm: {prompt_id: intrusion_v2, samples: 2, timeout_s: 5}
-    cost: {miss: 10, false: 1}          # 決定派遣門檻
+    cost: {miss: 10, false: 1}
+    dispatch: {theta_high: 0.8, theta_low: 0.4, auto_promote: false}   # 避免人員誤偵測造成整隊出動
+    resolution: {mode: operator_review, review_timeout_s: 300}
     locate: projection                  # projection / asset / zone
     default_rule: perimeter_intrusion   # 對應 event_rules.yaml
     priority: P0
@@ -76,9 +87,12 @@ event_types:
     category: template
     detectors: [apriltag_fire, fire_smoke_yolo]
     trigger: {zone_attr: any, time_rule: always}
-    accumulate: {lambda: 0.8, theta_on: 2.0, theta_off: 0.5, min_duration_s: 1.0}   # apriltag 0.85（logit 1.73）連續 2 筆約 3.1
-    associate: {dt_s: 5, r_m: 2}
+    # 照伯宇 watch_core（2026-11-25）：火、煙 θ_on 3.0、θ_off 1.0、至少 5 s；apriltag 0.85（logit 1.73）2 Hz 約 2 筆就過 3.0，要連續 5 s
+    accumulate: {lambda: 0.8, theta_on: 3.0, theta_off: 1.0, min_duration_s: 5.0}
+    associate: {dt_s: 5, r_m: 3}
     cost: {miss: 20, false: 1}
+    dispatch: {theta_high: 0.7, theta_low: 0.2, auto_promote: true}    # 漏報代價高：信心升高立即完整派遣
+    resolution: {mode: operator_review, review_timeout_s: 300}
     locate: projection
     default_rule: fire_response
     priority: P0
@@ -91,10 +105,12 @@ event_types:
     category: template
     detectors: [fire_smoke_yolo]
     trigger: {zone_attr: any, time_rule: always}
-    accumulate: {lambda: 0.8, theta_on: 3.0, theta_off: 1.0, min_duration_s: 3.0}
+    accumulate: {lambda: 0.8, theta_on: 3.0, theta_off: 1.0, min_duration_s: 5.0}   # 照伯宇 watch_core（2026-11-25）
     associate: {dt_s: 5, r_m: 3}
     vlm: {prompt_id: smoke_check_v1, samples: 2, timeout_s: 5}
     cost: {miss: 10, false: 1}
+    dispatch: {theta_high: 0.7, theta_low: 0.2, auto_promote: true}    # 可能快速擴散，不等值班加派
+    resolution: {mode: operator_review, review_timeout_s: 300}
     locate: zone
     default_rule: smoke_check
     priority: P0
@@ -110,6 +126,8 @@ event_types:
     accumulate: {lambda: 0.9, theta_on: 3.0, theta_off: 1.0, min_duration_s: 5.0}
     associate: {dt_s: 10, r_m: 2}
     cost: {miss: 5, false: 1}
+    dispatch: {theta_high: 0.8, theta_low: 0.4, auto_promote: false}   # 先保守；之後可依場域風險改成 true
+    resolution: {mode: operator_review, review_timeout_s: 300}
     locate: asset                       # 熱點對應到設備清單裡的設備
     default_rule: thermal_check
     priority: P1
@@ -126,6 +144,8 @@ event_types:
     associate: {dt_s: 10, r_m: 1}
     vlm: {prompt_id: left_object_v1, samples: 2, timeout_s: 5}
     cost: {miss: 3, false: 1}
+    dispatch: {theta_high: 0.8, theta_low: 0.4, auto_promote: false}   # 通常先由單一載具確認
+    resolution: {mode: operator_review, review_timeout_s: 300}
     locate: projection
     default_rule: left_object_check
     priority: P2

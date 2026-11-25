@@ -19,6 +19,9 @@
 //   事件結束（任何終態）、R2 到不了：IncidentManager 發 CANCEL → 取消它還開著的角色任務
 //   值班規則 R1～R4（照伯宇 event_bridge）：false_alarm_cooldown_s（300）、max_unreachable（2）、escalated_notify_s（30）、
 //     upgrade_on_real（false）；resolve_incident 的 verdict REAL = 判真
+// 2026-11-25（docs/l5_l6_plan.md 4.6）：必要角色都完成 → AWAITING_REVIEW（事件類型 resolution.mode operator_review）或 RESOLVED（auto）；
+//   resolve_incident 的 verdict REDISPATCH = 值班重新派遣（AWAITING_REVIEW 才有效）；判真只在 ON_SITE；
+//   assign_state PENDING（還沒正式指派）不算 ASSIGNED（升級後只有正式指派才恢復）
 //   證據：偵測的 attrs（JSON）帶 snapshot_uri、clip_uri、evidence_uri → 注入時帶給閘道（evidence_uri、camera_ids…）
 //   告警風暴（2-1 案例 9）：storm_max_per_zone（3；0 = 不合併）、storm_rule（zone_patrol）
 //   approval_event_types：這些事件類型的派遣一律要值班核准（場域政策；例如 itest 的 fire；注入時才讀，可以 ros2 param set）
@@ -357,6 +360,9 @@ private:
       return RoleState::PLANNED;
     }
     const bool accepted = t.assign_state == TA::RESERVED || t.assign_state == TA::ACTIVE;
+    if (!accepted) {
+      return RoleState::PLANNED;   // PENDING：還沒正式指派（2026-11-25：只有出價、待接受都不算接手）
+    }
     const RoleState base = t.assign_state == TA::ACTIVE ? RoleState::ACTIVE : RoleState::ASSIGNED;
     const bool valid = accepted && t.progress_assign_version != 0 && t.progress_assign_version == t.assign_version &&
       t.progress_revision == t.revision;
@@ -455,7 +461,17 @@ private:
       const auto acts = manager_->confirmReal(req.event_id, who, nowSec());
       if (acts.empty()) {
         res.ok = false;
-        res.reason = std::string("判真只能用在派遣中的事件（現在 ") + swarm_events::stateName(rec->state) + "）";
+        res.reason = std::string("判真只能用在已到場（ON_SITE）的事件（現在 ") + swarm_events::stateName(rec->state) + "）";
+        res.state = swarm_events::stateName(rec->state);
+        return;
+      }
+      handle(acts);
+    } else if (req.verdict == ResolveIncident::Request::VERDICT_REDISPATCH && !req.false_alarm) {
+      const auto acts = manager_->redispatch(req.event_id, who, nowSec());
+      if (acts.empty()) {
+        res.ok = false;
+        res.reason = std::string("重新派遣只能用在等值班判斷（AWAITING_REVIEW）的事件（現在 ") +
+          swarm_events::stateName(rec->state) + "）";
         res.state = swarm_events::stateName(rec->state);
         return;
       }

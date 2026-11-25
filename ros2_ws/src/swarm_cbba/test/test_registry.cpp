@@ -507,6 +507,8 @@ TEST(Registry, ObjectAndEventErrors)
     "    associate: {dt_s: 0, r_m: -1}\n"
     "    vlm: {prompt_id: \"\", samples: 0, timeout_s: 0}\n"
     "    cost: {miss: 0, false: 1}\n"
+    "    dispatch: {theta_high: 0.6, theta_low: 0.7}\n"
+    "    resolution: {mode: someday, review_timeout_s: 0}\n"
     "    locate: radar\n"
     "    priority: P1\n"
     "    object_class: ufo\n"
@@ -535,6 +537,9 @@ TEST(Registry, ObjectAndEventErrors)
   EXPECT_TRUE(hasError(errors, "associate 要 dt_s > 0"));
   EXPECT_TRUE(hasError(errors, "vlm 要有 prompt_id"));
   EXPECT_TRUE(hasError(errors, "cost（miss、false）要 > 0"));
+  EXPECT_TRUE(hasError(errors, "dispatch.theta_low 要 0 ≤ theta_low < theta_high"));
+  EXPECT_TRUE(hasError(errors, "resolution.mode someday"));
+  EXPECT_TRUE(hasError(errors, "resolution.review_timeout_s 要 > 0"));
   EXPECT_TRUE(hasError(errors, "locate radar"));
   EXPECT_TRUE(hasError(errors, "object_class ufo 不在 objects.yaml"));
   EXPECT_TRUE(hasError(errors, "expires_s 不能是負的"));
@@ -706,4 +711,34 @@ TEST(Registry, SupportedActionsFromRegistry)
   EXPECT_EQ(broken.count("inspect"), 0u);
   EXPECT_EQ(broken.count("track"), 0u);
   EXPECT_EQ(broken.count("go_to"), 1u);
+}
+
+TEST(Registry, EventPolicyAndZoneHours)
+{
+  // 2026-11-25：event_types 的 dispatch.theta_low、auto_promote、resolution（照伯宇 event_bridge 與事件狀態確認設計），
+  // zones.geojson 的 restricted_hours（照伯宇 8F）
+  const Registry reg = loadRegistry(REGISTRY_DIR);
+  const auto * fire = reg.eventType("fire");
+  ASSERT_NE(fire, nullptr);
+  ASSERT_TRUE(fire->theta_low.has_value());
+  EXPECT_DOUBLE_EQ(*fire->theta_low, 0.2);
+  EXPECT_DOUBLE_EQ(fire->theta_high, 0.7);
+  EXPECT_TRUE(fire->auto_promote);
+  EXPECT_EQ(fire->resolution_mode, "operator_review");
+  EXPECT_DOUBLE_EQ(fire->review_timeout_s, 300.0);
+  const auto * intr = reg.eventType("perimeter_intrusion");
+  ASSERT_NE(intr, nullptr);
+  EXPECT_FALSE(intr->auto_promote);
+  EXPECT_DOUBLE_EQ(*intr->theta_low, 0.4);
+  EXPECT_FALSE(reg.eventType("unknown")->theta_low.has_value());   // 沒寫：用 cost 或預設
+  const Site site = loadSite(SITE_DIR);
+  ASSERT_NE(site.zone("Z_HV_A"), nullptr);
+  EXPECT_EQ(site.zone("Z_HV_A")->restricted_hours, "off_hours");
+  EXPECT_EQ(site.zone("Z_YARD")->restricted_hours, "always");   // 沒寫：預設
+  TempRegistry tmp;
+  std::string zones = readFile(fs::path(SITE_DIR) / "zones.geojson");
+  const std::string key = "\"restricted_hours\": \"off_hours\"";
+  zones.replace(zones.find(key), key.size(), "\"restricted_hours\": \"weekends\"");
+  tmp.write("site/zones.geojson", zones);
+  EXPECT_THROW(loadSite(tmp.site()), std::runtime_error);
 }

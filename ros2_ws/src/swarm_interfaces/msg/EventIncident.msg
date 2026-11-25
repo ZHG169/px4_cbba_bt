@@ -3,7 +3,8 @@
 string event_id
 string event_type
 string state                       # CANDIDATE、VERIFYING、CONFIRMED、NEEDS_CHECK、LOGGED、REJECTED、DISPATCHED、ON_SITE、
-                                   # EXECUTING、RESOLVED、FALSE_ALARM、ESCALATED、MERGED、EXPIRED（EXECUTING、MERGED：2.12.0）
+                                   # EXECUTING、RESOLVED、FALSE_ALARM、ESCALATED、MERGED、EXPIRED（EXECUTING、MERGED：2.12.0）、
+                                   # AWAITING_REVIEW（2.14.0：任務都完成，等值班看回報與照片判斷）
 string reason                      # 最近一次轉換的原因
 string rule                        # 派的範本（event_rules.yaml）
 uint16 incident_revision           # 閘道接受的 incident revision

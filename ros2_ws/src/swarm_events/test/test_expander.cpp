@@ -355,3 +355,33 @@ TEST(Expander, ZonePatrolUsesIncidentZone)
   EXPECT_NEAR(r.y, 0.0, 0.5);
   EXPECT_EQ(steps(r)[1]["params"]["area"].as<std::string>(), "Z_HV_B");
 }
+
+TEST(Expander, InspectLooksAtTheTargetNotTheStandPoint)
+{
+  // 2026-11-25（l5_l6_plan.md 4.6 第 8 點）：展開器給 go_to.location（觀察點）、standoff_m 與 inspect.location（看的目標）；
+  // 最終站點由 BT 用載具的實際位置算。觀察點偏離事件（前後包夾 ±3 m）時，inspect 看的仍是事件位置
+  const Plan plan = swarm_events::expand(incident("perimeter_intrusion", -20.0, 8.0), fx().rules, fx().registry,
+      fx().site);
+  ASSERT_TRUE(plan.ok) << plan.code << " " << plan.reason;
+  const auto fs = steps(role(plan, "front"));
+  EXPECT_DOUBLE_EQ(fs[0]["location"]["x"].as<double>(), -17.0);   // 站：觀察點
+  EXPECT_DOUBLE_EQ(fs[1]["location"]["x"].as<double>(), -20.0);   // 看：事件
+  EXPECT_DOUBLE_EQ(fs[1]["location"]["y"].as<double>(), 8.0);
+  // 火警：go_to 帶 standoff_m 2.5、location 是事件，inspect 也看事件
+  const Plan fire = swarm_events::expand(incident("fire", 20.0, -25.0), fx().rules, fx().registry, fx().site);
+  ASSERT_TRUE(fire.ok) << fire.reason;
+  const auto gs = steps(role(fire, "ground_fire_verify"));
+  EXPECT_DOUBLE_EQ(gs[0]["params"]["standoff_m"].as<double>(), 2.5);
+  EXPECT_DOUBLE_EQ(gs[0]["location"]["x"].as<double>(), 20.0);
+  EXPECT_DOUBLE_EQ(gs[1]["location"]["x"].as<double>(), 20.0);
+  // 設備：站在設備的觀察姿態，看的是設備本身
+  Incident hot = incident("thermal_anomaly", 0.0, 0.0);
+  hot.asset = "machine:TA2";
+  const Plan th = swarm_events::expand(hot, fx().rules, fx().registry, fx().site);
+  ASSERT_FALSE(th.roles.empty());   // yard 的機隊沒有熱像儀（FLEET_INFEASIBLE），角色的 spec 照樣組好
+  const auto * dev = fx().site.device("machine:TA2");
+  ASSERT_NE(dev, nullptr);
+  const auto ts = steps(th.roles[0]);
+  EXPECT_DOUBLE_EQ(ts[1]["location"]["x"].as<double>(), dev->x);
+  EXPECT_DOUBLE_EQ(ts[1]["location"]["y"].as<double>(), dev->y);
+}

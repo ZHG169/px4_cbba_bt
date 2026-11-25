@@ -313,6 +313,12 @@ EventType loadEventType(const std::string & name, const YAML::Node & n, const Wh
   }
   if (const YAML::Node d = n["dispatch"]) {   // 我們加的（L5，2026-11-23）：信心 ≥ theta_high 派完整範本
     e.theta_high = optionalField<double>(d, "theta_high", 0.8, w.sub("dispatch"));
+    e.theta_low = optionalNumber(d, "theta_low", w.sub("dispatch"));
+    e.auto_promote = optionalField<bool>(d, "auto_promote", false, w.sub("dispatch"));
+  }
+  if (const YAML::Node r = n["resolution"]) {   // 我們加的（2026-11-25）：必要角色都完成後怎麼結案
+    e.resolution_mode = optionalField<std::string>(r, "mode", "operator_review", w.sub("resolution"));
+    e.review_timeout_s = optionalField<double>(r, "review_timeout_s", 300.0, w.sub("resolution"));
   }
   e.locate = optionalField<std::string>(n, "locate", "", w);
   e.default_rule = optionalField<std::string>(n, "default_rule", "", w);
@@ -994,6 +1000,15 @@ std::vector<std::string> checkRegistry(const Registry & reg)
     if (!(e.theta_high > 0.0) || e.theta_high > 1.0) {
       errors.push_back(at + " 的 dispatch.theta_high 要在 (0, 1]");
     }
+    if (e.theta_low && (*e.theta_low < 0.0 || !(*e.theta_low < e.theta_high))) {
+      errors.push_back(at + " 的 dispatch.theta_low 要 0 ≤ theta_low < theta_high");
+    }
+    if (!oneOf(e.resolution_mode, {"operator_review", "auto"})) {
+      errors.push_back(at + " 的 resolution.mode " + e.resolution_mode + " 要是 operator_review／auto");
+    }
+    if (!(e.review_timeout_s > 0.0)) {
+      errors.push_back(at + " 的 resolution.review_timeout_s 要 > 0");
+    }
     if (!e.locate.empty() && !oneOf(e.locate, {"projection", "asset", "zone"})) {
       errors.push_back(at + " 的 locate " + e.locate + " 要是 projection／asset／zone");
     }
@@ -1270,6 +1285,10 @@ Site loadSite(const std::string & dir)
       z.floor = optionalField<std::string>(props, "floor", "", w);
       z.restricted = optionalField<bool>(props, "restricted", false, w);
       z.high_voltage = optionalField<bool>(props, "high_voltage", false, w);
+      z.restricted_hours = optionalField<std::string>(props, "restricted_hours", "always", w);
+      if (!oneOf(z.restricted_hours, {"always", "off_hours", "on_hours"})) {
+        fail(w, "restricted_hours 要是 always／off_hours／on_hours");
+      }
       z.no_entry = optionalField<Strings>(props, "no_entry", {}, w);
       z.cruise_altitude_m = optionalNumber(props, "cruise_altitude_m", w);
       z.ceiling_m = optionalNumber(props, "ceiling_m", w);

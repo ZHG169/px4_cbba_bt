@@ -33,6 +33,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from zone_path import load_blocks, plan_path  # noqa: E402
 
 
+def standoff_of(spec_json):
+    """current_task.spec 第一步 go_to 的 params.standoff_m（沒有 = 0）"""
+    try:
+        steps = json.loads(spec_json).get("steps") or []
+        first = steps[0] if steps else {}
+        if first.get("action") == "go_to":
+            return max(0.0, float((first.get("params") or {}).get("standoff_m", 0.0)))
+    except (ValueError, TypeError, AttributeError, IndexError):
+        pass
+    return 0.0
+
+
 def qos_of(spec, depth=20):
     return QoSProfile(
         depth=spec.get("depth", depth),
@@ -141,11 +153,20 @@ class Bridge(Node):
             b = self.bodies[vid]
             tid = int(msg.task_id)
             if tid == 0 or int(msg.status) == 2:
-                b.update(task=0, target=None)
+                b.update(task=0, target=None, goal=None)
             else:
-                target = (float(msg.position.x), float(msg.position.y))
-                if tid != b["task"] or target != b["target"]:   # 新任務，或同一個任務改版換了位置
-                    b.update(task=tid, target=target, arrived=False,
+                goal = (float(msg.position.x), float(msg.position.y))
+                if tid != b["task"] or goal != b.get("goal"):   # 新任務，或同一個任務改版換了位置
+                    # 站開（2026-11-25，和狗 BT 同一套）：第一步 go_to 的 standoff_m → 停在目標前那麼遠，
+                    # 方向是收到任務時自己的位置連到目標；已經比那更近就站在原地
+                    target = goal
+                    standoff = standoff_of(msg.spec)
+                    dx, dy = goal[0] - b["x"], goal[1] - b["y"]
+                    d = (dx * dx + dy * dy) ** 0.5
+                    if standoff > 0.0:
+                        target = (b["x"], b["y"]) if d <= standoff else \
+                            (goal[0] - dx / d * standoff, goal[1] - dy / d * standoff)
+                    b.update(task=tid, goal=goal, target=target, arrived=False,
                              path=plan_path((b["x"], b["y"]), target, self.blocks.get(b["platform"], [])))
         self.emit({"kind": kind, "uav": vid, "msg": message_to_ordereddict(msg)})
 

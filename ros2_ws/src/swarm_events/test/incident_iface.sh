@@ -1,9 +1,9 @@
 #!/bin/bash
 # L5 事件狀態機（2026-11-23，docs/l5_l6_plan.md B 批）的節點測試：閘道（200）＋ event_manager（自動派遣）＋ 一隻狗（50），
 # 不用 BT（測試代替狗回報），偵測直接發在 /gcs/detections，約 1 分半
-#   N1 火的偵測（每秒 2 筆、4 筆）→ 事件 DISPATCHED（fire_response）→ 閘道注入 2 個角色
+#   N1 火的偵測（每秒 2 筆、13 筆：火要連續 5 s，2026-11-25 照伯宇 watch_core）→ 事件 DISPATCHED（fire_response）→ 閘道注入 2 個角色
 #   N2 同一處再來 3 筆 → 還是同一個事件，閘道沒有多注入（2-1 案例 2）
-#   N3 狗拿到 ground_fire_verify、回報完成 → 事件 RESOLVED
+#   N3 狗拿到 ground_fire_verify、回報完成 → 事件 AWAITING_REVIEW（等值班看照片）→ 值班確認完成 → RESOLVED（2026-11-25）
 #   N4 Z_HV_A 的入侵（每秒 2 筆、6 筆；上班時段設成空的 = 一律下班）→ 派 perimeter_intrusion（4 個角色）
 #   N5 重開 event_manager → 讀回開著的事件
 #   N6 值班 /gcs/resolve_incident 標誤報 → FALSE_ALARM
@@ -59,7 +59,7 @@ injected() { clean $L/gcs.log | grep -c "注入 $1.* → 任務"; }
 current() { timeout 3 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 
 # ---------- N1 ----------
-detect_stream apriltag_fire fire 0.9 0.0 -25.0 101 4
+detect_stream apriltag_fire fire 0.9 0.0 -25.0 101 13
 if wait_has $L/incidents.txt "rule: fire_response" 8 && wait_has $L/events.log "DISPATCH fire_response" 3; then
   FIRE=$(clean $L/events.log | grep -o "ev[0-9]*_[0-9]* DISPATCH fire_response" | head -1 | cut -d' ' -f1)
   sleep 3
@@ -81,8 +81,14 @@ T=""
 for i in $(seq 1 15); do T=$(current); [ -n "$T" ] && [ "$T" != "0" ] && break; sleep 1; done
 if [ -n "$T" ] && [ "$T" != "0" ]; then
   timeout 10 ros2 topic pub --once -w 1 /v60/task_result swarm_interfaces/msg/TaskResult "{task_id: $T, success: true}" > /dev/null 2>&1
-  wait_has $L/events.log "$FIRE [A-Z_]* -> RESOLVED" 10 &&
-    ok "N3 狗回報完成 → $FIRE RESOLVED" || bad "N3 沒有結案（看 $L/events.log、$L/dog.log）"
+  if wait_has $L/events.log "$FIRE [A-Z_]* -> AWAITING_REVIEW" 10; then
+    ros2 service call /gcs/resolve_incident swarm_interfaces/srv/ResolveIncident \
+      "{event_id: '$FIRE', verdict: 0, operator_name: 'op_test', note: 'photos checked'}" > $L/review.log 2>&1
+    grep -q "state='RESOLVED'" $L/review.log &&
+      ok "N3 狗回報完成 → $FIRE AWAITING_REVIEW → 值班確認完成 → RESOLVED" || bad "N3 值班確認完成失敗（看 $L/review.log）"
+  else
+    bad "N3 沒有進 AWAITING_REVIEW（看 $L/events.log、$L/dog.log）"
+  fi
 else
   bad "N3 狗沒拿到任務（看 $L/dog.log）"
 fi

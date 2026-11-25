@@ -1,7 +1,7 @@
 #!/bin/bash
 # 接伯宇的部分（2026-11-23，docs/event_pipeline_unification.md R7、R8）的節點測試：閘道（200）＋ event_manager ＋ 轉換器
 # watch_to_detection.py，假裝伯宇的相機程式發 /intruder_watch/detections（每一拍的框，JSON），不用狗、不用 Gazebo，約 1 分鐘
-#   W1 火的框（counted，5 Hz、3 s）→ 轉換器發 Detection → 事件派 fire_response、閘道注入 2 個角色
+#   W1 火的框（counted，5 Hz、6 s：火要連續 5 s，2026-11-25）→ 轉換器發 Detection → 事件派 fire_response、閘道注入 2 個角色
 #   W2 沒算進去的人框（counted false、why not_in_zone）→ 轉換器不轉、沒有新事件
 #   W3 Z_HV_A 的人框（counted，上班時段設成空的 = 一律下班）→ 事件派 perimeter_intrusion
 #   W4 不認得的 label、壞掉的 JSON → 轉換器跳過、不會掛
@@ -44,7 +44,7 @@ boxes() {
 injected() { clean $L/gcs.log | grep -c "注入 $1.* → 任務"; }
 
 # ---------- W1 ----------
-boxes '[{"cam":"cam4","track":3,"kind":"fire","label":"fire","x":0.0,"y":-25.0,"r":0.4,"conf":0.9,"counted":true,"why":""}]' 15
+boxes '[{"cam":"cam4","track":3,"kind":"fire","label":"fire","x":0.0,"y":-25.0,"r":0.4,"conf":0.9,"counted":true,"why":""}]' 30
 if wait_has $L/events.log "DISPATCH fire_response" 8; then
   FIRE=$(clean $L/events.log | grep -o "ev[0-9]*_[0-9]* DISPATCH fire_response" | head -1 | cut -d' ' -f1)
   sleep 3

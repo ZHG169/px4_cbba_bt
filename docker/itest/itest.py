@@ -1821,6 +1821,15 @@ class GroupSuite(CommSuite):
     def wait_event_state(self, eid, states, timeout):
         return self.run.until(lambda: (self.event(eid) or {}).get("state") in states, timeout, step=0.2)
 
+    def review_and_resolve(self, eid, timeout):
+        """2026-11-25：安全事件的必要角色都完成後是 AWAITING_REVIEW（等值班看照片）；測試當值班按「確認完成」→ RESOLVED。
+        回傳 None = 時限內沒有到 AWAITING_REVIEW／RESOLVED"""
+        if self.wait_event_state(eid, ("AWAITING_REVIEW", "RESOLVED"), timeout) is None:
+            return None
+        if (self.event(eid) or {}).get("state") == "AWAITING_REVIEW":
+            self.resolve_event(eid, False, "itest: photos checked")
+        return self.wait_event_state(eid, ("RESOLVED",), 5)
+
     def resolve_event(self, eid, false_alarm, note=""):
         req = f"{{event_id: '{eid}', false_alarm: {str(false_alarm).lower()}, operator_name: 'itest_op', note: '{note}'}}"
         r = self.env.exec(self.gcs, "ros2 service call /gcs/resolve_incident swarm_interfaces/srv/ResolveIncident " +
@@ -2199,7 +2208,7 @@ class GroupSuite(CommSuite):
         for t in roles.values():
             self.finish_role(t, started=True)
         done = run.until(lambda: all(self.closed_anywhere(t) for t in roles.values()), 10)
-        resolved = self.wait_event_state(inc, ("RESOLVED",), 10)
+        resolved = self.review_and_resolve(inc, 10)
         # EP1：事件狀態依有效進度聚合：到場 ON_SITE → 改版後舊進度不算、退回 DISPATCHED → 開始執行 EXECUTING → RESOLVED
         states = self.event_states(inc)
         names = [x for x, _ in states]
@@ -2224,7 +2233,7 @@ class GroupSuite(CommSuite):
         ax_, ay_ = self.spot(2, near=(sx, sy), rmin=10, rmax=40)
         before = {t for k in run.known.values() for t in k}
         self.detect_stream([(src, "apriltag_fire", "fire", ax_, ay_, 102,
-                             dict(det="false_alarm", shown="fire? (reflection)"))], 2.0)
+                             dict(det="false_alarm", shown="fire? (reflection)"))], 6.0)   # 火要連續 5 s（2026-11-25）
         fa = self.wait_event(lambda d: d.get("event_type") == "fire" and self.event_near(d, ax_, ay_) and
                              d.get("state") == "DISPATCHED", 15)
         rejected_ok, rej_detail = False, "event_manager 沒有派遣"
@@ -2266,7 +2275,7 @@ class GroupSuite(CommSuite):
         # 真的火：偵測串流帶截圖的參照（attrs）→ event_manager 派火警範本、證據一起注入；要核准 → 等待中機器人收不到 → 核准才注入
         ev = f"evidence://{env.name(src)}/fire_101/snapshot.jpg"
         t_d = time.time()
-        self.detect_stream([(src, "apriltag_fire", "fire", fx, fy, 101, dict(det="fire", attrs={"snapshot_uri": ev}))], 2.0)
+        self.detect_stream([(src, "apriltag_fire", "fire", fx, fy, 101, dict(det="fire", attrs={"snapshot_uri": ev}))], 6.0)
         t_g, det = self.wait_detection(src, "fire", t_d, 10)
         fe = self.wait_event(lambda d: d.get("event_type") == "fire" and self.event_near(d, fx, fy) and
                              d.get("state") == "DISPATCHED", 15) if det else None
@@ -2337,7 +2346,7 @@ class GroupSuite(CommSuite):
             if t != gv:
                 self.finish_role(t, started=True)
         done = run.until(lambda: all(self.closed_anywhere(t) for t in roles.values()), 10)
-        resolved = self.wait_event_state(inc, ("RESOLVED",), 10)
+        resolved = self.review_and_resolve(inc, 10)
         self.check("G15", "UAV 偵測到火 → 閘道 → event_manager 火警範本 → 狗接手地面角色（無人機出價 0）→ 火警閉環、事件結案",
                    hg is not None and env.is_dog(hg) and uav_zero and done is not None and resolved is not None,
                    f"ground_fire_verify → {env.name(hg) if hg else '無'}；無人機出價 " +
@@ -2449,7 +2458,7 @@ class GroupSuite(CommSuite):
                        if h2 else "nobody took over", latency=round(t2 - t_k, 2) if h2 else None)
             if h2 is not None:
                 self.finish_role(verify, started=True)
-            resolved = self.wait_event_state(child, ("RESOLVED",), 10)
+            resolved = self.review_and_resolve(child, 10)
             states = self.event_states(child)
             names = [x for x, _ in states]
             fell = any(x == "DISPATCHED" and "舊進度不算" in why for x, why in states)
@@ -2735,7 +2744,7 @@ class GroupSuite(CommSuite):
             needs = self.file_has(os.path.join(run.out, "node_events.log"), f"{eid} VERIFYING -> NEEDS_CHECK")
             if h3 is not None:
                 self.finish_role(roles3["verify"], started=True)
-            resolved = self.wait_event_state(eid, ("RESOLVED",), 10)
+            resolved = self.review_and_resolve(eid, 10)
             self.check("E3", "2-1 案例 3：VLM 中信心 → NEEDS_CHECK → 只派 1 隻狗確認（不是完整的入侵範本）",
                        vlm_sent and needs and list(roles3) == ["verify"] and h3 is not None and env.is_dog(h3) and
                        resolved is not None,
@@ -2758,7 +2767,7 @@ class GroupSuite(CommSuite):
         fx, fy = self.spot(2, near=self.here(d0), rmin=10, rmax=25, away=[(bx, by)], gap=8)
         bag = (cam, "left_object_yolo", "bag", bx, by, 31, dict(det="bag", shown="left bag"))
         self.detect_stream([bag], 30.0)
-        self.detect_stream([bag, (cam, "apriltag_fire", "fire", fx, fy, 103, dict(det="fire5"))], 3.0)
+        self.detect_stream([bag, (cam, "apriltag_fire", "fire", fx, fy, 103, dict(det="fire5"))], 6.0)
         le = self.wait_event(lambda d: d.get("event_type") == "left_object" and self.event_near(d, bx, by) and
                              d.get("rule") == "left_object_check", 15)
         fe = self.wait_event(lambda d: d.get("event_type") == "fire" and self.event_near(d, fx, fy) and
@@ -2803,12 +2812,12 @@ class GroupSuite(CommSuite):
             pts.append(self.spot(2, away=pts, gap=6))
         cams = [uavs[i % len(uavs)] for i in range(5)]
         first = [(cams[i], "apriltag_fire", "fire", *pts[i], 110 + i, dict(det=f"storm{i}", shown="fire")) for i in range(3)]
-        self.detect_stream(first, 2.0)
+        self.detect_stream(first, 6.0)
         firsts = [self.wait_event(lambda d, p=p: d.get("event_type") == "fire" and self.event_near(d, *p) and
                                   d.get("rule") == "fire_response", 10) for p in pts[:3]]
         later = [(cams[i], "apriltag_fire", "fire", *pts[i], 110 + i, dict(det=f"storm{i}", shown="fire")) for i in (3, 4)]
         self.note("alarm storm: two more fires in the same zone")
-        self.detect_stream(later, 2.0)
+        self.detect_stream(later, 6.0)
         storm = self.wait_event(lambda d: d.get("rule") == "zone_patrol", 10)
         merged = [self.wait_event(lambda d, p=p: d.get("event_type") == "fire" and self.event_near(d, *p) and
                                   d.get("state") == "MERGED", 10) for p in pts[3:]]

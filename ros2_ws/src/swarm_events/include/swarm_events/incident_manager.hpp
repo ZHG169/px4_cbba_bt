@@ -9,7 +9,9 @@
 //   信心 < θ_low → LOGGED（只記錄；之後證據變強會再決定）
 // 候選期間 s < theta_off → 取消（REJECTED，原因「證據消退」）。
 // 派遣之後（C 批，2026-11-23 使用者決定 1）：依角色的有效進度聚合（閘道的 assignments 帶進度，節點只算目前正式指派版本、
-//   目前 revision 的）：DISPATCHED → 有角色到場 ON_SITE → 有必要角色開始第一個非移動的步驟 EXECUTING → 必要角色都完成 RESOLVED；
+//   目前 revision 的）：DISPATCHED → 有角色到場 ON_SITE → 有必要角色開始第一個非移動的步驟 EXECUTING → 必要角色都完成：
+//   事件類型的 resolution.mode operator_review（預設）→ AWAITING_REVIEW（停止派新任務、通知值班看回報與照片，值班確認完成 RESOLVED、
+//   未發現 FALSE_ALARM、或重新派遣）；auto（例行巡檢、告警風暴的區域巡查）→ RESOLVED（2026-11-25）；
 //   換人、改版後舊進度不算，事件狀態跟著退回（例如 EXECUTING → DISPATCHED）。確認角色回報 E_TARGET_LOST 或值班判定 → FALSE_ALARM；
 // 閘道 P0 沒人接、整組失效、fallback_request → ESCALATED（有 fallback 範本就派子事件）；expires_s 到了 → EXPIRED；
 // 值班拒絕核准（閘道的 approvals）→ 節點當成值班判定誤報（resolve）。
@@ -17,8 +19,11 @@
 // 值班規則（2026-11-23，照伯宇 event_bridge 11/18 定案的規則搬過來，docs/event_pipeline_unification.md R1～R4）：
 //   R1 誤報後同一處冷卻 false_alarm_cooldown_s：期間同類型、同一處的偵測只記錄、不開事件
 //   R2 同一個事件的載具到不了累計 max_unreachable 次（E_UNREACHABLE、E_TIMEOUT）→ ESCALATED、取消任務、不再派
-//   R3 值班判真（confirmReal）：留在現場、通知；upgrade_on_real 時中信心的確認任務加派完整範本
-//   R4 只通知值班的升級（沒有 fallback 範本）之後有載具接手 → 回到 DISPATCHED；升級中的事件又有偵測，通知最多每 escalated_notify_s 一則
+//   R3 值班判真（confirmReal）：只有 ON_SITE 能判（2026-11-25，〈事件狀態確認設計〉第 4 節）；留在現場、通知；
+//      upgrade_on_real 時中信心的確認任務加派完整範本
+//   R4 升級之後有角色**正式指派**（閘道 assignments 的 RESERVED／ACTIVE）→ 回到 DISPATCHED 並通知值班；R2 到不了而升級的
+//      （任務已取消）、有降級子事件還在處理的不恢復。升級中的事件又有偵測，通知最多每 escalated_notify_s 一則
+//   中信心派出後信心升到 theta_high：事件類型的 dispatch.auto_promote true 加派完整範本，false 只通知值班一次（2026-11-25）
 //   事件結束（任何終態）時發 CANCEL：節點取消它還開著的角色任務
 // 告警風暴（2-1 案例 9，C 批）：同一區已有 storm_max_per_zone 件派遣中的事件時，新決定要派遣的事件不各自派，
 //   改成合併進那一區的區域巡查（storm_rule，一個新的事件）→ MERGED，並通知值班；巡查結案時合併的事件一起結案。
@@ -45,7 +50,8 @@ namespace swarm_events
 enum class EventState : std::uint8_t
 {
   CANDIDATE, VERIFYING, CONFIRMED, NEEDS_CHECK, LOGGED, REJECTED, DISPATCHED, ON_SITE, EXECUTING, RESOLVED,
-  FALSE_ALARM, ESCALATED, MERGED, EXPIRED
+  FALSE_ALARM, ESCALATED, MERGED, EXPIRED,
+  AWAITING_REVIEW   // 2026-11-25：必要角色都完成、等值班看證據判斷（resolution.mode operator_review）
 };
 const char * stateName(EventState state);
 std::optional<EventState> stateFromName(const std::string & name);
@@ -131,6 +137,9 @@ struct EventRecord
   bool escalated_recoverable{false};    // R4：只通知值班的升級（沒有派降級子事件），有載具接手可以回到 DISPATCHED
   double notify_t{0.0};                 // R4：升級中最近一次通知值班的時刻
   bool verified_real{false};            // R3：值班判定為真
+  bool promote_notified{false};         // auto_promote false：信心升高只通知一次
+  double review_t{0.0};                 // AWAITING_REVIEW：進入（或上次提醒）的時刻
+  int redispatches{0};                  // 值班重新派遣的次數（子事件編號用）
   std::string reason;                   // 最近一次轉換的原因
 };
 
@@ -199,8 +208,11 @@ public:
     const std::string & fallback_rule, double now);
   // 值班結案（false_alarm = 標誤報）
   std::vector<Action> resolve(const std::string & event_id, bool false_alarm, const std::string & who, double now);
-  // R3 值班判真：派遣中（DISPATCHED、ON_SITE、EXECUTING）才有效；回傳空 = 不適用
+  // R3 值班判真：只有 ON_SITE 才有效；回傳空 = 不適用
   std::vector<Action> confirmReal(const std::string & event_id, const std::string & who, double now);
+  // 值班重新派遣（AWAITING_REVIEW 才有效）：照同一個範本派一個子事件（新的 event_id，閘道當成新的任務組），
+  // 原本的事件回到 DISPATCHED；子事件結案時原本的跟著結案。回傳空 = 不適用
+  std::vector<Action> redispatch(const std::string & event_id, const std::string & who, double now);
   // 計時：遺忘、min_duration、VLM 逾時、過期
   std::vector<Action> step(double now);
 
@@ -227,6 +239,11 @@ private:
   void decide(EventRecord & rec, const swarm_cbba::EventType & et, double p, double now, std::vector<Action> & out);
   void dispatch(EventRecord & rec, const std::string & rule, double now, std::vector<Action> & out);
   void finish(EventRecord & rec, EventState state, const std::string & reason, double now, std::vector<Action> & out);
+  // 必要角色都完成：operator_review → AWAITING_REVIEW；auto → RESOLVED
+  void complete(EventRecord & rec, double now, std::vector<Action> & out);
+  // 子事件（降級、重新派遣）：複製位置等，掛在 parent 底下，派 rule
+  EventRecord & spawnChild(EventRecord & parent, const std::string & suffix, const std::string & rule, double now,
+    std::vector<Action> & out);
   // 角色狀態 → 事件的 DISPATCHED／ON_SITE／EXECUTING
   void aggregate(EventRecord & rec, const std::string & role, double now, std::vector<Action> & out);
   // R1：(x, y) 在這個事件類型的冷卻範圍內 → 那一筆；否則 nullptr
