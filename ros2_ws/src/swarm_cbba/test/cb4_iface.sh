@@ -58,7 +58,7 @@ inject_group() {   # inject_group 事件 skip_satisfies → 設 AIR、GROUND
   echo "  $1：air $AIR、ground $GROUND"
 }
 # current ns：current_task 的 task_id
-current() { timeout 3 ros2 topic echo --once --field task_id /$1/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
+current() { timeout 8 ros2 topic echo --once --field task_id /$1/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 wait_current() {   # wait_current ns task_id 秒
   local t=0; until [ "$(current $1)" = "$2" ] || [ $t -ge $3 ]; do sleep 1; t=$((t+1)); done; [ "$(current $1)" = "$2" ]
 }

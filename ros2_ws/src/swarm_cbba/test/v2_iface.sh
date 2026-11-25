@@ -47,7 +47,7 @@ inject() {   # inject 事件 平台 能力(YAML 陣列) 失效秒數
 next_task() {
   local t=0 id
   while [ $t -lt 30 ]; do
-    id=$(timeout 3 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1)
+    id=$(timeout 8 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1)
     if [ -n "$id" ] && [ "$id" != "0" ] && [ "$id" != "$1" ]; then echo "$id"; return 0; fi
     sleep 0.5; t=$((t+1))
   done

@@ -1,5 +1,6 @@
 # swarm_interfaces — 空地 CBBA 介面規格 v2.0
 
+> **2.15.0（2026-11-25）**：`TaskAssignment.msg` 加最近一次正式指派的結束（`released_executor`、`released_assign_version`、`release_reason`〔RELEASE_*〕、`release_inferred`、`release_stamp`；協定的 TASK_RELEASE）；加 `AgentPresence.msg`、`AgentPresences.msg`（閘道的 `agent_presence`：各載具的位置與新鮮度）。
 > **2.14.0（2026-11-25）**：`ResolveIncident.srv` 加 `VERDICT_REDISPATCH`（值班重新派遣）；`EventIncident.state` 多 `AWAITING_REVIEW`（任務都完成、等值班看照片判斷）。
 > **2.13.0（2026-11-23）**：`ResolveIncident.srv` 加 `verdict`（RESOLVE、FALSE_ALARM、REAL＝值班判真；`false_alarm` 照舊可用）。照伯宇 event_bridge 的值班規則搬進 event_manager。
 > **2.12.0（2026-11-23）**：`TaskAssignment.msg` 加角色進度（progress_assign_version、progress_revision、progress_executor、phase、step_index、milestones；L5＋L6 C 批：閘道統一發布，event_manager 依有效版本聚合）。只加欄位；狗的 BT 不用 assignments，但型別雜湊變了，照例全隊重編。

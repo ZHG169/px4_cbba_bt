@@ -315,3 +315,16 @@ AGENT_STATE 多了 BT 的執行狀態。任務多時版本 2 每個任務 21 B�
 
 測試：`test_time_contract`（expires 是硬限制、先後檢查、ms 循環、晚到的絕對時刻、偏差告警、偏差平移、±0.3 s 不誤判失聯、舊 revision／舊 CBBA_STATE 晚到）；
 PDF 的四個驗收項目對照在 `test_time_contract.cpp` 開頭。
+
+## 十、TASK_RELEASE（種類 16，2026-11-25，事件狀態確認）
+
+依〈CBBA 指派、釋放與事件狀態確認設計〉：閘道的事件狀態要知道一次正式指派**為什麼**結束，才能決定「已到場」要不要保留。
+協定版本仍是 5：沒升級的節點在 `parseHeader` 就丟掉種類 16（超過它認得的），其他照常。格式在 `wire_task_release.hpp`（63 B，轉送）。
+
+| 項目 | 做法 |
+|---|---|
+| 誰送 | 結束自己「保留」或「執行中」指派的節點（`endAssignment` 帶原因）；失聯接手時撤銷別台鎖定的節點（executor 是失聯的那台、LOST_COMMUNICATION）。待接受的指派沒承擔過，不送 |
+| 原因 | PREEMPTED（被高優先級任務中斷）、MANUAL_TAKEOVER（BT 回報 PREEMPTED，或 robot_state mode MANUAL）、EMERGENCY_STOP（mode ESTOP、E_SAFETY_STOP、detail 有 EMERGENCY／FAILSAFE）、LOST_COMMUNICATION（失聯接手）、BATTERY_LOW（E_LOW_BATTERY、BATTERY_RTL）、REVISION_CHANGED（改了平台、能力、優先級）、TASK_CANCELLED（過期）、EXECUTION_FAILED（其他執行失敗；我們加的）、UNKNOWN（BT 回報 STOPPED、robot_state 過期）。cbba_node 的 `releaseReasonOf`、`setReleaseHint` |
+| 送法 | 錯開送 3 份（0、0.3、1.0 s），每份換新序號；收的一端依 (task_id, executor, assign_version) 合併 |
+| 推定 | 沒收到 TASK_RELEASE、但 CBBA_STATE 的指派從別台已承擔的換掉：推定 UNKNOWN（持有者失聯時 LOST_COMMUNICATION），`release_inferred`；之後收到明確的蓋掉，推定的不蓋明確的 |
+| 給誰用 | 閘道的 `assignments`（`TaskAssignment` 的 `released_*`、`release_reason`）；event_manager 的到場保留（`swarm_events/presence.hpp`） |

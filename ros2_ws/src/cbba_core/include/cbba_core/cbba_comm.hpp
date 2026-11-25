@@ -88,6 +88,7 @@
 #include "cbba_core/wire_sync.hpp"
 #include "cbba_core/wire_task_announce.hpp"
 #include "cbba_core/wire_task_progress.hpp"
+#include "cbba_core/wire_task_release.hpp"
 #include "cbba_core/wire_task_spec.hpp"
 
 namespace cbba_core
@@ -225,6 +226,28 @@ inline bool isLocking(AssignState s)
 {
   return s == AssignState::RESERVED || s == AssignState::ACTIVE;
 }
+
+// 正式指派為什麼結束（2026-11-25，〈CBBA 指派、釋放與事件狀態確認設計〉第 3 節；TASK_RELEASE 的 reason）。
+// 閘道的事件狀態依它決定要不要保留「已到場」：搶占、電量、改版、取消、執行失敗 → 清掉；平板接管、急停 → 保留
+// （用位置與狀態新鮮度確認）；失聯、不明 → 短暫保留。EXECUTION_FAILED 是我們加的（PDF 的表沒有）
+enum class ReleaseReason : std::uint8_t
+{
+  UNKNOWN = 0, PREEMPTED = 1, MANUAL_TAKEOVER = 2, EMERGENCY_STOP = 3, LOST_COMMUNICATION = 4, BATTERY_LOW = 5,
+  REVISION_CHANGED = 6, TASK_CANCELLED = 7, EXECUTION_FAILED = 8
+};
+constexpr std::uint8_t kMaxReleaseReason = 8;
+const char * releaseReasonName(ReleaseReason reason);
+
+// 一次正式指派的結束：誰（executor）的哪一個版本、為什麼、什麼時候。inferred = 沒收到 TASK_RELEASE，
+// 看到 CBBA_STATE 的指派換掉才推定的（UNKNOWN，或持有者失聯時 LOST_COMMUNICATION）；之後收到明確的會蓋掉
+struct ReleaseRecord
+{
+  AgentId executor{kNoAgent};
+  std::uint64_t version{0};
+  ReleaseReason reason{ReleaseReason::UNKNOWN};
+  double t{0.0};
+  bool inferred{false};
+};
 
 // BT 的執行狀態（AGENT_STATE 用；節點從 ExecState 填）
 struct ExecReport
@@ -387,6 +410,8 @@ struct CommStats
   // 角色進度（CB-4，2026-11-16）
   int progress_reports{0};      // 本機 BT 的回報（有變化的）
   int progress_sent{0};         // 送出的 TASK_PROGRESS（含錯開的重送、定期快照）
+  int releases_sent{0};         // 送出的 TASK_RELEASE（含錯開的重送；2026-11-25）
+  int releases_inferred{0};     // 沒收到 TASK_RELEASE、看到指派換掉才推定的結束
   int progress_applied{0};      // 收到、合併後有變化的
   int progress_rejected{0};     // 不是正式執行者的回報（同一個指派版本、執行者不同）
   int progress_snapshots{0};    // 發現新鄰居時排進補發的進度筆數
@@ -447,8 +472,16 @@ public:
   // BT 接受：同一個版本改成「保留」或「執行中」。最新的紀錄已經不是這個版本（被取代、已作廢）時回傳 false
   bool confirmAssignment(TaskId id, std::uint64_t version, AssignState state);
   // 結束自己的指派（撤銷、拒絕、逾時、執行失敗）：最新的紀錄是自己、任務還開著、沒在確認完成時，
-  // 產生新版本（執行者 0、狀態「無」）。回傳 true 表示有結束
-  bool endAssignment(TaskId id);
+  // 產生新版本（執行者 0、狀態「無」）。回傳 true 表示有結束。
+  // 結束的是「保留」或「執行中」（已正式承擔）時，用 TASK_RELEASE 告訴全隊原因（2026-11-25）；reason UNKNOWN 時
+  // 用節點給的 release hint（robot_state 的 mode：平板接管、急停）
+  bool endAssignment(TaskId id, ReleaseReason reason = ReleaseReason::UNKNOWN);
+  // 節點依 robot_state 給的提示：之後「原因不明」的結束（例如停止參與後任務不在路徑上）用它
+  void setReleaseHint(ReleaseReason reason) {release_hint_ = reason;}
+  // 這個任務最近一次正式指派的結束（明確的或推定的）；沒有時 nullopt
+  std::optional<ReleaseRecord> lastRelease(TaskId id) const;
+  // 記一筆結束（收到的 TASK_RELEASE、推定）；比已知的舊、或推定的遇到同一次的明確紀錄時不改。true = 記了
+  bool recordRelease(TaskId task, const ReleaseRecord & rec);
   Assignment assignment(TaskId id) const;
   // 鎖著、但持有者失聯（s 超過 lost_timeout 沒更新）的任務：任務 → 持有者。只列出、不處理
   std::vector<std::pair<TaskId, AgentId>> lockedByLostAgents(double now) const;
@@ -467,8 +500,9 @@ public:
 
   // BT 回報任務結果。version 必須是自己目前「執行中」的正式指派。
   // success：開始完成確認；失敗：結束指派、釋放回競標池，自己 exclude_sec 秒內不再對它出價（任務保留；kInf = 永久）。
+  // 失敗時 release_reason 是 TASK_RELEASE 的原因（節點依 TaskResult 的 reason、failure_code、detail 決定）
   ReportCheck reportResult(TaskId id, bool success, std::uint64_t version, double now,
-    double exclude_sec = kInf);
+    double exclude_sec = kInf, ReleaseReason release_reason = ReleaseReason::EXECUTION_FAILED);
 
   // 取消任務：只有建立者或 cancel_authorities 裡的機號能發。送 TASK_CLOSE（reason = 取消）
   ReportCheck cancelTask(TaskId id, double now);
@@ -809,6 +843,11 @@ private:
 
   // 角色進度（CB-4）
   void onTaskProgress(const Bytes & bytes, double now);
+  // TASK_RELEASE（2026-11-25）：記下、轉送；明確的蓋掉推定的
+  void onTaskRelease(const Bytes & bytes, double now);
+  // 自己結束（或替失聯的持有者撤銷）：記下並排進送出佇列（錯開送 3 份）
+  void queueRelease(TaskId task, const ReleaseRecord & rec, double now);
+  void sendReleases(double now);
   bool applyProgress(const wire::TaskProgressBody & b, double now);   // 驗證＋合併；true = 有變化
   void sendProgress(double now);
   void queueProgressSnapshot();
@@ -874,6 +913,16 @@ private:
   std::map<TaskId, PendingCompletion> completions_;
   std::map<std::tuple<AgentId, TaskId, std::uint64_t>, std::uint8_t> decisions_;   // (執行機, 任務, 版本) → ACK status
   std::map<TaskId, Assignment> assignments_;   // 各任務已知的最新正式指派
+  std::map<TaskId, ReleaseRecord> releases_;   // 各任務最近一次正式指派的結束（2026-11-25）
+  ReleaseReason release_hint_{ReleaseReason::UNKNOWN};
+  struct ReleaseTx
+  {
+    TaskId task{0};
+    ReleaseRecord rec;
+    std::uint16_t revision{0};
+    std::vector<double> due;   // 錯開的 3 份（0、0.3、1.0 s）
+  };
+  std::vector<ReleaseTx> release_tx_;
   std::map<TaskId, std::uint64_t> used_versions_;   // 自己發過的最大版本：作廢的版本不再使用
   ExecReport exec_report_;
   void updateLocks(double now);

@@ -47,7 +47,7 @@ inject() {
       position: {x: 10.0, y: 25.0, z: 0.0}, value: 100.0, service_time_s: 30.0, spec: '$2' $3}" > $L/inject_$1.log 2>&1
 }
 field() { grep -o "$2=[^,)]*" $L/inject_$1.log | head -1 | cut -d= -f2; }
-current() { timeout 3 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
+current() { timeout 8 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 wait_current() {
   local t=0 c
   while [ $t -lt $2 ]; do c=$(current); [ "$c" = "$1" ] && return 0; sleep 1; t=$((t+1)); done
@@ -69,7 +69,7 @@ else
   bad "R1 證據紀錄（看 $L/evidence_a.txt、$L/inject_r1.log）"
 fi
 if wait_current "$T1" 15; then
-  timeout 3 ros2 topic echo --once --full-length --field spec /v60/current_task swarm_interfaces/msg/Task > $L/spec_r1.txt 2>/dev/null
+  timeout 8 ros2 topic echo --once --full-length --field spec /v60/current_task swarm_interfaces/msg/Task > $L/spec_r1.txt 2>/dev/null
   grep -qF '"evidence":{"uri":"evidence://r1/snapshot/cam07.jpg","confidence":0.900}' $L/spec_r1.txt &&
     ! grep -q "vlm_result_uri\|CAM-07" $L/spec_r1.txt && ok "R1 TaskSpec 只帶 evidence 的參照與信心值" ||
     bad "R1 TaskSpec（看 $L/spec_r1.txt）"

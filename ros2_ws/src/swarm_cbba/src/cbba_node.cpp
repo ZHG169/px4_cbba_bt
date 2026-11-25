@@ -46,6 +46,9 @@
 //   （AGENT_STATE 平台 0、能力 0，別台不把它算進能力統計，2026-11-13）。永遠不出價、不訂閱 robot_state，照常轉送、補發、記任務、
 //   回完成確認；提供 service inject_task（InjectTask.srv，cbba_core/gateway.hpp：冪等、配版本 4 的 task_id），
 //   發 assignments（TaskAssignments：開著的任務的得標者與正式指派）。閘道的機號要列進全隊的 cancel_authorities。
+//   2026-11-25：assignments 帶最近一次正式指派的結束（TASK_RELEASE：誰、哪個版本、原因）；發 agent_presence
+//   （各載具的位置與新鮮度，event_manager 確認「已到場」的載具還在現場）。載具結束已承擔的指派時送 TASK_RELEASE，
+//   原因：BT 的失敗回報（releaseReasonOf）、robot_state 的 mode（平板接管、急停）、搶占、改版、過期
 //
 // 正式指派（流程在 cbba_core/assignment_manager.hpp）：同一任務連續 assign_hold 秒排第一就發 current_task，
 // 不和 BT 握手（BT 的哨兵負責中斷舊的）。指派版本只在 CBBA 節點之間用（機間封包）：
@@ -92,6 +95,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/u_int16.hpp>
 #include <std_msgs/msg/u_int64_multi_array.hpp>
+#include <swarm_interfaces/msg/agent_presences.hpp>
 #include <swarm_interfaces/msg/approval_state.hpp>
 #include <swarm_interfaces/msg/detection.hpp>
 #include <swarm_interfaces/msg/fallback_request.hpp>
@@ -133,6 +137,7 @@ using TaskResultMsg = swarm_interfaces::msg::TaskResult;
 using TaskOrphanedMsg = swarm_interfaces::msg::TaskOrphaned;
 using DetectionMsg = swarm_interfaces::msg::Detection;
 using AssignmentsMsg = swarm_interfaces::msg::TaskAssignments;
+using PresencesMsg = swarm_interfaces::msg::AgentPresences;
 using InjectTaskSrv = swarm_interfaces::srv::InjectTask;
 using ApproveTaskSrv = swarm_interfaces::srv::ApproveTask;
 using ApprovalStateMsg = swarm_interfaces::msg::ApprovalState;
@@ -251,6 +256,26 @@ std::uint8_t orphanReasonOf(OptionalDrop d)
     case OptionalDrop::GROUP_DONE: return TaskOrphanedMsg::OPTIONAL_GROUP_DONE;
   }
   return TaskOrphanedMsg::OPTIONAL_GROUP_DONE;
+}
+
+// BT 的失敗回報 → TASK_RELEASE 的原因（2026-11-25，事件狀態確認）：閘道依它決定事件要不要保留「已到場」
+ReleaseReason releaseReasonOf(const TaskResultMsg & msg, std::uint8_t reason)
+{
+  const auto has = [&msg](const char * word) {return msg.detail.find(word) != std::string::npos;};
+  if (msg.failure_code == "E_LOW_BATTERY" || has("BATTERY")) {
+    return ReleaseReason::BATTERY_LOW;
+  }
+  if (msg.failure_code == "E_SAFETY_STOP" || has("EMERGENCY") || has("ESTOP") || has("FAILSAFE")) {
+    return ReleaseReason::EMERGENCY_STOP;
+  }
+  if (reason == TaskResultMsg::PREEMPTED) {
+    // 介面：PREEMPTED 是被平板搶走（PREEMPTED_BY_MANUAL）；備用 BT 的路過發現火警（FIRE_FOUND）才是被別的任務搶走
+    return has("FIRE_FOUND") ? ReleaseReason::PREEMPTED : ReleaseReason::MANUAL_TAKEOVER;
+  }
+  if (reason == TaskResultMsg::STOPPED) {
+    return ReleaseReason::UNKNOWN;   // 載具本身停了（操作員停止、關機、逾時…）：閘道短暫保留，靠位置與新鮮度判斷
+  }
+  return ReleaseReason::EXECUTION_FAILED;
 }
 
 const char * reasonName(std::uint8_t r)
@@ -717,6 +742,11 @@ public:
       assignments_pub_ = create_publisher<AssignmentsMsg>(topic("assignments"),
           rclcpp::QoS(1).reliable().transient_local());
     }
+    // 各載具的位置與新鮮度（2026-11-25，事件狀態確認）：預設只有閘道發
+    if (declare_parameter<bool>("publish_agent_presence", gateway)) {
+      presence_period_ = declare_parameter<double>("agent_presence_period", presence_period_);
+      presence_pub_ = create_publisher<PresencesMsg>(topic("agent_presence"), rclcpp::QoS(5).reliable());
+    }
     if (gateway) {
       // 連鎖撤銷（CB-4 第三批）：暫時不完整（沒有能做的載具、沒人得標、執行者失聯）等多久
       GatewayConfig gc;
@@ -1073,7 +1103,8 @@ private:
     const double exclude = reason == TaskResultMsg::PERMANENT ? kInf :
       reason == TaskResultMsg::PREEMPTED ? preempt_exclude_sec_ : failure_exclude_sec_;
     const std::uint64_t held_version = active->version;   // onResult 之後 active 會清掉
-    const ReportCheck check = assignments_->onResult(msg.task_id, held_version, msg.success, now, exclude);
+    const ReleaseReason release = releaseReasonOf(msg, reason);
+    const ReportCheck check = assignments_->onResult(msg.task_id, held_version, msg.success, now, exclude, release);
     if (check != ReportCheck::ACCEPTED) {
       RCLCPP_WARN(get_logger(), "任務 %s 的回報拒絕（%s），任務狀態不變", name.c_str(), toString(check));
       return;
@@ -1221,6 +1252,10 @@ private:
       const bool fresh = have_state_ && now - last_state_ <= state_timeout_;
       status.telemetry_ok = fresh;
       participate = fresh && mode_ == RobotStateMsg::AUTO;
+      // 之後原因不明的結束（停止參與 → 任務不在路徑上）用這個原因（2026-11-25，TASK_RELEASE）
+      comm_->setReleaseHint(!fresh ? ReleaseReason::UNKNOWN : mode_ == RobotStateMsg::MANUAL ?
+        ReleaseReason::MANUAL_TAKEOVER : mode_ == RobotStateMsg::ESTOP ? ReleaseReason::EMERGENCY_STOP :
+        ReleaseReason::UNKNOWN);
     } else {
       status.telemetry_ok = true;
       participate = participate_ == "always";
@@ -1268,6 +1303,7 @@ private:
     }
     publishOutputs(now);
     publishAssignments(now);
+    publishPresence(now);
     dropOptionals(now);
     handleWatchdog(now);
     handleTimeouts();
@@ -2500,6 +2536,14 @@ private:
         a.step_index = p->step_index;
         a.milestones = milestoneNames(comm_->milestones(id, now));
       }
+      // 最近一次正式指派的結束（TASK_RELEASE 或推定，2026-11-25）
+      if (const auto rel = comm_->lastRelease(id)) {
+        a.released_executor = rel->executor;
+        a.released_assign_version = rel->version;
+        a.release_reason = static_cast<std::uint8_t>(rel->reason);
+        a.release_inferred = rel->inferred;
+        a.release_stamp = toRosTime(rel->t);
+      }
       if (gateway_) {
         if (const auto * known = gateway_->findTask(id)) {
           const TaskMeta & m = known->meta;
@@ -2523,6 +2567,31 @@ private:
     last_assignments_ = msg;
     msg.stamp = toRosTime(now);
     assignments_pub_->publish(msg);
+  }
+
+  void publishPresence(double now)
+  {
+    if (!presence_pub_ || now - presence_last_ < presence_period_) {
+      return;
+    }
+    presence_last_ = now;
+    PresencesMsg msg;
+    msg.stamp = toRosTime(now);
+    msg.agent_id = agent_id_;
+    for (const auto & [agent, n] : comm_->neighbors()) {
+      if (!n.has_status || n.gateway) {
+        continue;
+      }
+      swarm_interfaces::msg::AgentPresence p;
+      p.agent_id = agent;
+      p.participating = n.flags.participating;
+      p.position.x = n.position.x;
+      p.position.y = n.position.y;
+      p.position.z = n.position.z;
+      p.age_s = static_cast<float>(std::max(0.0, now - n.last_status));
+      msg.agents.push_back(p);
+    }
+    presence_pub_->publish(msg);
   }
 
   void publishTx(double now)
@@ -2866,6 +2935,9 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr capability_sub_;
   rclcpp::Service<InjectTaskSrv>::SharedPtr inject_srv_;
   rclcpp::Publisher<AssignmentsMsg>::SharedPtr assignments_pub_;
+  rclcpp::Publisher<PresencesMsg>::SharedPtr presence_pub_;
+  double presence_period_{0.5};
+  double presence_last_{-1e9};
   double assignments_period_{0.5};
   double assignments_last_{-1e9};
   bool assignments_sent_{false};

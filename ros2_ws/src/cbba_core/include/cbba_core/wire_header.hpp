@@ -74,6 +74,7 @@ enum class PacketType : std::uint8_t
   INCIDENT_UPDATE = 13,   // 組層級的 incident state：Proposal／Accepted／Rejected（版本 4，CB-4 第三批，2026-11-16），轉送
   TASK_REPORT = 14,       // 任務的執行結果 → 閘道（版本 5，任務欄位補齊 11，2026-11-18），轉送
   TASK_REPORT_ACK = 15,   // 閘道收到結果的確認 → 機器人，轉送
+  TASK_RELEASE = 16,      // 正式指派的結束與原因（2026-11-25，事件狀態確認），轉送；沒升級的節點在 parseHeader 丟掉
 };
 
 constexpr std::uint16_t kMagic = 0x4342;

@@ -157,6 +157,21 @@ bool CbbaComm::mergeAssignment(TaskId task_id, const Assignment & a)
   if (!newerThan(a, cur)) {
     return false;
   }
+  // 別台已承擔（保留、執行中）的指派被換掉，但還沒收到它的 TASK_RELEASE：先推定（持有者失聯 → LOST_COMMUNICATION，
+  // 否則 UNKNOWN）；之後收到明確的會蓋掉（2026-11-25，事件狀態確認設計第 5 節「只有 holder 改變時不能直接判定為搶占」）
+  if (isLocking(cur.state) && cur.assignee != kNoAgent && cur.assignee != id() && a.assignee != cur.assignee) {
+    const auto stamp = agent_.stamps().find(cur.assignee);
+    const bool lost = stamp == agent_.stamps().end() || last_now_ - stamp->second > config_.lost_timeout;
+    ReleaseRecord rec;
+    rec.executor = cur.assignee;
+    rec.version = cur.version;
+    rec.reason = lost ? ReleaseReason::LOST_COMMUNICATION : ReleaseReason::UNKNOWN;
+    rec.t = last_now_;
+    rec.inferred = true;
+    if (recordRelease(task_id, rec)) {
+      ++stats_.releases_inferred;
+    }
+  }
   cur = a;
   dirty_ = true;   // 盡快傳給鄰居
   return true;
@@ -190,13 +205,22 @@ bool CbbaComm::confirmAssignment(TaskId task_id, std::uint64_t version, AssignSt
   return true;
 }
 
-bool CbbaComm::endAssignment(TaskId task_id)
+bool CbbaComm::endAssignment(TaskId task_id, ReleaseReason reason)
 {
   const Assignment cur = assignment(task_id);
   if (cur.assignee != id() || cur.state == AssignState::NONE || !isOpen(task_id) ||
     completions_.count(task_id) > 0)
   {
     return false;
+  }
+  if (isLocking(cur.state)) {
+    // 已承擔的指派結束：告訴全隊原因（待接受的沒有承擔過，不送）
+    ReleaseRecord rec;
+    rec.executor = id();
+    rec.version = cur.version;
+    rec.reason = reason != ReleaseReason::UNKNOWN ? reason : release_hint_;
+    rec.t = last_now_;
+    queueRelease(task_id, rec, last_now_);
   }
   const std::uint64_t version = std::max(cur.version, used_versions_[task_id]) + 1;
   assignments_[task_id] = Assignment{version, kNoAgent, AssignState::NONE};
@@ -252,6 +276,12 @@ void CbbaComm::takeOverLost(double now)
       continue;
     }
     const std::uint64_t version = std::max(assignment(task_id).version, used_versions_[task_id]) + 1;
+    ReleaseRecord rec;
+    rec.executor = holder;
+    rec.version = assignment(task_id).version;
+    rec.reason = ReleaseReason::LOST_COMMUNICATION;
+    rec.t = now;
+    queueRelease(task_id, rec, now);   // 替失聯的持有者告訴全隊（2026-11-25）
     assignments_[task_id] = Assignment{version, kNoAgent, AssignState::NONE};
     used_versions_[task_id] = version;
     dirty_ = true;
@@ -301,7 +331,7 @@ void CbbaComm::countFailure(TaskId task_id, double now)
 }
 
 ReportCheck CbbaComm::reportResult(TaskId task_id, bool success, std::uint64_t version, double now,
-  double exclude_sec)
+  double exclude_sec, ReleaseReason release_reason)
 {
   if (!isOpen(task_id)) {
     return ReportCheck::NOT_OPEN;
@@ -315,7 +345,7 @@ ReportCheck CbbaComm::reportResult(TaskId task_id, bool success, std::uint64_t v
   }
   if (!success) {
     // 執行失敗：結束指派（新版本）、交回競標池，自己 exclude_sec 秒內不再出價；任務保留，不送 TASK_CLOSE
-    endAssignment(task_id);
+    endAssignment(task_id, release_reason);
     markChanged(agent_.excludeTask(task_id, now, exclude_sec));
     return ReportCheck::ACCEPTED;
   }
@@ -471,7 +501,7 @@ void CbbaComm::expireTasks(double now)
     markChanged(agent_.excludeTask(task_id, now, kInf));
     const Assignment a = assignment(task_id);
     if (a.assignee == id() && a.state != AssignState::NONE && !completionPending(task_id)) {
-      endAssignment(task_id);
+      endAssignment(task_id, ReleaseReason::TASK_CANCELLED);   // 過期
     }
   }
   // 建立者：還開著的過期任務送 TASK_CLOSE（剛判定的，或建立者離線期間過期、回來才看到的都在 expired_ 裡）
@@ -678,6 +708,7 @@ void CbbaComm::receive(const std::uint8_t * data, std::size_t size, double now)
     case PacketType::TASK_REPORT_ACK: onTaskReportAck(bytes, now); break;
     case PacketType::TASK_PROGRESS: onTaskProgress(bytes, now); break;
     case PacketType::INCIDENT_UPDATE: onIncidentUpdate(bytes, now); break;
+    case PacketType::TASK_RELEASE: onTaskRelease(bytes, now); break;
   }
 }
 
@@ -795,6 +826,7 @@ std::vector<Bytes> CbbaComm::poll(double now)
   // 偵測：機器人送佇列裡到期的；閘道送確認
   sendDetections(now);
   sendReports(now);
+  sendReleases(now);
 
   std::vector<Bytes> out;
   out.swap(outbox_);
@@ -2003,7 +2035,7 @@ void CbbaComm::applyRevision(const wire::RelayHeader & origin, const Task & task
     ++stats_.reauctions;
     const Assignment a = assignment(task.id);
     if (a.assignee == id() && a.state != AssignState::NONE) {
-      endAssignment(task.id);
+      endAssignment(task.id, ReleaseReason::REVISION_CHANGED);
     }
   }
   if (task.ext.spec_length == 0) {
@@ -2847,6 +2879,119 @@ std::vector<ReceivedReport> CbbaComm::takeReports()
   std::vector<ReceivedReport> out;
   out.swap(received_rep_);
   return out;
+}
+
+// ===========================================================================
+// TASK_RELEASE（2026-11-25，事件狀態確認）
+// ===========================================================================
+static_assert(wire::kMaxReleaseReasonCode == kMaxReleaseReason, "TASK_RELEASE 的原因上限要一致");
+
+const char * releaseReasonName(ReleaseReason reason)
+{
+  switch (reason) {
+    case ReleaseReason::UNKNOWN: return "UNKNOWN";
+    case ReleaseReason::PREEMPTED: return "PREEMPTED";
+    case ReleaseReason::MANUAL_TAKEOVER: return "MANUAL_TAKEOVER";
+    case ReleaseReason::EMERGENCY_STOP: return "EMERGENCY_STOP";
+    case ReleaseReason::LOST_COMMUNICATION: return "LOST_COMMUNICATION";
+    case ReleaseReason::BATTERY_LOW: return "BATTERY_LOW";
+    case ReleaseReason::REVISION_CHANGED: return "REVISION_CHANGED";
+    case ReleaseReason::TASK_CANCELLED: return "TASK_CANCELLED";
+    case ReleaseReason::EXECUTION_FAILED: return "EXECUTION_FAILED";
+  }
+  return "?";
+}
+
+std::optional<ReleaseRecord> CbbaComm::lastRelease(TaskId task_id) const
+{
+  const auto it = releases_.find(task_id);
+  if (it == releases_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+bool CbbaComm::recordRelease(TaskId task_id, const ReleaseRecord & rec)
+{
+  const auto it = releases_.find(task_id);
+  if (it != releases_.end()) {
+    const ReleaseRecord & old = it->second;
+    if (rec.version < old.version) {
+      return false;   // 比已知的舊
+    }
+    if (rec.version == old.version && rec.executor == old.executor &&
+      (rec.inferred || (!old.inferred && old.reason == rec.reason)))
+    {
+      return false;   // 同一次：推定的不蓋明確的；明確的重複（錯開的 3 份、轉送）不用再記
+    }
+  }
+  releases_[task_id] = rec;
+  return true;
+}
+
+void CbbaComm::queueRelease(TaskId task_id, const ReleaseRecord & rec, double now)
+{
+  recordRelease(task_id, rec);
+  ReleaseTx tx;
+  tx.task = task_id;
+  tx.rec = rec;
+  const auto task = agent_.tasks().find(task_id);
+  tx.revision = task != agent_.tasks().end() ? task->second.revision : 0;
+  tx.due = {now, now + 0.3, now + 1.0};
+  release_tx_.push_back(tx);
+}
+
+void CbbaComm::sendReleases(double now)
+{
+  for (auto it = release_tx_.begin(); it != release_tx_.end();) {
+    if (it->due.empty()) {
+      it = release_tx_.erase(it);
+      continue;
+    }
+    if (now >= it->due.front()) {
+      const bool retry = it->due.size() < 3;   // 錯開的第 2、3 份是補掉包
+      it->due.erase(it->due.begin());
+      const wire::Header h = newHeader(PacketType::TASK_RELEASE);   // 每次都換新序號（協定的規則）
+      wire::TaskReleaseBody b;
+      b.relay = wire::originOf(h);
+      b.task_id = it->task;
+      b.revision = it->revision;
+      b.executor = it->rec.executor;
+      b.assign_version = it->rec.version;
+      b.reason = static_cast<std::uint8_t>(it->rec.reason);
+      b.t_ms = static_cast<std::uint64_t>(std::llround(std::max(it->rec.t, 0.0) * 1e3));
+      dedup_.firstSeen(PacketType::TASK_RELEASE, b.relay, now);
+      ++stats_.releases_sent;
+      send(wire::encodeTaskRelease(h, b), PacketType::TASK_RELEASE, retry ? TxKind::RETRY : TxKind::BASE);
+    }
+    ++it;
+  }
+}
+
+void CbbaComm::onTaskRelease(const Bytes & bytes, double now)
+{
+  const auto b = wire::decodeTaskRelease(bytes);
+  if (!b) {
+    ++stats_.malformed;
+    return;
+  }
+  if (!dedup_.firstSeen(PacketType::TASK_RELEASE, b->relay, now)) {
+    ++stats_.duplicates;
+    return;
+  }
+  if (rejectedOrigin(b->relay)) {
+    ++stats_.conflict_dropped;
+    return;
+  }
+  if (b->relay.origin_id != id()) {
+    relay(bytes);
+  }
+  ReleaseRecord rec;
+  rec.executor = b->executor;
+  rec.version = b->assign_version;
+  rec.reason = static_cast<ReleaseReason>(b->reason);
+  rec.t = now;   // 本機收到的時刻（寬限期用本機時鐘算，不受對時誤差影響）
+  recordRelease(b->task_id, rec);
 }
 
 void CbbaComm::sendReports(double now)

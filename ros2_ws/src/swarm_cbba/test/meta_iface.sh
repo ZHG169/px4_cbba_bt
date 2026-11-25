@@ -44,8 +44,8 @@ inject() {
     > $L/inject_$1.log 2>&1
 }
 field() { grep -o "$2=[^,)]*" $L/inject_$1.log | head -1 | cut -d= -f2; }
-spec_of() { timeout 3 ros2 topic echo --once --full-length --field spec /v60/current_task swarm_interfaces/msg/Task 2>/dev/null; }
-current() { timeout 3 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
+spec_of() { timeout 8 ros2 topic echo --once --full-length --field spec /v60/current_task swarm_interfaces/msg/Task 2>/dev/null; }
+current() { timeout 8 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 # ros2 topic echo 偶爾在 timeout 內拿不到（剛啟動、探索慢）：判斷用同一次讀到的值，不再另外讀一次
 wait_current() {   # wait_current task_id 秒
   local t=0 c
@@ -56,7 +56,7 @@ wait_current() {   # wait_current task_id 秒
 wait_x() {
   local t=0 x
   while [ $t -lt $2 ]; do
-    x=$(timeout 3 ros2 topic echo --once --field position.x /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1)
+    x=$(timeout 8 ros2 topic echo --once --field position.x /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1)
     [ "${x%%.*}" = "$1" ] && { echo "$x"; return 0; }
     sleep 1; t=$((t+1))
   done

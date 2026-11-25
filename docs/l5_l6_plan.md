@@ -246,6 +246,22 @@ DISPATCHED、之後的偵測交給子事件；子事件完成也等值班判斷�
 - 節點：`incident_iface.sh`（N1 火 13 筆、N3 改成 AWAITING_REVIEW → 值班確認完成 → RESOLVED）、`watch_iface.sh`（W1 30 拍）
 - itest group：`review_and_resolve`（測試當值班按確認完成）取代等 RESOLVED；火的偵測串流 2～3 s → 6 s
 
+## 4.7 階段二：釋放原因與到場保留（第 11 點，2026-11-25；測過：單元、節點腳本、itest `20261125_221134_group` 31／31）
+
+照〈CBBA 指派、釋放與事件狀態確認設計〉PDF 第 1～3、5、6 節。
+
+| 層 | 內容 |
+|---|---|
+| 協定 | TASK_RELEASE（種類 16，63 B，轉送；協定版本仍是 5，見 `cbba_core/doc/protocol.md` 第十節）；`CbbaComm::endAssignment(reason)`、`setReleaseHint`、`lastRelease`、推定（UNKNOWN／LOST）；失聯接手送 LOST_COMMUNICATION |
+| cbba_node | robot_state 的 mode → 原因提示（MANUAL → MANUAL_TAKEOVER、ESTOP → EMERGENCY_STOP）；BT 的失敗回報 → 原因（`releaseReasonOf`）；`assignments` 帶 `released_executor`、`released_assign_version`、`release_reason`、`release_inferred`、`release_stamp`；閘道發 `agent_presence`（各載具位置、`age_s`、參與，0.5 s；參數 `publish_agent_presence`、`agent_presence_period`）。swarm_interfaces 2.15.0 |
+| event_manager | `PresenceTracker`（`swarm_events/presence.hpp`）：目前持有者的有效到場進度要它的狀態沒失聯（> 1.5 s 不確定、> 10 s 不算到場）；持有者換掉時依原因：搶占、電量、改版、取消、執行失敗 → 清；平板接管 → 5 m 內、60 s 內保留（離開半徑立即清）；急停 → 5 m 內、沒失聯就保留，只算到場（停止 EXECUTING），安全告警一次；失聯 → 狀態 10 s 內保留；原因不明 → 寬限 5 s（期間收到明確的照它）。每 200 ms 重新檢查。參數 `onsite_radius_m`、`presence_state_timeout_s`、`manual_takeover_max_s`、`lost_communication_s`、`unknown_reason_s` |
+
+「現場」用角色的任務點（展開時的位置，站開 2.5 m 在 5 m 內），不是事件位置：前後包夾、觀察者的任務點離事件 3～6 m。
+
+測試（使用者 11/25 跑過）：cbba_core 的 `test_wire_task_release`、`test_task_release`（明確原因到閘道、提示、待接受不送、執行失敗、推定與更正、失聯接手）、
+`test_wire_header`（種類 16）；swarm_events 的 `test_presence`（PDF 第 6 節的案例）；回歸：cbba_core 全部、swarm_events、節點腳本、itest group。
+節點腳本讀話題的 `timeout 3 ros2 topic echo` 改成 8 s（八個容器都在跑時 CLI 3 s 內常常還沒讀到，cb4c D1、report R1 因此誤判）。
+
 ## 5. 先不做（之後再說）
 
 - L1 偵測器（人員、煙霧、熱像、遺留物）、L4 的 VLM 模型與信心校準：要有影像、模型、GPU；照 2-1，感知用離線評估集另外驗證。

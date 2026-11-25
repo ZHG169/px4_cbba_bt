@@ -518,7 +518,7 @@ void AssignmentManager::accept(const Pending & p, double now)
   if (active_ && active_->task != p.task) {
     // 搶占：被中斷的任務結束這次指派、任務保留（重新開放競標），不送 TASK_CLOSE
     info("中斷 " + name(active_->task, active_->version) + "（任務保留，重新開放競標）");
-    comm_.endAssignment(active_->task);
+    comm_.endAssignment(active_->task, ReleaseReason::PREEMPTED);
     active_.reset();
   }
   if (!comm_.confirmAssignment(p.task, p.version, AssignState::ACTIVE)) {
@@ -598,12 +598,12 @@ void AssignmentManager::onResponse(
 }
 
 ReportCheck AssignmentManager::onResult(TaskId task, std::uint64_t version, bool success, double now,
-  double exclude_sec)
+  double exclude_sec, ReleaseReason release_reason)
 {
   if (!active_ || active_->task != task || active_->version != version) {
     return ReportCheck::STALE;
   }
-  const ReportCheck check = comm_.reportResult(task, success, version, now, exclude_sec);
+  const ReportCheck check = comm_.reportResult(task, success, version, now, exclude_sec, release_reason);
   if (check == ReportCheck::ACCEPTED) {
     active_.reset();
     assigned_changed_ = true;

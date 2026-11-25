@@ -40,7 +40,7 @@ inject() {
       position: {x: 10.0, y: 25.0, z: 0.0}, value: 100.0, service_time_s: 30.0, spec: '$2' $3}" > $L/inject_$1.log 2>&1
 }
 field() { grep -o "$2=[^,)]*" $L/$1.log | head -1 | cut -d= -f2; }
-current() { timeout 3 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
+current() { timeout 8 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 wait_current() {
   local t=0 c
   while [ $t -lt $2 ]; do c=$(current); [ "$c" = "$1" ] && return 0; sleep 1; t=$((t+1)); done

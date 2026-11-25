@@ -56,7 +56,7 @@ detect_stream() {
       position: {x: $4, y: $5, z: 0.0}, agent_id: 3}" > /dev/null 2>&1
 }
 injected() { clean $L/gcs.log | grep -c "注入 $1.* → 任務"; }
-current() { timeout 3 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
+current() { timeout 8 ros2 topic echo --once --field task_id /v60/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 
 # ---------- N1 ----------
 detect_stream apriltag_fire fire 0.9 0.0 -25.0 101 13

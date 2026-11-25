@@ -33,6 +33,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/EventIncident.msg"
   "msg/VlmRequest.msg"
   "msg/VlmResult.msg"
+  "msg/AgentPresence.msg"
+  "msg/AgentPresences.msg"
   "srv/ManualOverride.srv"
   "srv/InjectTask.srv"
   "srv/ApproveTask.srv"

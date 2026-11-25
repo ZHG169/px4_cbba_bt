@@ -665,7 +665,7 @@ yard 座標〔無人機在 PAD_1～3、狗在 DOCK_1～3〕、UAV 5／狗 3 m/s�
    伯宇的 bt_ws 快照在 `docs/reference/`（不進 repo），他有自己的 `event_bridge`（要退場）。R1～R8 commit `f431664`（11/25）。
    **11/25 和伯宇的規則逐條對齊（16 點，`l5_l6_plan.md` 4.6）**：階段一測過（單元、節點腳本、itest `20261125_153438_group` 31／31；AWAITING_REVIEW＋重新派遣〔swarm_interfaces 2.14.0〕、
    `dispatch.theta_low`／`auto_promote`、`resolution.mode`、判真只在 ON_SITE、升級後只在正式指派恢復、區域的 `restricted_hours`、
-   火煙 L2 照他〔5 s〕、`inspect.location`、假身體照 `standoff_m` 站開）；階段二（第 11 點釋放原因 TASK_RELEASE，照〈事件狀態確認設計〉PDF）還沒做
+   火煙 L2 照他〔5 s〕、`inspect.location`、假身體照 `standoff_m` 站開），commit `d7541a9`；**階段二（第 11 點，`l5_l6_plan.md` 4.7）測過（itest `20261125_221134_group` 31／31）**：TASK_RELEASE（種類 16，協定仍是 5）、swarm_interfaces 2.15.0（`TaskAssignment` 的釋放紀錄、`agent_presence`）、event_manager 的 `PresenceTracker`
 1. ~~itest group 補到 G21、三個連續場景、影片~~（11/20～23 完成、commit：`a3dd0a6` 核心與介面〔能做的動作由註冊表推導、協同出價第一次就算等待、`home_position`、`Task.assignment_version`〕、`e653472` itest 三場景、`75a08e6` 文件）。
    三場景：場景一入侵＋火警閉環 14、場景二資源不足＋失聯＋降級 6、場景三禁區＋協同排程＋搶占 5（`GroupSuite.scene1～3`；任務點依 `--seed` 在 yard 隨機；假身體繞開禁入區；影片原速、監控版面）。
    踩過的：G8 讀錯數字（得標者自己的 log 只有第一筆，改看別台的 winner_bid）；G17 返航點（cbba_node 重開後變成重開的地方 → 參數 `home_position`）；G6 禁區邊線（safe anchor 往外 0.5 m）

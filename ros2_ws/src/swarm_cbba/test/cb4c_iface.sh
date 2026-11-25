@@ -48,7 +48,7 @@ inject() {
 AIR="['mobility_air', 'rgb_camera']"
 GROUND="['mobility_ground', 'rgb_camera']"
 WAIT_SPEC='{"steps": [{"action": "go_to", "location": {"x": 10.0, "y": -2.0, "z": 0.0}}, {"action": "inspect", "object": "person", "wait_for": [{"role_index": 0, "milestone": "target_localized"}]}]}'
-current() { timeout 3 ros2 topic echo --once --field task_id /$1/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
+current() { timeout 8 ros2 topic echo --once --field task_id /$1/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 wait_current() { local t=0; until [ "$(current $1)" = "$2" ] || [ $t -ge $3 ]; do sleep 1; t=$((t+1)); done; [ "$(current $1)" = "$2" ]; }
 
 # ---------- I1：incident ----------

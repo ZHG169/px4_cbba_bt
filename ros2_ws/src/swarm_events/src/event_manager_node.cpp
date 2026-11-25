@@ -22,6 +22,10 @@
 // 2026-11-25（docs/l5_l6_plan.md 4.6）：必要角色都完成 → AWAITING_REVIEW（事件類型 resolution.mode operator_review）或 RESOLVED（auto）；
 //   resolve_incident 的 verdict REDISPATCH = 值班重新派遣（AWAITING_REVIEW 才有效）；判真只在 ON_SITE；
 //   assign_state PENDING（還沒正式指派）不算 ASSIGNED（升級後只有正式指派才恢復）
+// 2026-11-25 階段二（l5_l6_plan.md 4.7）：到場保留（swarm_events::PresenceTracker）：assignments 的釋放紀錄（TASK_RELEASE）＋
+//   閘道的 agent_presence（位置、新鮮度）→ 持有者換掉時依原因保留或清掉「已到場」；每 200 ms 重新檢查（寬限期、離開現場）。
+//   參數 onsite_radius_m（5）、presence_state_timeout_s（1.5）、manual_takeover_max_s（60）、lost_communication_s（10）、
+//   unknown_reason_s（5）。沒有 agent_presence（閘道沒發）時：目前持有者的進度照舊；換掉後只有原因不明的寬限會保留
 //   證據：偵測的 attrs（JSON）帶 snapshot_uri、clip_uri、evidence_uri → 注入時帶給閘道（evidence_uri、camera_ids…）
 //   告警風暴（2-1 案例 9）：storm_max_per_zone（3；0 = 不合併）、storm_rule（zone_patrol）
 //   approval_event_types：這些事件類型的派遣一律要值班核准（場域政策；例如 itest 的 fire；注入時才讀，可以 ros2 param set）
@@ -37,6 +41,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -52,6 +57,8 @@
 #include "swarm_events/event_rules.hpp"
 #include "swarm_events/expander.hpp"
 #include "swarm_events/incident_manager.hpp"
+#include "swarm_events/presence.hpp"
+#include "swarm_interfaces/msg/agent_presences.hpp"
 #include "swarm_interfaces/msg/approval_state.hpp"
 #include "swarm_interfaces/msg/detection.hpp"
 #include "swarm_interfaces/msg/event_incident.hpp"
@@ -132,6 +139,14 @@ public:
     cfg.max_unreachable = static_cast<int>(declare_parameter<int64_t>("max_unreachable", 2));
     cfg.escalated_notify_s = declare_parameter<double>("escalated_notify_s", 30.0);
     cfg.upgrade_on_real = declare_parameter<bool>("upgrade_on_real", false);
+    // 到場保留（2026-11-25，事件狀態確認；swarm_events/presence.hpp）
+    swarm_events::PresenceConfig pc;
+    pc.onsite_radius_m = declare_parameter<double>("onsite_radius_m", pc.onsite_radius_m);
+    pc.state_timeout_s = declare_parameter<double>("presence_state_timeout_s", pc.state_timeout_s);
+    pc.manual_takeover_max_s = declare_parameter<double>("manual_takeover_max_s", pc.manual_takeover_max_s);
+    pc.lost_communication_s = declare_parameter<double>("lost_communication_s", pc.lost_communication_s);
+    pc.unknown_reason_s = declare_parameter<double>("unknown_reason_s", pc.unknown_reason_s);
+    presence_ = swarm_events::PresenceTracker(pc);
     // 注入時才讀（可以用 ros2 param set 改；要清空時給一個不存在的名稱，例如 ['none']）
     declare_parameter<std::vector<std::string>>("approval_event_types", std::vector<std::string>{});
     if (registry_dir.empty() || site_dir.empty()) {
@@ -209,7 +224,19 @@ public:
           m.evidence.c_str());
           handle(manager_->onVlmResult(m.event_id, m.verdict, m.confidence, nowSec()));
         });
-    timer_ = create_wall_timer(std::chrono::milliseconds(200), [this]() {handle(manager_->step(nowSec()));});
+    presence_sub_ = create_subscription<swarm_interfaces::msg::AgentPresences>("agent_presence", reliable,
+        [this](const swarm_interfaces::msg::AgentPresences & m) {
+          const double now = nowSec();
+          for (const auto & a : m.agents) {
+            seen_[a.agent_id] = SeenAgent{a.position.x, a.position.y, a.age_s, now};
+          }
+        });
+    timer_ = create_wall_timer(std::chrono::milliseconds(200), [this]() {
+          std::vector<Action> acts = manager_->step(nowSec());
+          const auto more = recheckPresence(nowSec());   // 寬限期到期、載具離開現場
+          acts.insert(acts.end(), more.begin(), more.end());
+          handle(acts);
+        });
     RCLCPP_INFO(get_logger(), "事件範本 %s：%zu 條規則；自動派遣 %s、VLM %s、上班時段 %d～%d 時、告警風暴上限 %d%s",
       rules_file.c_str(), rules_.rules.size(), auto_dispatch_ ? "開" : "關", cfg.vlm_enabled ? "開" : "關",
       cfg.on_hours_start, cfg.on_hours_end, cfg.storm_max_per_zone,
@@ -339,16 +366,97 @@ private:
           continue;
         }
       }
-      const RoleState st = roleOf(t);
-      auto & last = assign_state_[t.task_id];   // 一開始 PLANNED：還沒指派的不用報
-      if (last == st) {
-        continue;
-      }
-      last = st;
-      const auto more = manager_->onRoleState(it->second.first, it->second.second, st, "", nowSec());
+      last_assignment_[t.task_id] = t;
+      const auto more = applyRole(t.task_id, nowSec());
       acts.insert(acts.end(), more.begin(), more.end());
     }
     handle(acts);
+  }
+
+  // 一個角色任務：有效進度（roleOf）＋釋放原因與載具位置（PresenceTracker）→ 角色狀態，變了才交給 IncidentManager
+  std::vector<Action> applyRole(std::uint64_t task_id, double now)
+  {
+    const auto ta = last_assignment_.find(task_id);
+    const auto it = task_role_.find(task_id);
+    if (ta == last_assignment_.end() || it == task_role_.end()) {
+      return {};
+    }
+    const auto & t = ta->second;
+    swarm_events::RoleObservation obs;
+    obs.base = roleOf(t);
+    obs.assignee = t.assignee_id;
+    obs.assign_version = t.assign_version;
+    obs.has_release = t.released_assign_version != 0;
+    obs.released_executor = t.released_executor;
+    obs.released_version = t.released_assign_version;
+    obs.release_reason = static_cast<cbba_core::ReleaseReason>(t.release_reason);
+    const auto inj = injected_.find(it->second.first);
+    if (inj != injected_.end()) {
+      for (const auto & r : inj->second.plan.roles) {
+        if (r.role == it->second.second) {
+          obs.site_x = r.x;
+          obs.site_y = r.y;
+        }
+      }
+    }
+    const auto res = presence_.update(task_id, obs, [this, now](std::uint16_t agent) {
+          return seenAgent(agent, now);
+        }, now);
+    if (!res.note.empty()) {
+      RCLCPP_INFO(get_logger(), "%s 角色 %s：%s", it->second.first.c_str(), it->second.second.c_str(), res.note.c_str());
+    }
+    std::vector<Action> out;
+    if (!res.alert.empty()) {
+      Action a;
+      a.kind = Action::Kind::NOTIFY;
+      a.event_id = it->second.first;
+      a.text = it->second.first + " 角色 " + it->second.second + "：" + res.alert;
+      out.push_back(a);
+    }
+    auto & last = assign_state_[task_id];   // 一開始 PLANNED：還沒指派的不用報
+    if (last == res.state) {
+      return out;
+    }
+    last = res.state;
+    const auto more = manager_->onRoleState(it->second.first, it->second.second, res.state, "", now);
+    out.insert(out.end(), more.begin(), more.end());
+    return out;
+  }
+
+  std::vector<Action> recheckPresence(double now)
+  {
+    std::vector<Action> out;
+    for (auto it = last_assignment_.begin(); it != last_assignment_.end(); ) {
+      // 結束的角色（task_closed、取消）、結束的事件不再看
+      bool open = false;
+      const auto tr = task_role_.find(it->first);
+      if (tr != task_role_.end()) {
+        const auto * rec = manager_->find(tr->second.first);
+        if (rec != nullptr && !swarm_events::isTerminal(rec->state)) {
+          const auto rs = rec->roles.find(tr->second.second);
+          open = rs == rec->roles.end() || (rs->second.state != RoleState::DONE &&
+            rs->second.state != RoleState::CANCELLED && rs->second.state != RoleState::SKIPPED);
+        }
+      }
+      if (!open) {
+        presence_.forget(it->first);
+        it = last_assignment_.erase(it);
+        continue;
+      }
+      const auto more = applyRole(it->first, now);
+      out.insert(out.end(), more.begin(), more.end());
+      ++it;
+    }
+    return out;
+  }
+
+  std::optional<swarm_events::AgentSeen> seenAgent(std::uint16_t agent, double now) const
+  {
+    const auto it = seen_.find(agent);
+    if (it == seen_.end()) {
+      return std::nullopt;
+    }
+    return swarm_events::AgentSeen{it->second.x, it->second.y, it->second.age_s + (now - it->second.received)};
   }
 
   // 一筆分配（含進度）→ 角色狀態；進度只算目前正式指派版本、目前 revision 的
@@ -842,6 +950,18 @@ private:
   std::map<std::string, Injected> injected_;
   std::map<std::uint64_t, std::pair<std::string, std::string>> task_role_;   // task_id → (事件, 角色)
   std::map<std::uint64_t, RoleState> assign_state_;
+  // 到場保留（2026-11-25）：各角色任務最近一筆 assignments、各載具最近的狀態（agent_presence）
+  struct SeenAgent
+  {
+    double x{0.0};
+    double y{0.0};
+    double age_s{0.0};      // 閘道發布時的 age
+    double received{0.0};   // 本機收到的時刻
+  };
+  std::map<std::uint64_t, swarm_interfaces::msg::TaskAssignment> last_assignment_;
+  std::map<std::uint16_t, SeenAgent> seen_;
+  swarm_events::PresenceTracker presence_;
+  rclcpp::Subscription<swarm_interfaces::msg::AgentPresences>::SharedPtr presence_sub_;
   std::set<std::string> fallback_seen_;
   std::set<std::string> orphan_seen_;
   std::set<std::uint64_t> cancelled_;        // 已經送過取消的任務

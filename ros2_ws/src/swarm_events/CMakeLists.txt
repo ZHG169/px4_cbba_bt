@@ -18,7 +18,7 @@ find_package(swarm_cbba REQUIRED)   # swarm_cbba_registry：註冊表、場域�
 find_package(cbba_core REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
-add_library(swarm_events_core src/event_rules.cpp src/expander.cpp src/incident_manager.cpp)
+add_library(swarm_events_core src/event_rules.cpp src/expander.cpp src/incident_manager.cpp src/presence.cpp)
 target_include_directories(swarm_events_core PUBLIC include)
 target_link_libraries(swarm_events_core PUBLIC swarm_cbba::swarm_cbba_registry cbba_core::cbba_core_core
   yaml-cpp::yaml-cpp)
@@ -41,6 +41,9 @@ if(BUILD_TESTING)
   target_compile_definitions(test_incident_manager PRIVATE
     REGISTRY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../registry"
     SITE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../site-config/yard")
+  # 到場保留（2026-11-25，事件狀態確認）：不用註冊表
+  ament_add_gtest(test_presence test/test_presence.cpp)
+  target_link_libraries(test_presence swarm_events_core)
 endif()
 
 ament_package()

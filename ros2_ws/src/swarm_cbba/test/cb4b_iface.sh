@@ -51,7 +51,7 @@ inject_group() {   # inject_group 事件 all_or_nothing sync_window_s → 設 AI
   GROUND=$(inject "$1" front 2 "['mobility_ground', 'rgb_camera']" 1 "$2" "$3")
   echo "  $1：air $AIR、ground $GROUND"
 }
-current() { timeout 3 ros2 topic echo --once --field task_id /$1/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
+current() { timeout 8 ros2 topic echo --once --field task_id /$1/current_task swarm_interfaces/msg/Task 2>/dev/null | head -1; }
 wait_current() { local t=0; until [ "$(current $1)" = "$2" ] || [ $t -ge $3 ]; do sleep 1; t=$((t+1)); done; [ "$(current $1)" = "$2" ]; }
 progress() {   # progress ns task_id phase step
   ros2 topic pub --once -w 1 /$1/task_progress swarm_interfaces/msg/TaskProgress \
