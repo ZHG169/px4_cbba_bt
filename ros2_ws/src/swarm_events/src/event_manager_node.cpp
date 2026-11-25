@@ -20,7 +20,7 @@
 //   值班規則 R1～R4（照伯宇 event_bridge）：false_alarm_cooldown_s（300）、max_unreachable（2）、escalated_notify_s（30）、
 //     upgrade_on_real（false）；resolve_incident 的 verdict REAL = 判真
 // 2026-11-25（docs/l5_l6_plan.md 4.6）：必要角色都完成 → AWAITING_REVIEW（事件類型 resolution.mode operator_review）或 RESOLVED（auto）；
-//   resolve_incident 的 verdict REDISPATCH = 值班重新派遣（AWAITING_REVIEW 才有效）；判真只在 ON_SITE；
+//   resolve_incident 的 verdict REDISPATCH = 值班重新派遣（AWAITING_REVIEW 才有效）；判真在 ON_SITE、EXECUTING（2026-11-26）；
 //   assign_state PENDING（還沒正式指派）不算 ASSIGNED（升級後只有正式指派才恢復）
 // 2026-11-25 階段二（l5_l6_plan.md 4.7）：到場保留（swarm_events::PresenceTracker）：assignments 的釋放紀錄（TASK_RELEASE）＋
 //   閘道的 agent_presence（位置、新鮮度）→ 持有者換掉時依原因保留或清掉「已到場」；每 200 ms 重新檢查（寬限期、離開現場）。
@@ -569,7 +569,7 @@ private:
       const auto acts = manager_->confirmReal(req.event_id, who, nowSec());
       if (acts.empty()) {
         res.ok = false;
-        res.reason = std::string("判真只能用在已到場（ON_SITE）的事件（現在 ") + swarm_events::stateName(rec->state) + "）";
+        res.reason = std::string("判真只能用在已到場（ON_SITE、EXECUTING）的事件（現在 ") + swarm_events::stateName(rec->state) + "）";
         res.state = swarm_events::stateName(rec->state);
         return;
       }

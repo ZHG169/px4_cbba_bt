@@ -19,7 +19,7 @@
 // 值班規則（2026-11-23，照伯宇 event_bridge 11/18 定案的規則搬過來，docs/event_pipeline_unification.md R1～R4）：
 //   R1 誤報後同一處冷卻 false_alarm_cooldown_s：期間同類型、同一處的偵測只記錄、不開事件
 //   R2 同一個事件的載具到不了累計 max_unreachable 次（E_UNREACHABLE、E_TIMEOUT）→ ESCALATED、取消任務、不再派
-//   R3 值班判真（confirmReal）：只有 ON_SITE 能判（2026-11-25，〈事件狀態確認設計〉第 4 節）；留在現場、通知；
+//   R3 值班判真（confirmReal）：到場之後（ON_SITE、EXECUTING）才能判（2026-11-26；11/25 只允許 ON_SITE）；留在現場、通知；
 //      upgrade_on_real 時中信心的確認任務加派完整範本
 //   R4 升級之後有角色**正式指派**（閘道 assignments 的 RESERVED／ACTIVE）→ 回到 DISPATCHED 並通知值班；R2 到不了而升級的
 //      （任務已取消）、有降級子事件還在處理的不恢復。升級中的事件又有偵測，通知最多每 escalated_notify_s 一則
@@ -208,7 +208,7 @@ public:
     const std::string & fallback_rule, double now);
   // 值班結案（false_alarm = 標誤報）
   std::vector<Action> resolve(const std::string & event_id, bool false_alarm, const std::string & who, double now);
-  // R3 值班判真：只有 ON_SITE 才有效；回傳空 = 不適用
+  // R3 值班判真：ON_SITE、EXECUTING 才有效；回傳空 = 不適用
   std::vector<Action> confirmReal(const std::string & event_id, const std::string & who, double now);
   // 值班重新派遣（AWAITING_REVIEW 才有效）：照同一個範本派一個子事件（新的 event_id，閘道當成新的任務組），
   // 原本的事件回到 DISPATCHED；子事件結案時原本的跟著結案。回傳空 = 不適用

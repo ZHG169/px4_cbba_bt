@@ -220,7 +220,7 @@ C 批的內容（照上面）：閘道發布角色進度 → event_manager 聚�
 
 | 點 | 決定 | 做法（階段一） |
 |---|---|---|
-| 6 | 判真只在 ON_SITE（PDF 第 4 節） | `confirmReal` 改窄；服務的錯誤訊息跟著改 |
+| 6 | 判真只在 ON_SITE（PDF 第 4 節）→ **11/26 改成 ON_SITE、EXECUTING**（`dog_bt_iface.sh` 發現：狗到了立刻拍照，ON_SITE 幾乎不出現，值班沒機會按）。要「值班確認後才拍照」時做成等操作員核准的 gate，不是固定等幾秒（還沒做） | `confirmReal` 改窄（11/26 再放寬到 EXECUTING）；服務的錯誤訊息跟著改 |
 | 7 | 升級後只在**正式指派**時恢復並通知值班（PDF 第 4 節）；終態不恢復 | 所有「只通知值班」的升級都能恢復；節點的 `roleOf` 把 PENDING 當 PLANNED（只有 RESERVED／ACTIVE 算接手）；R2 到不了（任務已取消）、降級子事件還開著的不恢復 |
 | 8 | 展開器給 `go_to.location`、`standoff_m` 與 `inspect.location`；BT 在任務指派後用狗的實際位置算最終站點，Nav2 再確認可達 | `stepsJson` 沒寫 location 的 inspect 填看的目標（設備的位置，其他是事件位置）；itest 的假身體照 `standoff_m` 站開（收到任務時自己的位置連到目標）。**伯宇的 BT**：有 location 時也套用 `standoff_m` |
 | 9 | 門檻照伯宇：火、煙 0.7／0.2，其他 0.8／0.4 | `event_types.yaml` 的 `dispatch.theta_low`（有寫就用，沒寫才用 cost 算） |
@@ -261,6 +261,17 @@ DISPATCHED、之後的偵測交給子事件；子事件完成也等值班判斷�
 測試（使用者 11/25 跑過）：cbba_core 的 `test_wire_task_release`、`test_task_release`（明確原因到閘道、提示、待接受不送、執行失敗、推定與更正、失聯接手）、
 `test_wire_header`（種類 16）；swarm_events 的 `test_presence`（PDF 第 6 節的案例）；回歸：cbba_core 全部、swarm_events、節點腳本、itest group。
 節點腳本讀話題的 `timeout 3 ros2 topic echo` 改成 8 s（八個容器都在跑時 CLI 3 s 內常常還沒讀到，cb4c D1、report R1 因此誤判）。
+
+## 4.8 照伯宇規則的 yard 範本（2026-11-25；寫好，還沒測）
+
+伯宇的 yard（`v60_sim/config/yard_layout.yaml`）就是我們 `site-config/yard` 的同一個場景（設備、三隻狗的出生點＝DOCK_1～3 都一樣），
+所以不另建 8F 場域（R6 延後），先在 yard 用他的規則：`site-config/yard/event_rules_boyu.yaml`，規則名稱和 `event_rules.yaml` 相同、
+內容照他 event_bridge 的範本（每個事件 1 隻狗；入侵 go_to → track 30 s → speak → 通知值班；火、煙站開 2.5 m → inspect → 通知值班；
+確認與他沒有範本的種類用 single_dog_verify）。參數名稱照 2-1b（他的 BT 照 REG-2 對齊）。event_manager 的 `rules_file` 切換；
+預設照舊用 `event_rules.yaml`（itest group 不受影響）。他那邊 yard 沒有禁區檔、Nav2 地圖由 `make_yard.py` 產生（不進 git）：
+禁區用我們的 `zones.geojson`，Nav2 遮罩用 `zones_to_keepout.py` 產生。
+
+測試：`test_expander` 的 `BoyuRulesAreOneDogEach`（每種事件都能合法展開、1 隻狗、站開與步驟）。
 
 ## 5. 先不做（之後再說）
 

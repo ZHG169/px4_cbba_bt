@@ -853,8 +853,10 @@ std::vector<Action> IncidentManager::confirmReal(const std::string & event_id, c
 {
   std::vector<Action> out;
   auto it = events_.find(event_id);
-  // 只有 ON_SITE（2026-11-25，〈事件狀態確認設計〉第 4 節）：DISPATCHED 還沒到場、沒有現場依據；EXECUTING 已經在處置
-  if (it == events_.end() || it->second.state != EventState::ON_SITE) {
+  // 到場之後才有效：ON_SITE、EXECUTING（2026-11-26 使用者：狗到了常立刻開始拍照，ON_SITE 幾乎不出現，只允許 ON_SITE 值班就沒機會判真；
+  // 〈事件狀態確認設計〉第 4 節原本只允許 ON_SITE）。DISPATCHED 還沒到場、沒有現場依據。
+  // 要「值班確認後才拍照」時，該做成等操作員核准的 gate，不是固定等幾秒（還沒做，docs/l5_l6_plan.md 4.6）
+  if (it == events_.end() || (it->second.state != EventState::ON_SITE && it->second.state != EventState::EXECUTING)) {
     return out;
   }
   EventRecord & rec = it->second;

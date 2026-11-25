@@ -385,3 +385,40 @@ TEST(Expander, InspectLooksAtTheTargetNotTheStandPoint)
   EXPECT_DOUBLE_EQ(ts[1]["location"]["x"].as<double>(), dev->x);
   EXPECT_DOUBLE_EQ(ts[1]["location"]["y"].as<double>(), dev->y);
 }
+
+TEST(Expander, BoyuRulesAreOneDogEach)
+{
+  // site-config/yard/event_rules_boyu.yaml（照伯宇 event_bridge 的規則，2026-11-25）：每個事件都是 1 隻狗、沒有空中角色；
+  // 展開都通過 TaskSpec 檢查與機隊可行性；火、煙、確認的 go_to 站開 2.5 m；入侵是 track → speak → 通知值班
+  const auto rules = swarm_events::loadEventRules(std::string(SITE_DIR) + "/event_rules_boyu.yaml");
+  struct Case
+  {
+    const char * type;
+    double x, y;
+    const char * rule;   // 空 = 預設範本
+  };
+  const Case cases[] = {
+    {"perimeter_intrusion", -10.0, 15.0, ""}, {"fire", 20.0, -25.0, ""}, {"smoke", 20.0, -25.0, ""},
+    {"thermal_anomaly", -10.0, 15.0, ""}, {"left_object", 0.0, -25.0, ""}, {"fire", 0.0, -25.0, "single_dog_verify"},
+    {"fire", 0.0, -25.0, "zone_patrol"}};
+  for (const Case & c : cases) {
+    ExpandOptions opt;
+    opt.rule = c.rule;
+    const Plan plan = swarm_events::expand(incident(c.type, c.x, c.y), rules, fx().registry, fx().site, opt);
+    ASSERT_TRUE(plan.ok) << c.type << " " << c.rule << "：" << plan.code << " " << plan.reason;
+    ASSERT_EQ(plan.roles.size(), 1u) << c.type;
+    const auto st = steps(plan.roles[0]);
+    if (std::string(c.rule) != "zone_patrol") {
+      EXPECT_EQ(plan.roles[0].platform_code, 2) << c.type;   // quadruped
+    }
+    if (std::string(c.type) == "perimeter_intrusion") {
+      ASSERT_EQ(st.size(), 4u);
+      EXPECT_EQ(st[1]["action"].as<std::string>(), "track");
+      EXPECT_EQ(st[1]["params"]["duration_s"].as<int>(), 30);
+      EXPECT_EQ(st[2]["params"]["template"].as<std::string>(), "intrusion_warning");
+      EXPECT_EQ(st[3]["params"]["severity"].as<std::string>(), "critical");
+    } else if (std::string(c.rule) != "zone_patrol") {
+      EXPECT_DOUBLE_EQ(st[0]["params"]["standoff_m"].as<double>(), 2.5) << c.type;
+    }
+  }
+}

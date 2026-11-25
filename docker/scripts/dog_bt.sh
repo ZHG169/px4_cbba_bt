@@ -2,7 +2,13 @@
 # ============================================================
 #  [uav 容器] 模擬裡跑伯宇的狗 BT（task_manager，2026-10-27），身體用方塊（sim 容器的 fake_nav_body.py）
 #
+#  2026-11-26 起用伯宇 bt_ws 11/20（6273c0a）的 task_manager（8 個動作、讀 spec、step_status），加我們的 docker/dog/task_manager_1120.patch
+#  （對接清單第 1～3 項：2-1b 參數名稱、有 location 也套用 standoff_m、直接發 task_progress）；舊的 10/12 handoff＋兩個 patch 不再用
+#  （要用時 HANDOFF=<repo>/docs/handoff_uav_2026-10-12/bt dog_bt.sh build）。
+#
 #  用法：
+#    dog_bt.sh prepare                     從快照（BOYU_SRC，預設 docs/reference/bt_ws_2026-11-20_6273c0a/bt_ws/src）複製 task_manager、
+#                                          task_manager_interfaces 到 <repo>/dog_src，套 task_manager_1120.patch（會先刪掉舊的 dog_src）
 #    dog_bt.sh build                       編譯伯宇的 task_manager、task_manager_interfaces（handoff；2026-11-11 起介接層 task_id 改 uint64，見 docker/dog/task_manager_uint64.patch）
 #                                          到 <repo>/dog_ws（overlay 在 ros2_ws/install 上；不碰共用的 ros2_ws/build、install）
 #    dog_bt.sh start <ns> <機號> [任務檔]     啟動一隻狗的 task_manager（前景；itest 用 docker exec -d 開）；
@@ -23,18 +29,29 @@
 #                                         沒建時閒置中收到的外部任務不會開跑（task_manager_node.cpp 第 228 行）
 #  他程式裡寫死的全域話題：/emergency_stop（3 隻一起急停）、/start_mission（3 隻一起重新載入任務檔）
 #
-#  環境變數：HANDOFF（預設 <repo>/docs/handoff_uav_2026-10-12/bt：伯宇的原檔，不進 repo）、DOG_WS（預設 <repo>/dog_ws）
+#  環境變數：HANDOFF（預設 <repo>/dog_src：prepare 準備的副本，不進 repo）、BOYU_SRC、DOG_WS（預設 <repo>/dog_ws）
 # ============================================================
 set -eo pipefail
 
 REPO="${CBBA_REPO:-/home/ncrl/CBBA_BT}"
-HANDOFF="${HANDOFF:-${REPO}/docs/handoff_uav_2026-10-12/bt}"
+HANDOFF="${HANDOFF:-${REPO}/dog_src}"
+BOYU_SRC="${BOYU_SRC:-${REPO}/docs/reference/bt_ws_2026-11-20_6273c0a/bt_ws/src}"
 DOG_WS="${DOG_WS:-${REPO}/dog_ws}"
 
 source /opt/ros/jazzy/setup.bash
 source "${REPO}/ros2_ws/install/setup.bash"
 
 case "${1:-}" in
+    prepare)
+        if [ ! -d "${BOYU_SRC}/task_manager" ] || [ ! -d "${BOYU_SRC}/task_manager_interfaces" ]; then
+            echo "找不到伯宇的快照：${BOYU_SRC}（不在 repo 裡，要另外放）"; exit 1
+        fi
+        rm -rf "${REPO}/dog_src"
+        mkdir -p "${REPO}/dog_src"
+        cp -r "${BOYU_SRC}/task_manager" "${BOYU_SRC}/task_manager_interfaces" "${REPO}/dog_src/"
+        (cd "${REPO}/dog_src" && patch -p1 < "${REPO}/docker/dog/task_manager_1120.patch")
+        echo "完成：${REPO}/dog_src（接著 dog_bt.sh build；換過版本要先刪 ${DOG_WS}）"
+        ;;
     build)
         if [ ! -d "${HANDOFF}/task_manager" ] || [ ! -d "${HANDOFF}/task_manager_interfaces" ]; then
             echo "找不到伯宇的 task_manager：${HANDOFF}（handoff 不在 repo 裡，要另外放）"; exit 1
@@ -63,7 +80,9 @@ case "${1:-}" in
             -p mission_file:="${MISSION}" -p bt_file:="${SHARE}/bt/mission.xml" \
             -p autostart:=true -p agent_id:="${ID}" \
             -p nav_action:="/${NS}/navigate_to_pose" -p ptz_action:="/${NS}/ptz_inspect" \
-            -p base_frame:="${NS}/base_link" -p battery_topic:="/${NS}/battery"
+            -p base_frame:="${NS}/base_link" -p battery_topic:="/${NS}/battery" \
+            -p speak_templates_file:="${SHARE}/config/speak_templates.yaml" \
+            -p task_update_topic:="/${NS}/task_update" -p task_kind_topic:="/${NS}/task_kind"
         ;;
     stop)
         # 比對執行檔路徑（無人機的 BT 叫 uavN_task_manager、執行檔 uav_task_manager_node，不能被關到）
@@ -71,6 +90,6 @@ case "${1:-}" in
         echo "已關掉 task_manager"
         ;;
     *)
-        echo "用法：$0 build | start <ns> <機號> | stop"; exit 1
+        echo "用法：$0 prepare | build | start <ns> <機號> [任務檔] | stop"; exit 1
         ;;
 esac

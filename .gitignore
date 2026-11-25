@@ -11,6 +11,8 @@ ros2_ws/log/
 /log/
 # 伯宇的狗 BT 的 overlay（docker/scripts/dog_bt.sh build，原始碼在 docs/handoff_uav_*，也不進 repo）
 dog_ws/
+# 伯宇 11/20 的 task_manager 副本（dog_bt.sh prepare 從 docs/reference 的快照複製、套 docker/dog/task_manager_1120.patch；他的檔案，不進 repo）
+dog_src/
 
 # 第三方：由 docker/scripts/setup_px4_msgs.sh 依版本下載
 ros2_ws/src/px4_msgs/

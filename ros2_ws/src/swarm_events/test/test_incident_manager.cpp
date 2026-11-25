@@ -3,7 +3,7 @@
 // 9（告警風暴合併成區域巡查，C 批）；C 批的進度聚合（DISPATCHED → ON_SITE → EXECUTING，換人、改版後退回）；
 // 值班規則 R1～R4（照伯宇 event_bridge：誤報冷卻、到不了兩次升級、判真、升級後接手與通知限頻）；
 // 2026-11-25（l5_l6_plan.md 4.6）：AWAITING_REVIEW（任務完成等值班看照片）、重新派遣、θ_low 與 auto_promote、
-// 判真只在 ON_SITE、升級後只在正式指派時恢復、區域的禁入時段；火、煙照伯宇 watch_core 要 s ≥ 3.0 持續 5 s
+// 判真在 ON_SITE、EXECUTING（11/26 放寬）、升級後只在正式指派時恢復、區域的禁入時段；火、煙照伯宇 watch_core 要 s ≥ 3.0 持續 5 s
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -551,7 +551,7 @@ TEST(Incident, EscalatedWithoutFallbackRecoversAndThrottlesNotices)
 
 TEST(Incident, OperatorConfirmsReal)
 {
-  // R3：值班判真：只有 ON_SITE 有效（2026-11-25：DISPATCHED 還沒到場、EXECUTING 已在處置）；預設留在現場、通知；
+  // R3：值班判真：到場之後（ON_SITE、EXECUTING）才有效（2026-11-26；DISPATCHED 還沒到場）；預設留在現場、通知；
   // upgrade_on_real 時中信心的確認任務加派完整範本
   IncidentManager m(fx().registry, fx().site, fx().rules, config());
   const std::string id = confirmedFire(m);
@@ -564,7 +564,7 @@ TEST(Incident, OperatorConfirmsReal)
   EXPECT_TRUE(m.find(id)->verified_real);
   EXPECT_EQ(m.find(id)->state, EventState::ON_SITE);
   m.onRoleState(id, "ground_fire_verify", RoleState::EXECUTING, "", 8.0);
-  EXPECT_TRUE(m.confirmReal(id, "op_test", 8.5).empty());   // EXECUTING：不適用
+  EXPECT_FALSE(m.confirmReal(id, "op_test", 8.5).empty());   // EXECUTING：也可以（狗到了常立刻開始執行）
   m.resolve(id, false, "op_test", 9.0);
   EXPECT_TRUE(m.confirmReal(id, "op_test", 10.0).empty());   // 結案了：不適用
   // 中信心（VLM 0.5）先派 1 隻確認 → 判真 → 加派 perimeter_intrusion

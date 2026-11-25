@@ -1,0 +1,199 @@
+# 伯宇 bt_ws 11/20（6273c0a）的 task_manager 給 px4_cbba_bt 用的修改（2026-11-26，docs/event_pipeline_unification.md 的對接清單第 1～3 項）：
+#   1 step 參數收 2-1b 的名稱（standoff_m、duration_s、distance_m、severity…），舊名稱當別名
+#   2 第一步 go_to 有 location 又有 standoff_m：location 是目標，從狗目前的位置往它退 standoff_m 再站，面向它
+#   3 BT 直接發 /<ns>/task_progress（走路中、到場 arrived、開始 started、拍完 has_observation）；改版時重讀 current_task.spec
+# 套法：dog_bt.sh prepare（從 docs/reference 的快照複製到 dog_src/ 再 patch -p1）
+diff -ruN task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/task_manager/bt_nodes.hpp
+--- a/task_manager/include/task_manager/bt_nodes.hpp	2026-11-20 16:36:26.000000000 +0800
++++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-11-26 00:32:08.830146240 +0800
+@@ -97,6 +97,10 @@
+   int step = 0;                                                // the step in hand: its position in the list it came from, 0 = not from a list
+   std::vector<std::string> step_findings;                      // photos of the step in hand, moved into its record
+   std::function<void(const std::string&)> step_status_pub;     // /<ns>/step_status (std_msgs/String, JSON): one message per step state change
++  // px4_cbba_bt (2026-11-26): /<ns>/task_progress (swarm_interfaces/TaskProgress) to cbba_node, which carries it to the gateway
++  // (TASK_PROGRESS over the mesh): the incident goes ON_SITE / EXECUTING / AWAITING_REVIEW by it. Fed from stepStatus (CBBA tasks only).
++  // phase: TaskProgress::PHASE_* (2 EN_ROUTE, 3 ARRIVED, 4 EXECUTING); step_index from 0; milestone: one to add ("" = none)
++  std::function<void(TaskId task_id, std::uint8_t phase, int step_index, const std::string& milestone)> progress_pub;
+   struct OpenStep { bool on = false; std::string waypoint, action; int step = 0; } open_step;   // announced `running`, not closed yet
+   void record(Record r, bool announce = true);                 // fills step / failure_code / findings, stores it, announces done / failed
+   void stepStart(const std::string& wp, const std::string& action, int step_no);   // announces running
+@@ -164,6 +168,16 @@
+       + ",\"failure_code\":" + jstr(code) + ",\"detail\":" + jstr(detail) + ",\"findings\":[";
+   for (size_t i = 0; i < findings.size(); ++i) o += (i ? "," : "") + jstr(findings[i]);
+   g_ctx.step_status_pub(o + "]}");
++  // task_progress (px4_cbba_bt, 2026-11-26): the walk running = en route, the walk done = arrived, any other step running = executing;
++  // an inspect done = has an observation. done / failed of the task itself go by task_result; canceled: the release says why
++  if (!g_ctx.progress_pub || id == 0 || !hasPrefix(wp, "cbba_")) return;
++  const bool walk = name == "go_to" || name == "waypoint";
++  const int index = step > 0 ? step - 1 : 0;
++  const std::string st = status;
++  if (walk && st == "running") g_ctx.progress_pub(id, 2, index, "");
++  else if (walk && st == "done") g_ctx.progress_pub(id, 3, index, "arrived");
++  else if (!walk && name != "report_result" && st == "running") g_ctx.progress_pub(id, 4, index, "started");
++  else if (name == "inspect" && st == "done") g_ctx.progress_pub(id, 4, index, "has_observation");
+ }
+ inline void Ctx::record(Record r, bool announce) {
+   const bool walk = r.action == "goto" || r.action == "waypoint" || r.action == "report_result";
+diff -ruN task_manager/include/task_manager/external_task.hpp b/task_manager/include/task_manager/external_task.hpp
+--- a/task_manager/include/task_manager/external_task.hpp	2026-11-20 17:05:30.000000000 +0800
++++ b/task_manager/include/task_manager/external_task.hpp	2026-11-26 00:31:31.256442846 +0800
+@@ -17,6 +17,9 @@
+ // `tasks` is what to do there (config/external_tasks.yaml, by task kind); empty = one photo. report_result always closes the point.
+ // `from_steps`: the list came in the task (Task.spec). Its first step being a go_to with a location names where to stand:
+ // no standoff, and without a yaw the dog faces the target. A first go_to without a location may carry `distance`: that standoff instead.
++// px4_cbba_bt (2026-11-26, 2-1b go_to.standoff_m): a first go_to with a location AND a standoff (`standoff_m`, read in as `distance`)
++// names the target, not the stand point: stand that far in front of the location, on the line from where the dog is now, facing it
++// (the planner gives the observation point; the dog works out where to stand, Nav2 then says whether it can get there).
+ inline Waypoint makeExternalWaypoint(const char* prefix, TaskId task_id, double tx, double ty,
+                                      std::optional<std::pair<double, double>> p_now, double standoff, double target_z,
+                                      const std::vector<Task>& tasks = {}, bool from_steps = false) {
+@@ -30,7 +33,9 @@
+   std::optional<std::array<double, 3>> stand;
+   std::string err;
+   const bool stand_first = from_steps && !tasks.empty() && tasks[0].action == "go_to" && fillDock(tasks[0], stand, err) && stand;
+-  if (stand_first) {
++  if (stand_first && !tasks[0].get("distance").empty() && std::stod(tasks[0].get("distance")) > 0.0) {
++    standoffPose(w, (*stand)[0], (*stand)[1], p_now, std::stod(tasks[0].get("distance")));
++  } else if (stand_first) {
+     w.x = (*stand)[0]; w.y = (*stand)[1];
+     w.yaw = tasks[0].get("yaw").empty() ? std::atan2(ty - w.y, tx - w.x) : (*stand)[2];
+   }
+diff -ruN task_manager/include/task_manager/step_format.hpp b/task_manager/include/task_manager/step_format.hpp
+--- a/task_manager/include/task_manager/step_format.hpp	2026-11-20 17:05:30.000000000 +0800
++++ b/task_manager/include/task_manager/step_format.hpp	2026-11-26 00:31:21.990477275 +0800
+@@ -74,6 +74,9 @@
+   const YAML::Node loc = s["location"] && !s["location"].IsNull() ? s["location"] : YAML::Node();
+   auto get  = [&](const char* k) -> std::string { return p.IsMap() && p[k] && p[k].IsScalar() ? p[k].as<std::string>() : ""; };
+   auto copy = [&](const char* from, const char* to) { const auto v = get(from); if (!v.empty()) t.params[to] = v; };
++  // px4_cbba_bt (2026-11-26): the 2-1b names (registry/actions.yaml) are taken too and mapped onto the names the leaves read;
++  // the old names stay as aliases. `first` = the 2-1b name, `second` = ours
++  auto either = [&](const char* first, const char* second) { const auto v = get(first); return v.empty() ? get(second) : v; };
+   // every key of params must be one the registry lists for this action (or one of ours)
+   auto only = [&](std::initializer_list<const char*> names) {
+     if (!p.IsMap()) return true;
+@@ -98,26 +101,33 @@
+   };
+   t.action = a;
+   if (a == "go_to") {                                   // no location = the walk to the task's target (first item only, checked by the caller)
+-    if (!only({"tolerance", "timeout", "distance"}) || !goTo()) return false;   // ponytail: tolerance, timeout taken and not used: Nav2's own goal tolerance and timeouts apply
+-    if (const auto d = get("distance"); !d.empty()) {   // ours (2026-11-20): how far from the task's target to stand, m; used by a first go_to with no location
++    // standoff_m (2-1b) = distance (ours); altitude_m is the UAV's: taken, not used
++    if (!only({"tolerance", "timeout", "distance", "standoff_m", "altitude_m"}) || !goTo()) return false;   // ponytail: tolerance, timeout taken and not used: Nav2's own goal tolerance and timeouts apply
++    if (const auto d = either("standoff_m", "distance"); !d.empty()) {   // how far from the target to stand, m (a first go_to: see makeExternalWaypoint)
+       char* end = nullptr; const double v = std::strtod(d.c_str(), &end);
+-      if (*end || v < 0) { err = "go_to 的 distance 要是 0 以上的數字"; return false; }
++      if (*end || v < 0) { err = "go_to 的 standoff_m 要是 0 以上的數字"; return false; }
+       t.params["distance"] = d;
+     }
+   } else if (a == "inspect") {                          // location = where the camera looks; none = the task's position
+-    if (!only({"snapshots", "timeout"})) return false;
++    // 2-1b: mode (rgb only: the PTZ has no thermal / zoom mode here), duration_s, standoff_m taken; duration_s is not the PTZ timeout
++    // (turning 180 deg alone takes ~4 s), so one snapshot as before
++    if (!only({"snapshots", "timeout", "mode", "duration_s", "standoff_m"})) return false;
++    if (const auto m = get("mode"); !m.empty() && m != "rgb") { err = "inspect 的 mode 只有 rgb（雲台沒有 " + m + "）"; return false; }
+     t.params["snapshots"] = get("snapshots").empty() ? "1" : get("snapshots");
+     copy("timeout", "timeout");
+     if (!loc.IsNull() && !lookAt(loc, tb, t, err)) return false;
+   } else if (a == "track") {                            // location (last seen) and object are taken and not used: the task's own target is followed
+-    if (!only({"distance", "duration", "lost_timeout"})) return false;   // lost_timeout: ours
+-    copy("duration", "duration"); copy("distance", "distance"); copy("lost_timeout", "lost_timeout");
++    if (!only({"distance", "duration", "lost_timeout", "distance_m", "duration_s", "bbox"})) return false;   // lost_timeout: ours; bbox taken, not used
++    if (const auto v = either("duration_s", "duration"); !v.empty()) t.params["duration"] = v;
++    if (const auto v = either("distance_m", "distance"); !v.empty()) t.params["distance"] = v;
++    copy("lost_timeout", "lost_timeout");
+   } else if (a == "wait") {
+-    if (!only({"duration"})) return false;
+-    if (get("duration").empty()) { err = "wait 缺 duration"; return false; }
+-    copy("duration", "duration");
++    if (!only({"duration", "duration_s"})) return false;
++    const auto d = either("duration_s", "duration");
++    if (d.empty()) { err = "wait 缺 duration_s"; return false; }
++    t.params["duration"] = d;
+   } else if (a == "speak") {
+-    if (!only({"text", "repeat", "template"})) return false;             // template: ours
++    if (!only({"text", "repeat", "template", "volume"})) return false;   // volume (2-1b): taken, not used
+     if (const auto r = get("repeat"); !r.empty() && r != "1") { err = "speak 的 repeat 還沒做，只能是 1"; return false; }
+     copy("text", "text");
+     const auto tpl = get("template");
+@@ -127,15 +137,16 @@
+       t.params["text"] = it->second;
+     }
+   } else if (a == "alert_operator") {
+-    if (!only({"message", "level"})) return false;
+-    const auto level = get("level").empty() ? std::string("warning") : get("level");
++    if (!only({"message", "level", "severity", "attachments"})) return false;   // severity (2-1b) = level; attachments taken, not used
++    const auto level = either("severity", "level").empty() ? std::string("warning") : either("severity", "level");
+     if (level != "info" && level != "warning" && level != "critical") { err = "level 要是 info、warning 或 critical：" + level; return false; }
+     copy("message", "message");
+     t.params["level"] = level;
+   } else if (a == "return_to_dock") {                   // no location = the dog's own dock
+-    if (!only({}) || !goTo()) return false;
++    if (!only({"dock"}) || !goTo()) return false;   // dock (2-1b, a docks.csv id): taken, not used (the dog's own dock)
+   } else if (a == "patrol") {
+-    if (!only({"pattern", "waypoints", "size", "loops"})) return false;
++    if (!only({"pattern", "waypoints", "size", "loops", "area"})) return false;
++    if (p.IsMap() && p["area"]) { err = "patrol 的 area（區域巡查）還沒做，只有 waypoints"; return false; }
+     if (const auto pat = get("pattern"); !pat.empty() && pat != "waypoints") { err = "patrol 的 pattern「" + pat + "」還沒做（square 也是），只有 waypoints"; return false; }
+     if (p.IsMap() && p["size"]) { err = "patrol 的 size 是 square 用的，square 還沒做"; return false; }
+     const YAML::Node pts = p.IsMap() && p["waypoints"] ? p["waypoints"] : YAML::Node();
+diff -ruN task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager_node.cpp
+--- a/task_manager/src/task_manager_node.cpp	2026-11-17 20:10:01.000000000 +0800
++++ b/task_manager/src/task_manager_node.cpp	2026-11-26 00:32:14.263962602 +0800
+@@ -13,6 +13,7 @@
+ #include <sensor_msgs/msg/battery_state.hpp>
+ #include <swarm_interfaces/msg/robot_state.hpp>
+ #include <swarm_interfaces/msg/task.hpp>
++#include <swarm_interfaces/msg/task_progress.hpp>
+ #include <swarm_interfaces/msg/task_result.hpp>
+ #include <swarm_interfaces/srv/manual_override.hpp>
+ #include <tf2/exceptions.h>
+@@ -140,6 +141,24 @@
+         rclcpp::QoS(20).reliable().transient_local(), [this](std_msgs::msg::String::SharedPtr m) { onTaskKind(m->data); });
+     step_status_pub_ = create_publisher<std_msgs::msg::String>("step_status", rclcpp::QoS(50).reliable());
+     g_ctx.step_status_pub = [this](const std::string& json) { std_msgs::msg::String m; m.data = json; step_status_pub_->publish(m); };
++    // px4_cbba_bt (2026-11-26): task_progress to cbba_node. Milestones add up per task (arrived stays once the dog is there);
++    // a new task id starts over. cbba_node fills in the assignment version, so only the revision in hand goes with it
++    progress_pub_ = create_publisher<swarm_interfaces::msg::TaskProgress>("task_progress", rclcpp::QoS(10).reliable());
++    g_ctx.progress_pub = [this](TaskId id, std::uint8_t phase, int step_index, const std::string& milestone) {
++      if (progress_task_ != id) { progress_task_ = id; progress_milestones_.clear(); }
++      if (!milestone.empty() && std::find(progress_milestones_.begin(), progress_milestones_.end(), milestone) == progress_milestones_.end()) {
++        if (milestone == "started" && std::find(progress_milestones_.begin(), progress_milestones_.end(), "arrived") == progress_milestones_.end())
++          progress_milestones_.push_back("arrived");   // a list without a leading go_to: the dog stands where it works
++        progress_milestones_.push_back(milestone);
++      }
++      swarm_interfaces::msg::TaskProgress m;
++      m.task_id = id;
++      m.revision = last_task_.task_id == id ? last_task_.revision : 0;
++      m.phase = phase;
++      m.step_index = static_cast<std::uint8_t>(std::clamp(step_index, 0, 254));
++      m.milestones = progress_milestones_;
++      progress_pub_->publish(m);
++    };
+     speak_pub_ = create_publisher<std_msgs::msg::String>("speak", 10);
+     g_ctx.speak_pub = [this](const std::string& text) { std_msgs::msg::String m; m.data = text; speak_pub_->publish(m); };
+     alert_pub_ = create_publisher<std_msgs::msg::String>("/operator_alerts", rclcpp::QoS(10).reliable());   // fleet-wide: one list for the person on duty
+@@ -370,7 +389,13 @@
+     }
+     if (t.task_id == cur) {   // resend / transient_local replay; a newer revision of the task in hand is its target having moved
+       // ponytail: only the position of a new revision is taken; its spec is not re-read (the bridge never changes the steps of a card)
+-      if (last_task_.task_id == t.task_id && t.revision > last_task_.revision) { last_task_.revision = t.revision; onTaskUpdate(t); }
++      // px4_cbba_bt (2026-11-26): swarm_events re-expands a revision, so the steps carry the new location (go_to, inspect): take them
++      if (last_task_.task_id == t.task_id && t.revision > last_task_.revision) {
++        last_task_.revision = t.revision;
++        std::vector<Task> fresh; std::string why;
++        if (!t.spec.empty() && stepsToTasks(t.spec, step_tables_, fresh, why)) spec_in_hand_ = {t.task_id, fresh};
++        onTaskUpdate(t);
++      }
+       return;
+     }
+     if (g_ctx.emergency) {
+@@ -622,6 +647,9 @@
+   rclcpp::Subscription<SwarmTask>::SharedPtr task_update_sub_;
+   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr task_kind_sub_;
+   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr speak_pub_, alert_pub_, action_pub_, step_status_pub_;
++  rclcpp::Publisher<swarm_interfaces::msg::TaskProgress>::SharedPtr progress_pub_;   // px4_cbba_bt (2026-11-26)
++  TaskId progress_task_ = 0;
++  std::vector<std::string> progress_milestones_;
+   StepTables step_tables_;
+   std::pair<TaskId, std::vector<Task>> spec_in_hand_;   // the steps of the external task in hand, {0, {}} when it runs by kind
+   std::string last_action_;

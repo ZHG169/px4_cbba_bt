@@ -1,7 +1,7 @@
 # 值班對事件的判定（2026-11-23；event_manager 的 /gcs/resolve_incident）
 # 結案 RESOLVED、標誤報 FALSE_ALARM：事件結束，event_manager 取消它還開著的角色任務；誤報另外讓同一處冷卻（false_alarm_cooldown_s）。
-# 判真 REAL（2026-11-23 起，照伯宇 event_bridge 的「真的」）：2026-11-25 起只有 ON_SITE 能判（還沒到場沒有現場依據、
-# EXECUTING 已經在處置），留在現場、通知值班；event_manager 的 upgrade_on_real 打開時，中信心先派的確認任務加派完整範本。
+# 判真 REAL（2026-11-23 起，照伯宇 event_bridge 的「真的」）：到場之後（ON_SITE、EXECUTING，2026-11-26）才能判（還沒到場沒有現場依據；
+# 狗到了常立刻開始執行，只允許 ON_SITE 時值班沒機會按），留在現場、通知值班；event_manager 的 upgrade_on_real 打開時，中信心先派的確認任務加派完整範本。
 # 重新派遣 REDISPATCH（2.14.0）：事件在 AWAITING_REVIEW（任務都完成、等值班看照片）時，照同一個範本再派一次（子事件）。
 # AWAITING_REVIEW 時「確認完成」用 RESOLVE、「未發現／誤報」用 FALSE_ALARM。
 uint8 VERDICT_RESOLVE = 0

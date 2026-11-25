@@ -3,6 +3,25 @@
 > 依據：伯宇 `bt_ws` 快照 `6273c0a`（2026-11-20，分支 `hetero-tasking-integration`）與 `px4_cbba_bt` 分支 `hetero-tasking`（2026-11-23，L5＋L6 C 批）的對照。
 > 這份是**提案**，要兩邊對過才算定案；第 7 節是要一起決定的事。
 
+## 2026-11-26 對接清單（勝翔定案，以這一節為準）
+
+11/25 swarm_events 已照你的規則逐條對齊（AWAITING_REVIEW 等值班看照片、你的門檻、自動加派、判真只在 ON_SITE、站開 2.5 m、
+平板接管與急停的到場保留等，見 `docs/l5_l6_plan.md` 4.5～4.8），yard 也有照你規則的範本 `site-config/yard/event_rules_boyu.yaml`
+（每個事件 1 隻狗）。你那邊要做的：
+
+| # | 項目 | 為什麼 | 你改哪裡 |
+|---|---|---|---|
+| 1 | step 參數名稱照 2-1b：`go_to.standoff_m`（原 `distance`）、`inspect.duration_s`、`track.duration_s`（原 `duration`）、`wait.duration_s`、`alert_operator.severity`（原 `level`） | 不認得的參數整個任務退件（BAD_SPEC），狗不會做 | `step_format.hpp` |
+| 2 | 第一步 `go_to` **有 location 時也套用 `standoff_m`**：location 是目標，從目標往狗過來的方向退 `standoff_m` 再站，面向目標；沒帶 `standoff_m` 時照現在（location 就是站點） | 展開器一定會填 location（事件位置、觀察點、禁區外的安全點），不寫死任務點；現在狗會站到火點上 | `external_task.hpp` 的 `makeExternalWaypoint` |
+| 3 | **BT 直接發 `task_progress`**（`swarm_interfaces/TaskProgress`，到場 arrived、開始 started、完成、失敗、等 gate 時 BLOCKED）；不做轉接節點 | 事件的 ON_SITE、EXECUTING、AWAITING_REVIEW 靠它：BT → cbba_node → TASK_PROGRESS（UDP）→ 閘道 `assignments` → event_manager。`step_status` 只在同一個 DDS 收得到，實機收不到 | `task_manager_node.cpp`（`step_status` 發的地方一起發） |
+| 4 | 換成 `hetero-tasking` 最新版：協定 5、swarm_interfaces 2.15.0 | 你現在是 11/14 的協定 4、介面 2.0.0，兩邊互相拒收 | 照 `docs/bt_cbba/UPSTREAM.md` 覆蓋、重編；介面只加欄位，BT 不用改程式 |
+| 5 | 停用 `event_bridge`，改起 event_manager | 兩個同時跑，同一個事件會注入兩組任務 | `demo/8f/host_up.sh`：拿掉 event_bridge，改 `ros2 run swarm_events event_manager --ros-args -r __ns:=/gcs -p registry_dir:=… -p site_dir:=… [-p rules_file:=…/event_rules_boyu.yaml]` |
+| 6 | 平板接管、急停在你的模擬或真狗上一起驗一次 | 你的 BT 接管時回報 `PREEMPTED_BY_MANUAL`、mode MANUAL → 我們送「平板接管」的釋放原因，事件在狗 5 m 內、60 s 內維持 ON_SITE；急停（mode ESTOP）維持 ON_SITE 並告警值班。itest 的假身體不模擬這兩種，只有單元測試驗過 | 不用改程式，接上之後一起測 |
+
+**2026-11-26 更新**：第 1～3 項由勝翔直接改在你 11/20 的 `task_manager` 上，patch 是 `docker/dog/task_manager_1120.patch`
+（`docker/scripts/dog_bt.sh prepare` 從你的快照複製再套上；我們的模擬用這一版）。另外順手改一處：同一個任務改版時重讀
+`current_task.spec`（原本只取新位置、沿用舊 steps，但 swarm_events 改版時 steps 裡的 location 會跟著變）。你換版時直接套這個 patch 即可。
+
 ## 0. 一句話
 
 **狗的 BT（`task_manager`）、相機偵測（`intruder_watch.py`）、狗的底層、雲台、Nav2、警戒台畫面都照用你的；
