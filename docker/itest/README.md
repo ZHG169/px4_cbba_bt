@@ -27,6 +27,7 @@ python3 docker/itest/itest.py loss --tasks 3                   # 每次 3 個任
 python3 docker/itest/itest.py loss --dogs 3                    # 空地（2026-11-09）：3 架無人機＋3 隻狗，每次 12 個任務（空中 6、火警＋巡檢 6）
 python3 docker/itest/itest.py comm --dogs 3 --only C9          # 100% 斷網，空地各自退化成單機
 python3 docker/itest/itest.py demo --world yard --scenario blackout --seed 7 --dog bt   # 100% 斷網的任務退化（真的 BT，報告 B1～B4）
+python3 docker/itest/itest.py group --dogs 3 --no-record       # 同上但不畫影片（報告一跑完就有；2026-11-23 起報告都在影片之前寫好）
 python3 docker/itest/itest.py group --dogs 3                   # 團隊 CBBA（CB-4，2026-11-16）：閘道注入角色組＋假身體；2026-11-22 起連續場景驗證 G0～G21，11-23 起偵測走 event_manager、加場景四（31 項），--seed 重現；group.mp4
 ```
 

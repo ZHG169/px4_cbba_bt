@@ -15,6 +15,7 @@
   <depend>swarm_cbba</depend>
   <depend>cbba_core</depend>
   <depend>yaml_cpp_vendor</depend>
+  <exec_depend>rclpy</exec_depend>   <!-- scripts/watch_to_detection.py -->
 
   <test_depend>ament_cmake_gtest</test_depend>
 

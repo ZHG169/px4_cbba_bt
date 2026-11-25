@@ -3,7 +3,8 @@
 和 fake_dog.py 不同：這裡**沒有 BT 的邏輯**（current_task、task_result、robot_state、manual_override 都由 task_manager 處理），
 只提供它要的三樣東西。在 sim 容器執行（要能呼叫 Gazebo 的服務；DDS 和 uav1 的 task_manager 互通）。
 
-  NavigateToPose action  /<ns>/navigate_to_pose（task_manager 的 nav_action）：收到目標就直線走過去（--speed，平地、不繞障礙），
+  NavigateToPose action  /<ns>/navigate_to_pose（task_manager 的 nav_action）：收到目標就走過去（--speed，平地、不繞設備；
+                         2026-11-23 起 yard 場景繞開狗的禁入區，和 itest 的假身體同一套 zone_path.py；--no-zones 照舊直線），
                          0.2 m 內回成功；cancel 立刻停下回 CANCELED；新目標蓋掉舊的（舊的回 ABORTED）
   PtzInspect action      /<ns>/ptz_inspect（ptz_action）：等 --ptz-sec 秒回 OK（不拍照、image_paths 空的）；cancel 回 CANCELLED
   TF                     map → <ns>/base_link，20 Hz（task_manager 用 TF 讀位置、發 robot_state，base_frame 要設成 <ns>/base_link）
@@ -27,6 +28,8 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from task_manager_interfaces.action import PtzInspect
 from tf2_msgs.msg import TFMessage
+
+from zone_path import load_blocks, plan_path   # 同一個資料夾（docker/scripts）
 
 try:
     from gz.msgs10.boolean_pb2 import Boolean
@@ -55,6 +58,9 @@ class FakeNavBody(Node):
         self.x, self.y = args.start
         self.yaw = 0.0
         self.target = None        # (x, y, yaw)：目前的導航目標；None = 停著
+        self.path = []            # 繞開禁入區的中途點（最後一個是目標）
+        # 禁入區是 yard 的（site-config/yard）：別的場景不用
+        self.blocks = [] if args.no_zones or args.world != "yard" else load_blocks().get("dog", [])
         self.nav_seq = 0          # 每個新目標 + 1，舊的 execute 看到不一樣就結束（被新目標蓋掉）
         self.frame = f"{args.ns}/base_link"
         cb = ReentrantCallbackGroup()
@@ -102,6 +108,10 @@ class FakeNavBody(Node):
         with self.lock:
             if self.target is not None:
                 tx, ty, tyaw = self.target
+                while len(self.path) > 1 and math.hypot(self.path[0][0] - self.x, self.path[0][1] - self.y) <= REACH:
+                    self.path.pop(0)     # 到了中途點：往下一個
+                if self.path:
+                    tx, ty = self.path[0]
                 dx, dy = tx - self.x, ty - self.y
                 d = math.hypot(dx, dy)
                 if d > REACH:
@@ -134,8 +144,10 @@ class FakeNavBody(Node):
             self.nav_seq += 1
             my = self.nav_seq
             self.target = (p.position.x, p.position.y, yaw_of(p.orientation))
+            self.path = plan_path((self.x, self.y), (p.position.x, p.position.y), self.blocks)
             d0 = math.hypot(p.position.x - self.x, p.position.y - self.y)
-        self.get_logger().info(f"導航 #{my}：往 ({p.position.x:.1f}, {p.position.y:.1f})，{d0:.1f} m")
+        self.get_logger().info(f"導航 #{my}：往 ({p.position.x:.1f}, {p.position.y:.1f})，直線 {d0:.1f} m" +
+                               (f"，繞開禁入區經過 {len(self.path) - 1} 個點" if len(self.path) > 1 else ""))
         result = NavigateToPose.Result()
         last_fb = 0.0
         while rclpy.ok():
@@ -191,6 +203,7 @@ def main():
     ap.add_argument("--ns", default="v60")
     ap.add_argument("--start", type=float, nargs=2, default=[-4.0, 0.0])
     ap.add_argument("--speed", type=float, default=1.5, help="和狗的 cbba_node 的 cruise_speed 一致")
+    ap.add_argument("--no-zones", action="store_true", help="不繞禁入區（照舊直線走）")
     ap.add_argument("--ptz-sec", type=float, default=5.0, help="雲台檢查（到點後的處置）要幾秒")
     ap.add_argument("--world", default="", help="Gazebo 世界名稱（空的 = 不放替身）")
     ap.add_argument("--model", default="v60_standin")

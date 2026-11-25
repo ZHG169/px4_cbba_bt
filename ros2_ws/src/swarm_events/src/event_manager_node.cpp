@@ -16,7 +16,9 @@
 //     ARRIVED（arrived 或 phase ARRIVED、ARRIVED_WAITING）／EXECUTING（started）；phase EN_ROUTE、ACCEPTED 一律不算到場
 //     （同一次指派改版後重新出發）。事件依角色聚合 DISPATCHED → ON_SITE → EXECUTING → RESOLVED（IncidentManager）
 //   核准：訂 approvals：INJECTED → 記角色的 task_id（要核准的角色注入時 task_id 是 0）；REJECTED → 值班判定誤報（FALSE_ALARM）
-//   誤報、拒絕：事件變成 FALSE_ALARM／REJECTED 時取消它還開著的角色任務
+//   事件結束（任何終態）、R2 到不了：IncidentManager 發 CANCEL → 取消它還開著的角色任務
+//   值班規則 R1～R4（照伯宇 event_bridge）：false_alarm_cooldown_s（300）、max_unreachable（2）、escalated_notify_s（30）、
+//     upgrade_on_real（false）；resolve_incident 的 verdict REAL = 判真
 //   證據：偵測的 attrs（JSON）帶 snapshot_uri、clip_uri、evidence_uri → 注入時帶給閘道（evidence_uri、camera_ids…）
 //   告警風暴（2-1 案例 9）：storm_max_per_zone（3；0 = 不合併）、storm_rule（zone_patrol）
 //   approval_event_types：這些事件類型的派遣一律要值班核准（場域政策；例如 itest 的 fire；注入時才讀，可以 ros2 param set）
@@ -123,6 +125,10 @@ public:
     cfg.id_prefix = declare_parameter<std::string>("id_prefix", "");
     cfg.storm_max_per_zone = static_cast<int>(declare_parameter<int64_t>("storm_max_per_zone", 3));
     cfg.storm_rule = declare_parameter<std::string>("storm_rule", "zone_patrol");
+    cfg.false_alarm_cooldown_s = declare_parameter<double>("false_alarm_cooldown_s", 300.0);
+    cfg.max_unreachable = static_cast<int>(declare_parameter<int64_t>("max_unreachable", 2));
+    cfg.escalated_notify_s = declare_parameter<double>("escalated_notify_s", 30.0);
+    cfg.upgrade_on_real = declare_parameter<bool>("upgrade_on_real", false);
     // 注入時才讀（可以用 ros2 param set 改；要清空時給一個不存在的名稱，例如 ['none']）
     declare_parameter<std::vector<std::string>>("approval_event_types", std::vector<std::string>{});
     if (registry_dir.empty() || site_dir.empty()) {
@@ -444,8 +450,20 @@ private:
       res.state = swarm_events::stateName(rec->state);
       return;
     }
-    handle(manager_->resolve(req.event_id, req.false_alarm, req.operator_name + (req.note.empty() ? "" : "：" +
-      req.note), nowSec()));
+    const std::string who = req.operator_name + (req.note.empty() ? "" : "：" + req.note);
+    if (req.verdict == ResolveIncident::Request::VERDICT_REAL && !req.false_alarm) {
+      const auto acts = manager_->confirmReal(req.event_id, who, nowSec());
+      if (acts.empty()) {
+        res.ok = false;
+        res.reason = std::string("判真只能用在派遣中的事件（現在 ") + swarm_events::stateName(rec->state) + "）";
+        res.state = swarm_events::stateName(rec->state);
+        return;
+      }
+      handle(acts);
+    } else {
+      const bool false_alarm = req.false_alarm || req.verdict == ResolveIncident::Request::VERDICT_FALSE_ALARM;
+      handle(manager_->resolve(req.event_id, false_alarm, who, nowSec()));
+    }
     res.ok = true;
     res.state = swarm_events::stateName(manager_->find(req.event_id)->state);
   }
@@ -465,6 +483,9 @@ private:
         case Action::Kind::VLM_REQUEST:
           requestVlm(a);
           break;
+        case Action::Kind::CANCEL:
+          cancelRoles(a.event_id);
+          break;
         case Action::Kind::DISPATCH:
         case Action::Kind::REPLAN:
           if (!auto_dispatch_) {
@@ -479,34 +500,30 @@ private:
       }
     }
     flushLog();
-    cancelClosedEvents();
     publishChanged();
     saveState();
   }
 
-  // 誤報、拒絕的事件：還開著的角色任務取消（RESOLVED 的都做完了；EXPIRED 由閘道的過期關閉）
-  void cancelClosedEvents()
+  // 事件結束、R2 到不了：還開著的角色任務取消（做完、已取消、略過的不送；同一個任務只送一次）
+  void cancelRoles(const std::string & id)
   {
-    for (const auto & [id, r] : manager_->events()) {
-      if ((r.state != EventState::FALSE_ALARM && r.state != EventState::REJECTED) || !cancelled_.insert(id).second) {
+    const auto * r = manager_->find(id);
+    const auto inj = injected_.find(id);
+    if (r == nullptr || inj == injected_.end()) {
+      return;
+    }
+    for (const auto & [role, ri] : inj->second.roles) {
+      const auto st = r->roles.find(role);
+      const bool open = st == r->roles.end() || (st->second.state != RoleState::DONE &&
+        st->second.state != RoleState::CANCELLED && st->second.state != RoleState::SKIPPED);
+      if (ri.task_id == 0 || !open || !cancelled_.insert(ri.task_id).second) {
         continue;
       }
-      const auto inj = injected_.find(id);
-      if (inj == injected_.end()) {
-        continue;
-      }
-      for (const auto & [role, ri] : inj->second.roles) {
-        const auto st = r.roles.find(role);
-        const bool open = st == r.roles.end() || (st->second.state != RoleState::DONE &&
-          st->second.state != RoleState::CANCELLED && st->second.state != RoleState::SKIPPED);
-        if (ri.task_id != 0 && open) {
-          swarm_interfaces::msg::Task t;
-          t.task_id = ri.task_id;
-          cancel_pub_->publish(t);
-          RCLCPP_INFO(get_logger(), "%s %s：取消角色 %s（任務 %llu）", id.c_str(), swarm_events::stateName(r.state),
-            role.c_str(), static_cast<unsigned long long>(ri.task_id));
-        }
-      }
+      swarm_interfaces::msg::Task t;
+      t.task_id = ri.task_id;
+      cancel_pub_->publish(t);
+      RCLCPP_INFO(get_logger(), "%s %s：取消角色 %s（任務 %llu）", id.c_str(), swarm_events::stateName(r->state),
+        role.c_str(), static_cast<unsigned long long>(ri.task_id));
     }
   }
 
@@ -811,7 +828,7 @@ private:
   std::map<std::uint64_t, RoleState> assign_state_;
   std::set<std::string> fallback_seen_;
   std::set<std::string> orphan_seen_;
-  std::set<std::string> cancelled_;          // 已經取消過角色的誤報、拒絕事件
+  std::set<std::uint64_t> cancelled_;        // 已經送過取消的任務
   std::map<std::string, std::string> published_;
 
   rclcpp::Service<ExpandIncident>::SharedPtr expand_srv_;

@@ -1,6 +1,7 @@
 // L2 累積、L3 關聯、L5 事件狀態機（2026-11-23，docs/l5_l6_plan.md B 批）的單元測試：用 repo 的 registry/、site-config/yard。
 // 對照 2-1 第五節階段 1 的案例：2（同一事件連續告警只有 1 個事件）、3（中信心只派 1 隻確認）、10（無人可得標 → 升級、fallback）、
-// 9（告警風暴合併成區域巡查，C 批）；C 批的進度聚合（DISPATCHED → ON_SITE → EXECUTING，換人、改版後退回）
+// 9（告警風暴合併成區域巡查，C 批）；C 批的進度聚合（DISPATCHED → ON_SITE → EXECUTING，換人、改版後退回）；
+// 值班規則 R1～R4（照伯宇 event_bridge：誤報冷卻、到不了兩次升級、判真、升級後接手與通知限頻）
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -441,4 +442,106 @@ TEST(Incident, AlarmStormMergesIntoZonePatrol)
   for (int i = 0; i < 5; ++i) {
     EXPECT_TRUE(has(fireAt(n, 6.0 * i, -25.0, 2.0 * i, &id), Action::Kind::DISPATCH, "fire_response")) << i;
   }
+}
+
+TEST(Incident, FalseAlarmCoolsDownTheSpot)
+{
+  // R1（伯宇 11/18 定案）：誤報後同一處冷卻 false_alarm_cooldown_s：期間同類型的偵測只記錄、不開事件；別處、別的類型照常；
+  // 冷卻過了照常開新事件。事件結束時發 CANCEL（節點取消還開著的角色任務）
+  ManagerConfig c = config();
+  c.false_alarm_cooldown_s = 60.0;
+  IncidentManager m(fx().registry, fx().site, fx().rules, c);
+  const std::string id = confirmedFire(m);
+  const auto fin = m.resolve(id, true, "op_test", 2.0);
+  EXPECT_TRUE(has(fin, Action::Kind::CANCEL));
+  ASSERT_EQ(m.cooldowns().size(), 1u);
+  m.onDetection(fire(0.5, -25.0), 10.0);
+  m.onDetection(fire(0.5, -25.0), 10.5);
+  EXPECT_EQ(m.events().size(), 1u);                     // 冷卻中：沒有新事件
+  EXPECT_EQ(m.cooldowns().front().suppressed, 2);
+  m.onDetection(fire(10.0, -25.0), 11.0);               // 10 m 外：照常
+  EXPECT_EQ(m.events().size(), 2u);
+  m.step(70.0);                                         // 冷卻過了
+  EXPECT_TRUE(m.cooldowns().empty());
+  m.onDetection(fire(0.5, -25.0), 71.0);
+  EXPECT_EQ(m.events().size(), 3u);
+  // 存檔讀回：冷卻還在
+  IncidentManager k(fx().registry, fx().site, fx().rules, c);
+  const std::string id2 = confirmedFire(k);
+  k.resolve(id2, true, "op_test", 2.0);
+  IncidentManager back(fx().registry, fx().site, fx().rules, c);
+  back.load(k.save());
+  ASSERT_EQ(back.cooldowns().size(), 1u);
+  back.onDetection(fire(0.0, -25.0), 5.0);
+  EXPECT_TRUE(back.events().empty());
+}
+
+TEST(Incident, UnreachableTwiceEscalatesAndCancels)
+{
+  // R2：同一個事件的載具到不了累計 2 次（不分哪一台）→ ESCALATED（原因 UNREACHABLE）、CANCEL、不再派；之後的 fallback 不派子事件
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  const std::string id = confirmedFire(m);
+  m.onDispatchResult(id, true, {{"aerial_overwatch", true}, {"ground_fire_verify", false}}, "", 1.2);
+  EXPECT_FALSE(has(m.onRoleState(id, "ground_fire_verify", RoleState::FAILED, "E_UNREACHABLE", 5.0),
+    Action::Kind::CANCEL));
+  EXPECT_EQ(m.find(id)->state, EventState::DISPATCHED);
+  m.onRoleState(id, "ground_fire_verify", RoleState::ASSIGNED, "", 6.0);   // 別隻狗接手
+  const auto acts = m.onRoleState(id, "ground_fire_verify", RoleState::FAILED, "E_TIMEOUT", 9.0);
+  EXPECT_TRUE(has(acts, Action::Kind::CANCEL));
+  EXPECT_EQ(m.find(id)->state, EventState::ESCALATED);
+  EXPECT_NE(m.find(id)->reason.find("UNREACHABLE"), std::string::npos);
+  EXPECT_FALSE(has(m.onEscalate(id, "fallback_request", "", 12.0), Action::Kind::DISPATCH));
+  EXPECT_EQ(m.find(id + "-fb1"), nullptr);
+  // 有人接手也不回到 DISPATCHED（不再派）
+  m.onRoleState(id, "ground_fire_verify", RoleState::ASSIGNED, "", 13.0);
+  EXPECT_EQ(m.find(id)->state, EventState::ESCALATED);
+}
+
+TEST(Incident, EscalatedWithoutFallbackRecoversAndThrottlesNotices)
+{
+  // R4：沒有 fallback 範本的升級（只通知值班）之後有載具接手 → 回到 DISPATCHED；升級中又有偵測，通知最多每 30 s 一則
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  // 帶 track_id：之後隔很久的偵測也併進同一個事件（關聯的 dt_s 只管沒有 track 的）
+  m.onDetection(fire(0.0, -25.0, 0.9, 5), 0.0);
+  m.onDetection(fire(0.0, -25.0, 0.9, 5), 0.8);
+  m.step(1.1);
+  const std::string id = m.events().begin()->first;
+  m.onDispatchResult(id, true, {{"aerial_overwatch", true}, {"ground_fire_verify", false}}, "", 1.2);
+  // fallback 給和派遣規則一樣的名稱 = 沒有可以降級的（只通知值班）
+  m.onEscalate(id, "P0 沒人接", "fire_response", 12.0);
+  EXPECT_EQ(m.find(id)->state, EventState::ESCALATED);
+  EXPECT_TRUE(m.find(id)->escalated_recoverable);
+  EXPECT_FALSE(has(m.onDetection(fire(0.0, -25.0, 0.9, 5), 20.0), Action::Kind::NOTIFY));   // 升級後 8 s：不通知
+  EXPECT_TRUE(has(m.onDetection(fire(0.0, -25.0, 0.9, 5), 43.0), Action::Kind::NOTIFY));    // 31 s：通知
+  EXPECT_FALSE(has(m.onDetection(fire(0.0, -25.0, 0.9, 5), 50.0), Action::Kind::NOTIFY));
+  EXPECT_EQ(m.events().size(), 1u);
+  const auto back = m.onRoleState(id, "ground_fire_verify", RoleState::ASSIGNED, "", 55.0);
+  EXPECT_TRUE(has(back, Action::Kind::NOTIFY));
+  EXPECT_EQ(m.find(id)->state, EventState::DISPATCHED);
+}
+
+TEST(Incident, OperatorConfirmsReal)
+{
+  // R3：值班判真：派遣中才有效；預設留在現場、通知；upgrade_on_real 時中信心的確認任務加派完整範本
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  const std::string id = confirmedFire(m);
+  const auto acts = m.confirmReal(id, "op_test", 3.0);
+  EXPECT_TRUE(has(acts, Action::Kind::NOTIFY));
+  EXPECT_FALSE(has(acts, Action::Kind::DISPATCH));
+  EXPECT_TRUE(m.find(id)->verified_real);
+  EXPECT_EQ(m.find(id)->state, EventState::DISPATCHED);
+  m.resolve(id, false, "op_test", 4.0);
+  EXPECT_TRUE(m.confirmReal(id, "op_test", 5.0).empty());   // 結案了：不適用
+  // 中信心（VLM 0.5）先派 1 隻確認 → 判真 → 加派 perimeter_intrusion
+  ManagerConfig c = config(22, true);
+  c.upgrade_on_real = true;
+  IncidentManager v(fx().registry, fx().site, fx().rules, c);
+  v.onDetection(person(-10.0, 15.0), 0.0);
+  v.onDetection(person(-10.0, 15.0), 0.5);
+  v.step(2.1);
+  const std::string pid = v.events().begin()->first;
+  v.onVlmResult(pid, "uncertain", 0.5, 2.5);
+  ASSERT_EQ(v.find(pid)->rule, "single_dog_verify");
+  EXPECT_TRUE(has(v.confirmReal(pid, "op_test", 10.0), Action::Kind::DISPATCH, "perimeter_intrusion"));
+  EXPECT_EQ(v.find(pid)->rule, "perimeter_intrusion");
 }

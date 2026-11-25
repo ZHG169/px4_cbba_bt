@@ -14,6 +14,12 @@
 // 閘道 P0 沒人接、整組失效、fallback_request → ESCALATED（有 fallback 範本就派子事件）；expires_s 到了 → EXPIRED；
 // 值班拒絕核准（閘道的 approvals）→ 節點當成值班判定誤報（resolve）。
 // 閘道接受的 incident 更新（UAV 定位、位置）、已派遣事件的新偵測移動超過 retarget_m → REPLAN（重新展開，只注入改了的角色）。
+// 值班規則（2026-11-23，照伯宇 event_bridge 11/18 定案的規則搬過來，docs/event_pipeline_unification.md R1～R4）：
+//   R1 誤報後同一處冷卻 false_alarm_cooldown_s：期間同類型、同一處的偵測只記錄、不開事件
+//   R2 同一個事件的載具到不了累計 max_unreachable 次（E_UNREACHABLE、E_TIMEOUT）→ ESCALATED、取消任務、不再派
+//   R3 值班判真（confirmReal）：留在現場、通知；upgrade_on_real 時中信心的確認任務加派完整範本
+//   R4 只通知值班的升級（沒有 fallback 範本）之後有載具接手 → 回到 DISPATCHED；升級中的事件又有偵測，通知最多每 escalated_notify_s 一則
+//   事件結束（任何終態）時發 CANCEL：節點取消它還開著的角色任務
 // 告警風暴（2-1 案例 9，C 批）：同一區已有 storm_max_per_zone 件派遣中的事件時，新決定要派遣的事件不各自派，
 //   改成合併進那一區的區域巡查（storm_rule，一個新的事件）→ MERGED，並通知值班；巡查結案時合併的事件一起結案。
 //
@@ -121,12 +127,27 @@ struct EventRecord
   std::string merged_into;              // MERGED：併進哪一個區域巡查
   std::vector<std::string> merged;      // 區域巡查：併進來的事件
   Evidence evidence;
+  int unreachable{0};                   // R2：載具到不了的累計次數（不分哪一台、哪個角色）
+  bool escalated_recoverable{false};    // R4：只通知值班的升級（沒有派降級子事件），有載具接手可以回到 DISPATCHED
+  double notify_t{0.0};                 // R4：升級中最近一次通知值班的時刻
+  bool verified_real{false};            // R3：值班判定為真
   std::string reason;                   // 最近一次轉換的原因
+};
+
+// R1：誤報冷卻的一處
+struct Cooldown
+{
+  std::string event_type;
+  double x{0.0}, y{0.0}, r_m{0.0};
+  double until{0.0};
+  std::string from;                     // 哪一個事件標成誤報
+  int suppressed{0};                    // 冷卻期間只記錄的偵測筆數
 };
 
 struct Action
 {
-  enum class Kind : std::uint8_t {DISPATCH, REPLAN, VLM_REQUEST, NOTIFY};
+  // CANCEL：取消這個事件還開著的角色任務（事件結束、R2 到不了）
+  enum class Kind : std::uint8_t {DISPATCH, REPLAN, VLM_REQUEST, NOTIFY, CANCEL};
   Kind kind{Kind::NOTIFY};
   std::string event_id;
   std::string rule;                     // DISPATCH、REPLAN：要展開的規則
@@ -147,6 +168,10 @@ struct ManagerConfig
   // 告警風暴（2-1 案例 9）：同一區（zoneAt 的最小區域）同時派遣中的事件上限；0 = 不合併
   int storm_max_per_zone{3};
   std::string storm_rule{"zone_patrol"};   // 合併成的區域巡查範本（event_rules.yaml）
+  double false_alarm_cooldown_s{300.0};   // R1；0 = 不冷卻
+  int max_unreachable{2};               // R2；0 = 不啟用
+  double escalated_notify_s{30.0};      // R4
+  bool upgrade_on_real{false};          // R3：判真時中信心的確認任務要不要加派完整範本
 };
 
 class IncidentManager
@@ -174,10 +199,13 @@ public:
     const std::string & fallback_rule, double now);
   // 值班結案（false_alarm = 標誤報）
   std::vector<Action> resolve(const std::string & event_id, bool false_alarm, const std::string & who, double now);
+  // R3 值班判真：派遣中（DISPATCHED、ON_SITE、EXECUTING）才有效；回傳空 = 不適用
+  std::vector<Action> confirmReal(const std::string & event_id, const std::string & who, double now);
   // 計時：遺忘、min_duration、VLM 逾時、過期
   std::vector<Action> step(double now);
 
   const std::map<std::string, EventRecord> & events() const {return events_;}
+  const std::vector<Cooldown> & cooldowns() const {return cooldowns_;}
   const EventRecord * find(const std::string & event_id) const;
   // 狀態轉換的紀錄（每次一行：「時刻 事件 舊狀態 → 新狀態 原因」），拿走後清空
   std::vector<std::string> takeLog();
@@ -200,7 +228,9 @@ private:
   void dispatch(EventRecord & rec, const std::string & rule, double now, std::vector<Action> & out);
   void finish(EventRecord & rec, EventState state, const std::string & reason, double now, std::vector<Action> & out);
   // 角色狀態 → 事件的 DISPATCHED／ON_SITE／EXECUTING
-  void aggregate(EventRecord & rec, const std::string & role, double now);
+  void aggregate(EventRecord & rec, const std::string & role, double now, std::vector<Action> & out);
+  // R1：(x, y) 在這個事件類型的冷卻範圍內 → 那一筆；否則 nullptr
+  Cooldown * coolingDown(const std::string & event_type, double x, double y, double now);
   // 告警風暴：要派遣的事件改併進區域巡查；true = 已處理（不要各自派）
   bool absorbIntoStorm(EventRecord & rec, double now, std::vector<Action> & out);
   std::string newId() {return config_.id_prefix + "_" + std::to_string(next_id_++);}
@@ -212,6 +242,7 @@ private:
   std::map<std::string, EventRecord> events_;
   std::uint64_t next_id_{1};
   std::vector<std::string> log_;
+  std::vector<Cooldown> cooldowns_;
 };
 
 }  // namespace swarm_events

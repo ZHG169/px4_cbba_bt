@@ -128,6 +128,7 @@ const char * actionName(Action::Kind kind)
     case Action::Kind::REPLAN: return "REPLAN";
     case Action::Kind::VLM_REQUEST: return "VLM_REQUEST";
     case Action::Kind::NOTIFY: return "NOTIFY";
+    case Action::Kind::CANCEL: return "CANCEL";
   }
   return "?";
 }
@@ -299,6 +300,22 @@ void IncidentManager::finish(EventRecord & rec, EventState state, const std::str
 {
   setState(rec, state, reason, now);
   out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " " + stateName(state) + "：" + reason));
+  // 事件結束：還開著的角色任務取消（伯宇 11/18 定案：值班按了假的或結案，狗不該繼續做；optional 的空中角色也一樣）
+  out.push_back(action(Action::Kind::CANCEL, rec));
+  // R1：誤報 → 同一處冷卻
+  if (state == EventState::FALSE_ALARM && config_.false_alarm_cooldown_s > 0.0 && !rec.storm) {
+    const auto * et = typeOf(rec);
+    Cooldown c;
+    c.event_type = rec.event_type;
+    c.x = rec.x;
+    c.y = rec.y;
+    c.r_m = std::max(3.0, et && et->has_associate ? et->associate_r_m : 0.0);
+    c.until = now + config_.false_alarm_cooldown_s;
+    c.from = rec.event_id;
+    cooldowns_.push_back(c);
+    log_.push_back(fmt(now, 3) + " " + rec.event_id + " 誤報：(" + fmt(c.x, 1) + ", " + fmt(c.y, 1) + ") " +
+      fmt(c.r_m, 1) + " m 內冷卻 " + fmt(config_.false_alarm_cooldown_s, 0) + " s");
+  }
   // 區域巡查結案 → 併進來的事件跟著結案
   for (const auto & id : rec.merged) {
     const auto it = events_.find(id);
@@ -315,8 +332,31 @@ void IncidentManager::finish(EventRecord & rec, EventState state, const std::str
   }
 }
 
-void IncidentManager::aggregate(EventRecord & rec, const std::string & role, double now)
+Cooldown * IncidentManager::coolingDown(const std::string & event_type, double x, double y, double now)
 {
+  for (auto & c : cooldowns_) {
+    if (c.event_type == event_type && now < c.until && std::hypot(x - c.x, y - c.y) <= c.r_m) {
+      return &c;
+    }
+  }
+  return nullptr;
+}
+
+void IncidentManager::aggregate(EventRecord & rec, const std::string & role, double now, std::vector<Action> & out)
+{
+  // R4：只通知值班的升級之後有載具接手 → 回到 DISPATCHED
+  if (rec.state == EventState::ESCALATED && rec.escalated_recoverable) {
+    for (const auto & [name, st] : rec.roles) {
+      if (st.state == RoleState::ASSIGNED || st.state == RoleState::ACTIVE || st.state == RoleState::ARRIVED ||
+        st.state == RoleState::EXECUTING)
+      {
+        rec.escalated_recoverable = false;
+        setState(rec, EventState::DISPATCHED, "升級後有載具接手（角色 " + name + "）", now);
+        out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 升級後有載具接手（角色 " + name + "）"));
+        break;
+      }
+    }
+  }
   if (!isDispatched(rec.state)) {
     return;
   }
@@ -429,6 +469,16 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
         break;
       }
     }
+    if (rec == nullptr && det.position_valid) {
+      // R1：誤報冷卻中的同一處：只記錄、不開事件
+      if (Cooldown * c = coolingDown(et.name, det.x, det.y, now)) {
+        if (c->suppressed++ == 0) {
+          log_.push_back(fmt(now, 3) + " " + et.name + " 偵測在 " + c->from + " 的誤報冷卻範圍內（剩 " +
+            fmt(c->until - now, 0) + " s）：只記錄、不開事件");
+        }
+        continue;
+      }
+    }
     if (rec == nullptr) {
       EventRecord fresh;
       fresh.event_id = newId();
@@ -497,6 +547,14 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
           decide(*rec, et, sigmoid(rec->s), now, out);
         }
         break;
+      case EventState::ESCALATED:
+        // R4：升級中的事件又有偵測：位置更新，通知值班最多每 escalated_notify_s 一則
+        if (now - rec->notify_t >= config_.escalated_notify_s) {
+          rec->notify_t = now;
+          out.push_back(action(Action::Kind::NOTIFY, *rec, "", rec->event_id + "（升級中）又有偵測：(" + fmt(rec->x, 1) +
+            ", " + fmt(rec->y, 1) + ")，共 " + std::to_string(rec->detections) + " 筆"));
+        }
+        break;
       default:
         break;
     }
@@ -555,7 +613,7 @@ std::vector<Action> IncidentManager::onDispatchResult(const std::string & event_
     next[role] = st;
   }
   rec.roles = std::move(next);
-  aggregate(rec, roles.empty() ? std::string() : roles.front().first, now);
+  aggregate(rec, roles.empty() ? std::string() : roles.front().first, now, out);
   return out;
 }
 
@@ -603,7 +661,24 @@ std::vector<Action> IncidentManager::onRoleState(const std::string & event_id, c
     finish(rec, EventState::FALSE_ALARM, "角色 " + role + " 到場沒有看到目標（E_TARGET_LOST）", now, out);
     return out;
   }
-  aggregate(rec, role, now);
+  // R2：到不了累計 max_unreachable 次 → 升級、取消任務、不再派（不派降級子事件、之後也不自動回到 DISPATCHED）
+  if (state == RoleState::FAILED && (failure_code == "E_UNREACHABLE" || failure_code == "E_TIMEOUT") &&
+    config_.max_unreachable > 0 && rec.state != EventState::ESCALATED)
+  {
+    rec.unreachable += 1;
+    if (rec.unreachable >= config_.max_unreachable) {
+      const std::string why = "UNREACHABLE：到不了 " + std::to_string(rec.unreachable) + " 次（最近 角色 " + role + " " +
+        failure_code + "）";
+      rec.escalated_recoverable = false;
+      rec.notify_t = now;
+      setState(rec, EventState::ESCALATED, why, now);
+      out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 升級，取消任務、不再派：" + why +
+        "，請值班處理"));
+      out.push_back(action(Action::Kind::CANCEL, rec));
+      return out;
+    }
+  }
+  aggregate(rec, role, now, out);
   bool any_mandatory = false;
   bool all_done = true;
   for (const auto & [name, st] : rec.roles) {
@@ -628,16 +703,22 @@ std::vector<Action> IncidentManager::onEscalate(const std::string & event_id, co
     return out;
   }
   EventRecord & rec = it->second;
+  if (rec.state == EventState::ESCALATED && config_.max_unreachable > 0 && rec.unreachable >= config_.max_unreachable) {
+    return out;   // R2 已經升級、取消、不再派：之後閘道的孤兒、fallback 通知不再派降級子事件
+  }
   setState(rec, EventState::ESCALATED, reason, now);
   std::string fb = fallback_rule;
   if (fb.empty()) {
     const Rule * r = rules_.rule(rec.rule);
     fb = r ? r->fallback_template : std::string();
   }
+  rec.notify_t = now;
   if (fb.empty() || fb == rec.rule) {
+    rec.escalated_recoverable = true;   // R4：之後有載具接手就回到 DISPATCHED
     out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 升級，請值班處理：" + reason));
     return out;
   }
+  rec.escalated_recoverable = false;
   // 降級：派 fallback 範本的子事件（新的 event_id，閘道當成新的事件）
   EventRecord child;
   child.event_id = rec.event_id + "-fb" + std::to_string(rec.children.size() + 1);
@@ -675,9 +756,32 @@ std::vector<Action> IncidentManager::resolve(const std::string & event_id, bool 
   return out;
 }
 
+std::vector<Action> IncidentManager::confirmReal(const std::string & event_id, const std::string & who, double now)
+{
+  std::vector<Action> out;
+  auto it = events_.find(event_id);
+  if (it == events_.end() || !isDispatched(it->second.state)) {
+    return out;
+  }
+  EventRecord & rec = it->second;
+  rec.verified_real = true;
+  log_.push_back(fmt(now, 3) + " " + rec.event_id + " 值班 " + who + " 判定為真");
+  const auto * et = typeOf(rec);
+  if (config_.upgrade_on_real && et != nullptr && rec.rule != et->default_rule) {
+    // 中信心先派的確認任務：加派完整範本（換範本時節點取消多出來的角色）
+    out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 值班判定為真，加派完整範本 " + et->default_rule));
+    dispatch(rec, et->default_rule, now, out);
+    return out;
+  }
+  out.push_back(action(Action::Kind::NOTIFY, rec, "", rec.event_id + " 值班 " + who + " 判定為真，留在現場處理"));
+  return out;
+}
+
 std::vector<Action> IncidentManager::step(double now)
 {
   std::vector<Action> out;
+  cooldowns_.erase(std::remove_if(cooldowns_.begin(), cooldowns_.end(),
+    [now](const Cooldown & c) {return now >= c.until;}), cooldowns_.end());
   for (auto & [id, rec] : events_) {
     if (isTerminal(rec.state)) {
       continue;
@@ -743,12 +847,20 @@ std::string IncidentManager::save() const
     e << YAML::Key << "merged" << YAML::Value << YAML::Flow << r.merged;
     e << YAML::Key << "evidence" << YAML::Value << YAML::Flow << YAML::BeginSeq << r.evidence.snapshot_uri <<
       r.evidence.clip_uri << r.evidence.evidence_uri << r.evidence.score << YAML::EndSeq;
+    e << YAML::Key << "unreachable" << YAML::Value << r.unreachable;
+    e << YAML::Key << "escalated_recoverable" << YAML::Value << r.escalated_recoverable;
+    e << YAML::Key << "verified_real" << YAML::Value << r.verified_real;
     e << YAML::Key << "roles" << YAML::Value << YAML::BeginMap;
     for (const auto & [name, st] : r.roles) {
       e << YAML::Key << name << YAML::Value << YAML::Flow << YAML::BeginSeq << st.optional
         << roleStateName(st.state) << YAML::EndSeq;
     }
     e << YAML::EndMap << YAML::EndMap;
+  }
+  e << YAML::EndSeq;
+  e << YAML::Key << "cooldowns" << YAML::Value << YAML::BeginSeq;
+  for (const auto & c : cooldowns_) {
+    e << YAML::Flow << YAML::BeginSeq << c.event_type << c.x << c.y << c.r_m << c.until << c.from << YAML::EndSeq;
   }
   e << YAML::EndSeq << YAML::EndMap;
   return e.c_str();
@@ -759,6 +871,18 @@ void IncidentManager::load(const std::string & yaml)
   const YAML::Node doc = YAML::Load(yaml);
   if (doc["next_id"]) {
     next_id_ = std::max(next_id_, doc["next_id"].as<std::uint64_t>());
+  }
+  if (const auto cs = doc["cooldowns"]) {
+    for (const auto & c : cs) {
+      Cooldown cd;
+      cd.event_type = c[0].as<std::string>();
+      cd.x = c[1].as<double>();
+      cd.y = c[2].as<double>();
+      cd.r_m = c[3].as<double>();
+      cd.until = c[4].as<double>();
+      cd.from = c[5].as<std::string>();
+      cooldowns_.push_back(cd);
+    }
   }
   if (!doc["events"]) {
     return;
@@ -792,6 +916,9 @@ void IncidentManager::load(const std::string & yaml)
     if (n["merged"]) {
       r.merged = n["merged"].as<std::vector<std::string>>();
     }
+    r.unreachable = n["unreachable"] ? n["unreachable"].as<int>() : 0;
+    r.escalated_recoverable = n["escalated_recoverable"] && n["escalated_recoverable"].as<bool>();
+    r.verified_real = n["verified_real"] && n["verified_real"].as<bool>();
     if (const auto ev = n["evidence"]; ev && ev.size() == 4) {
       r.evidence.snapshot_uri = ev[0].as<std::string>();
       r.evidence.clip_uri = ev[1].as<std::string>();

@@ -1,10 +1,16 @@
-# 值班結案（2026-11-23；event_manager 的 /gcs/resolve_incident）：RESOLVED 或標誤報 FALSE_ALARM。
-# 只改事件狀態；還在執行的任務要取消的話另外用閘道的 cancel_task
+# 值班對事件的判定（2026-11-23；event_manager 的 /gcs/resolve_incident）
+# 結案 RESOLVED、標誤報 FALSE_ALARM：事件結束，event_manager 取消它還開著的角色任務；誤報另外讓同一處冷卻（false_alarm_cooldown_s）。
+# 判真 REAL（2026-11-23 起，照伯宇 event_bridge 的「真的」）：事件要在派遣中（DISPATCHED、ON_SITE、EXECUTING），留在現場、通知值班；
+# event_manager 的 upgrade_on_real 打開時，中信心先派的確認任務加派完整範本。
+uint8 VERDICT_RESOLVE = 0
+uint8 VERDICT_FALSE_ALARM = 1
+uint8 VERDICT_REAL = 2
 string event_id
-bool false_alarm
+bool false_alarm                   # 舊欄位（2.11.0）：true 等於 verdict FALSE_ALARM
+uint8 verdict                      # VERDICT_*（2.13.0）
 string operator_name               # 必填
 string note
 ---
 bool ok
 string reason
-string state                       # 結案後的狀態
+string state                       # 判定後的狀態

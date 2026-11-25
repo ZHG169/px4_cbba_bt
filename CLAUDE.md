@@ -658,7 +658,11 @@ yard 座標〔無人機在 PAD_1～3、狗在 DOCK_1～3〕、UAV 5／狗 3 m/s�
 
 **使用者 11/16 的範圍**：完成 CB-4＋TDR → 用「指令注入＋假 BT／假 Planner」測試，先測到這裡；真的 BT、人機介面（Node-RED）之後再對接。
 
-0. ~~L5＋L6 的 C 批~~（11/23 測過，itest group 31 項全過；還沒 commit）。之後是 L2、L3 的跨攝影機投影、L1 偵測器、L4 VLM 本體
+0. ~~L5＋L6 的 C 批~~（11/23 測過、commit `ea2f852`～`9f74627`）。
+   **接伯宇的部分**（`docs/event_pipeline_unification.md`，使用者 11/23 確認：swarm_events 是唯一的事件管理與任務生成；伯宇保留狗 BT、Nav2、
+   相機偵測、警戒台，四個接點）：第 1 步 R1～R5、R7、R8 11/23 做好、測過（`l5_l6_plan.md` 4.5；swarm_interfaces 2.13.0；`watch_iface.sh`；itest `20261123_181022_group` 31／31），R6（8F 場域）之後做。
+   之後：第 2 步雙方升級協定 5 → 第 3、4 步伯宇接 ②③、BT 協同 → 第 5 步 yard 聯合測試（單狗 → 2 狗＋1 UAV → 入侵＋火警）→ 第 6 步 Nav2 keepout。
+   伯宇的 bt_ws 快照在 `docs/reference/`（不進 repo），他有自己的 `event_bridge`（要退場）
 1. ~~itest group 補到 G21、三個連續場景、影片~~（11/20～23 完成、commit：`a3dd0a6` 核心與介面〔能做的動作由註冊表推導、協同出價第一次就算等待、`home_position`、`Task.assignment_version`〕、`e653472` itest 三場景、`75a08e6` 文件）。
    三場景：場景一入侵＋火警閉環 14、場景二資源不足＋失聯＋降級 6、場景三禁區＋協同排程＋搶占 5（`GroupSuite.scene1～3`；任務點依 `--seed` 在 yard 隨機；假身體繞開禁入區；影片原速、監控版面）。
    踩過的：G8 讀錯數字（得標者自己的 log 只有第一筆，改看別台的 winner_bid）；G17 返航點（cbba_node 重開後變成重開的地方 → 參數 `home_position`）；G6 禁區邊線（safe anchor 往外 0.5 m）

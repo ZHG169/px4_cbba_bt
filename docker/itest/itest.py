@@ -2040,7 +2040,7 @@ class GroupSuite(CommSuite):
             self.scene3(dogs, uavs, GROUND, AIR)
         if self.scene_wanted("S4"):
             self.scene4(dogs, uavs)
-        self.animate()
+        self.save_plan()   # 影片在報告寫好之後才畫（main），中途 Ctrl+C 不會丟掉報告
 
     # =========================================================================
     # 場景一：入侵事件＋火警事件完整閉環（G0、G14、G14D、G8、G4、G1、G3、G2、G6、G20、G18、G15、G15R、G19）
@@ -2849,13 +2849,17 @@ class GroupSuite(CommSuite):
         return None
 
     # ---------- 動畫 ----------
-    def animate(self):
-        env, run = self.env, self.run
+    def save_plan(self):
+        """group_plan.json（動畫、補畫影片用）"""
         if self.plan["segments"]:
             self.plan["segments"][-1].setdefault("t1", time.time())
         self.plan["results"] = {r["code"]: r["status"] for r in self.res.rows}
-        with open(os.path.join(run.out, "group_plan.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(self.run.out, "group_plan.json"), "w", encoding="utf-8") as f:
             json.dump(self.plan, f, ensure_ascii=False, indent=1)
+
+    def animate(self):
+        env, run = self.env, self.run
+        self.save_plan()   # run_all 中途結束（G0 失敗）時還沒寫
         frames = os.path.join(run.out, "frames")
         env.exec(env.sim(), f"python3 {env.repo}/docker/itest/animate_group.py {run.cout} --frames {run.cout}/frames",
                  log=f"{run.cout}/animate.log")
@@ -5087,7 +5091,19 @@ def main():
                 env.exec(c, "mesh_tc.sh clear")
     title = {"comm": "CBBA 之間的通訊", "uav": "UAV 整串", "loss": "弱網量測（掉包梯度）",
              "demo": "展示（Gazebo＋GIF）", "group": "角色組（CB-4）"}[args.suite]
-    return 1 if suite.res.write(out_dir, f"整合測試：{title}") else 0
+    rc = 1 if suite.res.write(out_dir, f"整合測試：{title}") else 0
+    if args.suite == "group" and not args.no_record:
+        # 2026-11-23：影片放在報告之後（四個場景約 8 分鐘的模擬要畫幾千格，很久）；--no-record 不畫
+        segs = suite.plan.get("segments") or []
+        dur = (segs[-1].get("t1", time.time()) - segs[0]["t0"]) if segs else 0
+        print(f"報告已寫好。畫 group.mp4（模擬 {dur:.0f} s，約 {dur * 10:.0f} 格，要一段時間；Ctrl+C 不影響報告，"
+              f"之後可以用 docker/itest/README.md 的 animate_group 指令補畫）…", flush=True)
+        try:
+            suite.animate()
+            print(f"影片：{os.path.join(out_dir, 'group.mp4')}")
+        except KeyboardInterrupt:
+            print("影片中斷（報告已寫好）")
+    return rc
 
 
 if __name__ == "__main__":

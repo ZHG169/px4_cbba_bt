@@ -193,6 +193,25 @@ C 批的內容（照上面）：閘道發布角色進度 → event_manager 聚�
 單元測試：`test_incident_manager` 加 `ProgressAggregatesAndFallsBack`、`AlarmStormMergesIntoZonePatrol`（16 項）；`test_expander` 加
 `ZonePatrolUsesIncidentZone`（14 項）。節點腳本 `incident_iface.sh`（N1～N7）照舊當回歸（N3 的比對改成「任何狀態 -> RESOLVED」：角色 DONE 會先聚合成 EXECUTING 再結案）。
 
+## 4.5 接伯宇的部分：值班規則 R1～R5、轉換器、禁區遮罩（2026-11-23 測過：單元 20＋14 項、`watch_iface.sh`、`incident_iface.sh`、itest `20261123_181022_group` 31／31）
+
+照 `docs/event_pipeline_unification.md` 第 5 節（`swarm_events` 當唯一的事件流水線，伯宇的 `event_bridge` 退場；他定案的規則搬過來）：
+
+| 項目 | 做法 |
+|---|---|
+| R1 誤報冷卻 | 事件 FALSE_ALARM → 記一筆 `Cooldown`（類型、位置、半徑 max(3 m, 關聯半徑)、到期 `false_alarm_cooldown_s` 300 s）；冷卻中同類型、範圍內的偵測不開事件（只記一行 log）；存檔帶著 |
+| R2 到不了兩次 | 角色 FAILED、`E_UNREACHABLE` 或 `E_TIMEOUT` 累計 `max_unreachable`（2）次（不分哪一台）→ ESCALATED（UNREACHABLE）、CANCEL、之後的 fallback 不派子事件、有人接手也不回 DISPATCHED |
+| R3 判真 | `IncidentManager::confirmReal`：派遣中才有效；`upgrade_on_real` 時中信心的確認任務加派完整範本。`ResolveIncident.srv` 加 `verdict`（RESOLVE、FALSE_ALARM、REAL；swarm_interfaces 2.13.0） |
+| R4 升級後 | 只通知值班的升級（沒有可降級的範本）標 `escalated_recoverable`：有角色 ASSIGNED 以上 → 回到 DISPATCHED、通知；升級中又有偵測，通知最多每 `escalated_notify_s`（30 s）一則 |
+| 事件結束取消任務 | 新的 Action `CANCEL`：**任何終態**（含 RESOLVED，伯宇 11/18 定案：結束了狗不該繼續做，optional 的空中角色也一樣）都取消還開著的角色任務；取代 C 批只在誤報、拒絕時取消 |
+| R5 站位距離 | `fire_response` 的地面角色 `go_to` 帶 `standoff_m: 2.5` |
+| R8 轉換器 | `scripts/watch_to_detection.py`：`/intruder_watch/detections` 的框（counted）→ `Detection`（person → `person_yolo_v1`、fire／smoke → `fire_smoke_yolo`；source `fixed_camera:<cam>`、track_id、attrs） |
+| R7 禁區遮罩 | `scripts/zones_to_keepout.py`：no_entry 含平台的區域 → map_server 的 pgm＋yaml＋KeepoutFilter 參數片段（往外 0.3 m）；假身體的繞路抽成 `docker/scripts/zone_path.py`，itest 的 ros_bridge 和 demo 的 `fake_nav_body.py`（yard 才用）共用 |
+
+單元測試：`test_incident_manager` 加 `FalseAlarmCoolsDownTheSpot`、`UnreachableTwiceEscalatesAndCancels`、
+`EscalatedWithoutFallbackRecoversAndThrottlesNotices`、`OperatorConfirmsReal`（20 項）；節點腳本 `swarm_events/test/watch_iface.sh`（W1～W4 轉換器、K1 遮罩）。itest group 的影響：事件 RESOLVED 時會取消
+還開著的 optional 角色（場景一火警的空中角色在地面角色做完後被取消，`finish_role` 多等 10 s 找不到持有者）。
+
 ## 5. 先不做（之後再說）
 
 - L1 偵測器（人員、煙霧、熱像、遺留物）、L4 的 VLM 模型與信心校準：要有影像、模型、GPU；照 2-1，感知用離線評估集另外驗證。

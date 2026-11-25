@@ -26,6 +26,8 @@ target_link_libraries(swarm_events_core PUBLIC swarm_cbba::swarm_cbba_registry c
 add_executable(event_manager src/event_manager_node.cpp)
 target_link_libraries(event_manager swarm_events_core rclcpp::rclcpp ${std_msgs_TARGETS} ${swarm_interfaces_TARGETS})
 install(TARGETS event_manager DESTINATION lib/${PROJECT_NAME})
+# 接伯宇的部分（2026-11-23，docs/event_pipeline_unification.md）：相機框 → Detection、zones.geojson → Nav2 keepout 遮罩
+install(PROGRAMS scripts/watch_to_detection.py scripts/zones_to_keepout.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)

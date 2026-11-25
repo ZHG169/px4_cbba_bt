@@ -61,8 +61,8 @@
 
 | # | 檔案 | 現在 | 改成 |
 |---|---|---|---|
-| A1 | `intruder_watch.py` | 軌跡成立後發 Event JSON 到 `/event_bridge/events` | 每一拍（算進去的框，`counted` = true）發 `swarm_interfaces/msg/Detection` 到 `/gcs/detections`（對照表見下）。累積、合併交給 `event_manager` 的 L2、L3；你的 L2、L3 可以留著給畫面用 |
-| A2 | `guard_server.py`、`guard.html` | 訂 `/event_bridge/alarms`；按鈕發 `/event_bridge/verdicts`、`/close` | 訂 `/gcs/incidents`（`EventIncident`，transient_local）、`/gcs/operator_notices`；「假的」「結案」呼叫 `/gcs/resolve_incident`（`false_alarm` true／false）；「真的」等我們加（第 5 節 R3） |
+| A1 | `intruder_watch.py` | 軌跡成立後發 Event JSON 到 `/event_bridge/events`（先用 R8 的轉換器就不用改） | 每一拍（算進去的框，`counted` = true）發 `swarm_interfaces/msg/Detection` 到 `/gcs/detections`（對照表見下）。累積、合併交給 `event_manager` 的 L2、L3；你的 L2、L3 可以留著給畫面用 |
+| A2 | `guard_server.py`、`guard.html` | 訂 `/event_bridge/alarms`；按鈕發 `/event_bridge/verdicts`、`/close` | 訂 `/gcs/incidents`（`EventIncident`，transient_local）、`/gcs/operator_notices`；「假的」「結案」呼叫 `/gcs/resolve_incident`（`false_alarm` true／false）；「真的」等我們加（第 5 節 R3）；要核准的任務（`/gcs/approvals` 狀態 WAITING_APPROVAL）由「核准／拒絕」呼叫閘道的 `/gcs/approve_task` |
 | A3 | `demo/8f/host_up.sh`、`host_down.sh` | 起 `event_bridge_node` | 起 `ros2 run swarm_events event_manager --ros-args -r __ns:=/gcs -p registry_dir:=… -p site_dir:=…/site-config/8f -p state_dir:=…`（8F 場域設定由我們做，第 5 節 R6） |
 | A4 | `e2e_watch_l5.sh`、`test_watch_core.py`、`replay_boxes.py` | 接 `event_bridge` | 改接 `event_manager`（或只留相機那段的測試） |
 | A5 | `src/event_bridge` | — | 停用、不再擴充（情境檔可以改寫成 `Detection` 串流留著當測試資料） |
@@ -120,26 +120,51 @@ C1 的對照（`step_status` → `task_progress`）：
 | D1 | Nav2 加禁區 | 現在 costmap 只有 static map＋STVL，**狗會穿過高壓區、儲槽區**（`zones.geojson` 只給相機用）。在 `nav2_robot.launch.py` 改寫參數時，global／local costmap 加 `nav2_costmap_2d::KeepoutFilter`，另外起 mask 的 `map_server` 與 `costmap_filter_info_server`；遮罩由 `site-config/<場域>/zones.geojson` 裡 `no_entry` 含 `quadruped` 的區域產生（轉換腳本我們寫，第 5 節 R7） |
 | D2 | `ghost_mblink_bridge` 的 `cmd_timeout` | 現在 `-1.0`（關掉逾時，上游停發後狗會一直照最後一筆速度走）；你的 README 也寫真機要設正數（例如 0.3） |
 
-## 5. 我們這邊要做的（你換過來之前先做好）
+## 5. 我們這邊要做的（你換過來之前先做好；2026-11-23 R1～R5、R7、R8 做好、測過，R6 的 8F 場域之後做）
 
 | # | 項目 | 來源 |
 |---|---|---|
-| R1 | 誤報後同一處冷卻（預設 5 分鐘）：期間的偵測只記錄、不派 | 你 11/18 定案的規則 |
-| R2 | 同一個事件的狗到不了累計兩次（`E_UNREACHABLE`、`E_TIMEOUT`）→ ESCALATED、取消任務、不再派 | 同上 |
-| R3 | 值班「判真」：ON_SITE 的事件按「真的」→ 留在現場、通知值班；可設定要不要加派完整範本（預設不加派） | 同上（`/gcs/resolve_incident` 加一種判定，或新服務） |
-| R4 | ESCALATED 之後的通知限頻（預設 30 s 一則）；ESCALATED 有狗接手 → 回到 DISPATCHED | 同上 |
-| R5 | 範本的站位距離（你的 `standoff_m` → go_to 的 `distance`）：照註冊表的參數名稱放進範本 | 你 11/20 加的 |
+| R1 | 誤報後同一處冷卻（預設 5 分鐘）：期間的偵測只記錄、不派 | 你 11/18 定案的規則。✅ 寫好：`false_alarm_cooldown_s` |
+| R2 | 同一個事件的狗到不了累計兩次（`E_UNREACHABLE`、`E_TIMEOUT`）→ ESCALATED、取消任務、不再派 | 同上。✅ 寫好：`max_unreachable` |
+| R3 | 值班「判真」：派遣中的事件按「真的」→ 留在現場、通知值班；可設定要不要加派完整範本（預設不加派） | 同上。✅ 寫好：`/gcs/resolve_incident` 的 `verdict` REAL（swarm_interfaces 2.13.0）、`upgrade_on_real` |
+| R4 | ESCALATED 之後的通知限頻（預設 30 s 一則）；ESCALATED 有狗接手 → 回到 DISPATCHED | 同上。✅ 寫好：`escalated_notify_s`；只通知值班的升級才會回到 DISPATCHED（派了降級子事件、或 R2 的不會） |
+| R5 | 範本的站位距離：照註冊表的參數名稱放進範本 | 你 11/20 加的。✅ `fire_response` 的地面角色 `go_to` 帶 `standoff_m: 2.5` |
 | R6 | `site-config/8f`：區域（你的禁區 `always`／`off_hours` 轉成我們的格式）、觀察點、`event_rules.yaml` | 你的 `config/8f_map/zones.geojson` |
-| R7 | `zones.geojson` → Nav2 keepout 遮罩的轉換腳本；我們的假 Nav2（`fake_nav_body.py`）也照禁區繞路 | D1 |
-| R8 | `Detection` 的轉換範例（從你的 Event JSON 轉），A1 改之前可以先用 | A1 |
+| R7 | `zones.geojson` → Nav2 keepout 遮罩的轉換腳本（同一份 zones 也是規劃器檢查觀察點用的）；我們的假 Nav2（`fake_nav_body.py`）也照禁區繞路 | D1。✅ `swarm_events/scripts/zones_to_keepout.py`（產生 pgm、yaml、Nav2 參數片段；往外 0.3 m，要小於觀察點離邊線的 0.5 m）；繞路共用 `docker/scripts/zone_path.py` |
+| R8 | `Detection` 轉換器 | A1。✅ `swarm_events/scripts/watch_to_detection.py`：訂你的 `/intruder_watch/detections`（每一拍的框，不是稀疏的 Event），算進去的框轉成 `Detection` 發 `/gcs/detections` |
 
-## 6. 建議的順序與驗收
+## 6. 接法與順序（2026-11-23 勝翔確認）
 
-1. 我們先做 R1～R8。
-2. 你在 8F 模擬裡做 A1～A3（先用 R8 的轉換也行），驗收：`run.sh fire`、`run.sh intruder` 的狗照樣到場、`/gcs/incidents` 的狀態走完 DISPATCHED → ON_SITE → EXECUTING → RESOLVED、警戒台顯示正確。
-3. 約一天全隊一起做 B（協定 5），跑雙方的回歸（你的九套、我們的 itest）。
-4. C1～C3（BT 協同），驗收：入侵範本的 front／rear 會合、等 UAV 定位後才開始。
-5. D1、D2 上真機前做完。
+`swarm_events` 是唯一的事件管理與任務生成核心；伯宇保留狗的 BT、Nav2、相機偵測、警戒台，透過四個接點整合：
+
+| # | 接點 | 介面 |
+|---|---|---|
+| ① | 狗的 BT ↔ 新版 cbba_node（機內） | `current_task`（spec 的 steps）、`teammates` → BT；BT → `task_result`、`task_progress`（`incident_update` 追蹤時）、`robot_state` |
+| ② | 相機 → event_manager（地面站） | 相機每一拍的框（`/intruder_watch/detections`）先經**轉換器**（`watch_to_detection.py`）變成 `Detection`，送進 `/gcs/detections`；之後 `intruder_watch.py` 再改成直接發 |
+| ③ | 警戒台 ↔ event_manager、閘道（地面站） | 讀 `/gcs/incidents`、`/gcs/operator_notices`；判真、誤報、結案送 event_manager（`/gcs/resolve_incident`）；任務核准送閘道（`/gcs/approve_task`，狀態看 `/gcs/approvals`） |
+| ④ | 禁區 | 同一份 `site-config/<場域>/zones.geojson`：event_manager 的規劃器用來檢查、移開觀察點；另外轉成 Nav2 的 keepout mask |
+
+```
+          伯宇                         介面                                       勝翔
+狗端   ┌ 狗的 BT ◄── current_task、teammates ──────────────── cbba_node（協定 5）       ①
+（機內）│         ──► task_result、task_progress、incident_update ─►
+       └ Nav2   ◄── keepout mask ◄─ zones.geojson ─► 規劃器（觀察點檢查）               ④
+地面站 ┌ 相機   ──► Event ─► 轉換器 ─► Detection → /gcs/detections ─► event_manager      ②
+       └ 警戒台 ◄── /gcs/incidents、operator_notices ◄── event_manager                 ③
+                ──► 判真／誤報／結案 → /gcs/resolve_incident；核准 → /gcs/approve_task（閘道）
+```
+
+| 步 | 內容 | 誰 | 驗收 |
+|---|---|---|---|
+| 1 | 事件規則（R1～R5）、Detection 轉換器（R8）、禁區遮罩（R7）、yard 的場域設定確認（8F 之後做，R6） | 勝翔 | 單元測試；轉換器在模擬裡把相機事件送進 event_manager |
+| 2 | 雙方升級到協定 5、swarm_interfaces 2.12.0、新註冊表，加 `swarm_events`（第 4 節 B） | 一起，同一天 | 伯宇原本的回歸照樣過；狗照樣接 `current_task`、回報 `task_result` |
+| 3 | 接點 ②③：先用轉換器；警戒台改讀 `/gcs/incidents`、按鈕改送 event_manager 與閘道（第 4 節 A） | 伯宇 | 相機看到入侵／火 → 事件 → 派狗 → RESOLVED，警戒台正確 |
+| 4 | 接點 ① 的協同：`task_progress`、`teammates` 的 gate、`incident_update`、參數名稱（第 4 節 C） | 伯宇 | 入侵範本 front／rear 會合、等 UAV 定位才開始；事件經過 ON_SITE、EXECUTING |
+| 5 | 在 yard 聯合測試（真 BT、真 Nav2 控制鏈、CBBA 協同），依序：**單狗** → **2 狗＋1 UAV** → **完整的入侵＋火警場景**（itest group 場景一的流程） | 一起 | 每一段：任務派得對、狗走到、回報、事件結案；CBBA 的協同（會合、precedence、改版）在真狗上成立 |
+| 6 | 實機前：Nav2 掛 keepout mask、`cmd_timeout` 設正數（第 4 節 D） | 伯宇（導航組） | 狗不穿過禁區；上游停發時狗會停 |
+
+聯合測試的環境：伯宇的 `bt_v60` 容器（三隻 V60 真步態、三套 Nav2、狗的 BT、狗的 cbba_node）＋勝翔的容器（PX4 SITL 無人機、`cbba_gcs` 的閘道與 event_manager）。
+兩邊只靠 CBBA 的 UDP（multicast 14600）互通，DDS 各自隔開，和實機的網路一樣；yard 世界兩邊是同一份（`yard_env.sdf.inc`）。
 
 ## 7. 要一起決定的
 

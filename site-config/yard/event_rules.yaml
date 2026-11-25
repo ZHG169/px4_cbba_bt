@@ -95,7 +95,7 @@ rules:
         required_capabilities: [mobility_ground, rgb_camera]
         location: incident
         steps:
-          - {action: go_to}
+          - {action: go_to, params: {standoff_m: 2.5}}   # 停在火前 2.5 m（伯宇 event_bridge 的 standoff_m，2026-11-20）
           - {action: inspect, object: fire, params: {duration_s: 3}}
 
   # 降級：派 1 隻狗確認（中信心事件 NEEDS_CHECK、all-or-nothing 湊不齊、P0 沒人接時的 fallback；itest 場景二 G7）
