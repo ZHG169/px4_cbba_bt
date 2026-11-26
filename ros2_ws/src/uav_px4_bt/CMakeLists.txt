@@ -13,11 +13,14 @@ find_package(behaviortree_cpp REQUIRED)
 find_package(cbba_core REQUIRED)
 find_package(px4_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_action REQUIRED)   # uav_adapter 的 execute_step（2026-11-26）
+find_package(yaml-cpp REQUIRED)        # uav_adapter 解析 location_json、params_json
 find_package(std_msgs REQUIRED)
 find_package(swarm_interfaces REQUIRED)
 
 # BT 節點、CBF、位置廣播：不依賴 ROS（PX4、cbba_node 的介面由 UavPlatform 注入），可以不開模擬器測
-add_library(${PROJECT_NAME}_core src/cbf.cpp src/avoidance.cpp src/motion.cpp src/flight_beacon.cpp src/bt_nodes.cpp)
+add_library(${PROJECT_NAME}_core src/cbf.cpp src/avoidance.cpp src/motion.cpp src/flight_beacon.cpp src/bt_nodes.cpp
+  src/step_executor.cpp)
 target_include_directories(${PROJECT_NAME}_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -34,12 +37,17 @@ add_executable(uav_task_manager_node src/uav_task_manager_node.cpp src/px4_platf
 target_link_libraries(uav_task_manager_node ${PROJECT_NAME}_core rclcpp::rclcpp ament_index_cpp::ament_index_cpp
   ${px4_msgs_TARGETS} ${std_msgs_TARGETS} ${swarm_interfaces_TARGETS})
 
+# uav_adapter（2026-11-26，2-1b M1 第二步）：接管 PX4，提供 /<ns>/execute_step（ExecuteStep.action）；和 uav_task_manager_node 不能同時跑
+add_executable(uav_adapter src/uav_adapter_node.cpp src/px4_platform.cpp)
+target_link_libraries(uav_adapter ${PROJECT_NAME}_core rclcpp::rclcpp rclcpp_action::rclcpp_action yaml-cpp::yaml-cpp
+  ${px4_msgs_TARGETS} ${swarm_interfaces_TARGETS})
+
 # 避碰的離線對照（舊的一階 CBF vs 新的避碰，報告用；不安裝，執行檔在 build 目錄）
 add_executable(avoidance_compare tools/avoidance_compare.cpp)
 target_link_libraries(avoidance_compare ${PROJECT_NAME}_core)
 
 install(TARGETS ${PROJECT_NAME}_core ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
-install(TARGETS uav_bt_node uav_task_manager_node DESTINATION lib/${PROJECT_NAME})
+install(TARGETS uav_bt_node uav_task_manager_node uav_adapter DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY trees config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
@@ -55,6 +63,9 @@ if(BUILD_TESTING)
   target_link_libraries(test_skeleton ${PROJECT_NAME}_core rclcpp::rclcpp)
   target_compile_definitions(test_skeleton PRIVATE
     UAV_MISSION_FILE="${CMAKE_CURRENT_SOURCE_DIR}/trees/uav_mission.xml")
+  # uav_adapter 的步驟執行（2026-11-26）
+  ament_add_gtest(test_step_executor test/test_step_executor.cpp TIMEOUT 120)
+  target_link_libraries(test_step_executor ${PROJECT_NAME}_core)
 endif()
 
 ament_package()

@@ -110,6 +110,11 @@ public:
   virtual void requestOffboardAndArm() = 0;             // 呼叫的人負責節流
   virtual void requestReturnToLaunch() = 0;
   virtual void stopOffboard() = 0;                      // 不再送 offboard setpoint（交給 PX4 的自動模式）
+  // 原地降落（PX4 的 NAV_LAND，2026-11-26 uav_adapter 的 return_to_dock）：停止 offboard、交給 PX4 降落；落地後 PX4 自己上鎖
+  virtual void requestLand() {stopOffboard();}
+  // 只切 offboard 模式、不解鎖（2026-11-26）：降落後 PX4 停在 Land 模式，Land 模式不能解鎖、起飛前檢查不過；
+  // 先開始送 setpoint、切到 offboard，起飛前檢查通過後再照常解鎖
+  virtual void requestOffboardMode() {}
 
   virtual void reportResult(const AssignedTask & task, bool success, const std::string & detail) = 0;
   // 建立任務（ReportFireEvent）：回傳 task_id

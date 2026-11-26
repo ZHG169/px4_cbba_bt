@@ -2,6 +2,7 @@
 // 速度一階追隨命令（時間常數 0.3 s），要求 offboard＋解鎖後下一個 tick 就成立。
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -40,6 +41,9 @@ public:
   void requestOffboardAndArm() override {++arm_requests; v.armed = true; v.offboard = true;}
   void requestReturnToLaunch() override {++rtl_requests; v.offboard = false;}
   void stopOffboard() override {offboard = false;}
+  // 降落：每秒下降 1 m，到地面上鎖（PX4 落地自動上鎖）
+  void requestLand() override {++land_requests; landing = true; v.offboard = false;}
+  void requestOffboardMode() override {++mode_requests; if (!v.armed) {v.ready = true;}}
   void reportResult(const AssignedTask & task, bool success, const std::string & detail) override
   {
     results.push_back({task.task_id, task.version, success, detail});
@@ -58,7 +62,16 @@ public:
   // 一個 tick 之後的動態
   void advance(double dt)
   {
-    if (v.armed && v.offboard && !stuck) {
+    if (landing && v.armed) {
+      v.velocity = {0.0, 0.0, -1.0};
+      v.position.z = std::max(0.0, v.position.z - dt);
+      if (v.position.z < 0.05) {
+        v.landed = true;
+        v.armed = false;
+        v.velocity = {};
+        landing = false;
+      }
+    } else if (v.armed && v.offboard && !stuck) {
       v.velocity = v.velocity + (velocity_cmd - v.velocity) * (dt / 0.3);
       v.position = v.position + v.velocity * dt;
       v.landed = v.position.z < 0.1;
@@ -73,6 +86,9 @@ public:
   bool offboard{true};
   int arm_requests{0};
   int rtl_requests{0};
+  int land_requests{0};
+  int mode_requests{0};
+  bool landing{false};
   std::vector<FireObservation> fires;
   std::vector<Neighbor> nbrs;
   std::vector<Result> results;

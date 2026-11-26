@@ -1,0 +1,130 @@
+// 無人機執行 TaskSpec 一步（uav_adapter 的核心，2026-11-26；2-1b M1 第二步，registry/api.md 第 5 節的 ExecuteStep）
+//
+// uav_adapter 節點接管 PX4（起飛、降落、避碰、待命、低電量返航都在這裡），BT 只負責「這一步做什麼」，用
+// /<ns>/execute_step（swarm_interfaces/ExecuteStep）呼叫；和狗的 BT 呼叫 Nav2、雲台一樣。這個類別不依賴 ROS：
+// 節點把 Action 的 goal 解析成 StepGoal 給 start()，每個 tick 呼叫 tick()，結果用 takeOutcome() 拿。
+//
+// 動作（第一步：go_to、inspect、wait、return_to_dock；patrol、track 之後）
+//   go_to           飛到 location 的正上方（高度 params.altitude_m，沒給用巡檢高度）；到 reach_tolerance 內成功。
+//                   standoff_m 是地面載具的（站在目標前），無人機在目標上方，收下不用
+//   inspect         有 location 而且還沒到：先飛過去；到了懸停 duration_s（預設 5 s），期間看到的火（tag）記進 findings
+//   wait            原地懸停 duration_s（在地上就在地上等）
+//   return_to_dock  飛回起降點（第一次起飛的位置）上空 → PX4 原地降落 → 落地成功，之後停在地上（下一個要飛的步驟自動起飛）
+// 平台狀態機：LANDED（地上，含降落中）、AIRBORNE、EMERGENCY（低電量返航、被接管、PX4 失效保護）
+//   要飛的步驟在 LANDED 時自動起飛（平台內部步驟 takeoff，不出現在 steps）；EMERGENCY 時拒絕或中止：
+//   低電量返航 E_LOW_BATTERY；被接管、失效保護 E_SAFETY_STOP
+// 逾時：goal 的 timeout_s；0 = 依距離估（距離 / 速度 × 2 ＋ duration ＋ timeout_margin）→ TIMEOUT（E_TIMEOUT）
+// 新型任務飛行途中看到火：**只回報偵測**（takeSightings → 節點發 Detection 給閘道），不轉向、不自己建任務（2026-11-15 定案）；
+// 待命時也看（UavFlight 的待命看火關掉，不建舊型任務）
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "uav_px4_bt/bt_nodes.hpp"
+#include "uav_px4_bt/skeleton/uav_flight.hpp"
+
+namespace uav_px4_bt
+{
+
+struct StepGoal
+{
+  std::uint64_t task_id{0};
+  std::uint32_t step_id{0};
+  std::string action;
+  std::string object;
+  bool has_location{false};
+  Vec3 location;                              // map ENU（z 不用：高度照 altitude_m 或巡檢高度）
+  std::map<std::string, std::string> params;  // 純量參數（JSON 的值轉成字串）
+  double timeout_s{0.0};                      // 0 = 依距離估
+};
+
+enum class PlatformState : std::uint8_t { LANDED, AIRBORNE, EMERGENCY };
+const char * platformStateName(PlatformState s);
+
+enum class StepStatus : std::uint8_t { SUCCEEDED = 0, FAILED = 1, CANCELED = 2, TIMEOUT = 3 };
+
+struct StepOutcome
+{
+  StepStatus status{StepStatus::SUCCEEDED};
+  std::string failure_code;    // E_*；成功、取消時空字串
+  std::string detail;
+  std::string findings_json{"[]"};
+};
+
+struct StepFeedback
+{
+  std::string phase;           // takeoff、moving、capturing、waiting、landing、idle
+  double progress{0.0};
+};
+
+// 看到的火（新的，dedup_radius 內只報一次）：節點轉成 Detection
+struct FireSighting
+{
+  Vec3 position;
+  std::uint32_t tag{0};
+  double confidence{0.0};
+  double t{0.0};
+};
+
+struct StepConfig
+{
+  double inspect_duration{5.0};    // inspect 沒給 duration_s
+  double wait_duration{5.0};       // wait 沒給 duration_s
+  double timeout_margin{30.0};
+  unsigned fire_tag{101};          // 0 = 不看火
+  double fire_min_confidence{0.85};
+  int fire_min_frames{5};
+  double fire_max_age{0.5};
+  double fire_dedup_radius{3.0};
+};
+
+class UavStepExecutor
+{
+public:
+  UavStepExecutor(UavContext & ctx, UavFlight & flight, StepConfig config = StepConfig{});
+
+  // 開始一步。不合法、EMERGENCY 時回傳拒絕的結果（FAILED＋失敗碼），不開始。手上有步驟時先取消它（結果 CANCELED、
+  // detail「被新的 goal 取代」，用 takeOutcome 拿）
+  std::optional<StepOutcome> start(const StepGoal & goal);
+  void cancel(const std::string & why);
+  bool active() const {return active_;}
+  // 每個 tick，flight.update() 之後呼叫：有步驟時執行它，沒有時待命（在空中照 UavFlight 待命；地上停著）
+  void tick(FlightEvent event);
+  std::optional<StepOutcome> takeOutcome();
+  StepFeedback feedback() const {return feedback_;}
+  PlatformState platformState() const;
+  std::vector<FireSighting> takeSightings();
+
+private:
+  bool needsFlight() const;
+  double altitude() const;
+  double param(const char * name, double fallback) const;
+  void finish(StepStatus status, const std::string & code, const std::string & detail);
+  void watchFire(double now);
+  // 飛到 target（水平）；回傳 true = 到了
+  bool flyTo(const Vec3 & target, double now);
+
+  UavContext & ctx_;
+  UavFlight & flight_;
+  StepConfig config_;
+
+  bool active_{false};
+  StepGoal goal_;
+  double started_{0.0};
+  double deadline_{0.0};
+  enum class Stage { TAKEOFF, MOVE, HOLD, LAND } stage_{Stage::MOVE};
+  double move_from_{0.0};          // 開始移動時離目標多遠（進度用）
+  double hold_start_{0.0};
+  Vec3 hold_at_;
+  std::vector<FireSighting> seen_in_step_;   // inspect 的 findings
+  std::optional<StepOutcome> outcome_;
+  StepFeedback feedback_{"idle", 0.0};
+  std::vector<Vec3> reported_fires_;
+  std::vector<FireSighting> sightings_;
+};
+
+}  // namespace uav_px4_bt

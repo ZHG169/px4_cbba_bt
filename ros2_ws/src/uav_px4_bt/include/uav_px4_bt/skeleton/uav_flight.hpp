@@ -22,6 +22,8 @@
 //            （不飛回接管前的點），高度和 altitude 差超過 takeoff_tolerance 時警告
 //   高度警告（2026-10-17，只印 log）：爬升 kClimbWarnSec 秒還沒到 altitude ± takeoff_tolerance：一直不算起飛完成、不 tick 樹
 //
+//   降落     （2026-11-26，uav_adapter 的 return_to_dock）land()：停止 offboard、PX4 原地降落 → LANDING → 落地（上鎖或 landed）
+//            → GROUND，而且「停在地上」（setStayLanded）：不自動重新起飛，等 setStayLanded(false)（下一個要飛的步驟）才起飛
 // 不依賴 ROS：透過 UavContext（UavPlatform）讀狀態、下命令，test_skeleton 用假平台測。
 #pragma once
 
@@ -38,7 +40,7 @@ namespace uav_px4_bt
 {
 
 // OVERRIDE：在空中，但不是 BT 在控制（被接管或 PX4 失效保護）
-enum class FlightPhase { GROUND, AIRBORNE, RTL, OVERRIDE };
+enum class FlightPhase { GROUND, AIRBORNE, RTL, OVERRIDE, LANDING };
 
 // update() 這個 tick 發生的事（node 層據此結束任務、開始 tick 樹）
 enum class FlightEvent { NONE, TOOK_OFF, LANDED, BATTERY_RTL, TAKEOVER, FAILSAFE, RESUMED };
@@ -56,6 +58,31 @@ public:
   bool overrideByUser() const {return override_user_;}
   const char * overrideReason() const {return override_user_ ? "PREEMPTED_BY_MANUAL" : "PX4_FAILSAFE";}
 
+  // 降落（uav_adapter，2026-11-26）：在空中才有效；落地後停在地上，等 setStayLanded(false)
+  bool land()
+  {
+    if (phase_ != FlightPhase::AIRBORNE) {
+      return false;
+    }
+    ctx_.platform.log("降落：交給 PX4 原地降落，落地後停在地上");
+    ctx_.platform.requestLand();
+    phase_ = FlightPhase::LANDING;
+    stay_landed_ = true;
+    land_sent_ = 1;
+    land_last_ = ctx_.platform.timeNow();
+    land_z_ = ctx_.platform.vehicle().position.z;
+    return true;
+  }
+  // 停在地上（不自動起飛）；false = 可以起飛（下一個 tick 開始起飛流程）
+  void setStayLanded(bool stay)
+  {
+    if (stay_landed_ && !stay) {
+      takeoff_start_ = -1.0;
+    }
+    stay_landed_ = stay;
+  }
+  bool stayLanded() const {return stay_landed_;}
+
   // 每個 tick 先呼叫：起飛中、返航中自己下命令；在空中時只檢查電量、是否還在空中
   FlightEvent update()
   {
@@ -72,6 +99,26 @@ public:
         return FlightEvent::NONE;
       case FlightPhase::OVERRIDE:
         return updateOverride(v);
+      case FlightPhase::LANDING:
+        if (!v.armed || v.landed) {
+          ctx_.platform.log("已降落，停在地上");
+          ctx_.airborne = false;
+          relaunch_ = true;   // 之後的起飛：PX4 停在 Land 模式，要先切 offboard 才能解鎖
+          phase_ = FlightPhase::GROUND;
+          takeoff_start_ = -1.0;
+          return FlightEvent::LANDED;
+        }
+        if (now - land_last_ >= 2.0) {
+          // 指令可能掉：2 s 內高度沒降 0.3 m 才再送（最多 3 次）；正在下降就不重送
+          if (v.position.z > land_z_ - 0.3 && land_sent_ < 3) {
+            ctx_.platform.requestLand();
+            ++land_sent_;
+          }
+          land_last_ = now;
+          land_z_ = v.position.z;
+        }
+        ctx_.setExec(ExecMode::NAVIGATING, -1.0, nullptr);
+        return FlightEvent::NONE;
       case FlightPhase::AIRBORNE:
         if (!v.armed || v.landed) {
           return landed();
@@ -96,6 +143,10 @@ public:
         return FlightEvent::NONE;
       case FlightPhase::GROUND:
         break;
+    }
+    if (stay_landed_) {
+      ctx_.setExec(ExecMode::IDLE, -1.0, nullptr);
+      return FlightEvent::NONE;   // 降落後停在地上：不送 setpoint、不起飛
     }
     return takeOff(v, now) ? FlightEvent::TOOK_OFF : FlightEvent::NONE;
   }
@@ -291,11 +342,23 @@ private:
     if (takeoff_start_ < 0.0) {
       takeoff_start_ = now;
       last_request_ = -1e9;
+      ready_warned_ = false;
       have_climb_xy_ = false;
       climb_warned_ = false;
     }
     if (!v.valid || !v.ready) {
       ctx_.platform.setVelocity({});
+      // 自己降落之後再起飛（2026-11-26 SITL）：PX4 停在 Land 模式，Land 模式不能解鎖、起飛前檢查一直不過 →
+      // 先送 setpoint、切 offboard 模式（不解鎖），檢查通過後照常解鎖。開機的第一次起飛不做（還沒準備好就是真的還沒好）
+      if (v.valid && relaunch_ && !v.armed && now - takeoff_start_ >= 1.0 && now - last_request_ >= 1.0) {
+        ctx_.platform.requestOffboardMode();
+        last_request_ = now;
+      }
+      if (!ready_warned_ && now - takeoff_start_ >= 5.0) {
+        ready_warned_ = true;
+        ctx_.platform.log(std::string("警告：等 PX4 起飛前檢查 5 s 還沒過（") + (v.valid ? "位置有效" : "還沒有有效的位置") +
+          (relaunch_ ? "；降落後重新起飛，已要求切 offboard 模式" : "") + "）");
+      }
       return false;
     }
     if (!(v.armed && v.offboard)) {
@@ -334,6 +397,7 @@ private:
       have_home_ = true;
     }
     ctx_.airborne = true;
+    relaunch_ = false;
     phase_ = FlightPhase::AIRBORNE;
     hold_valid_ = false;
     return true;
@@ -365,6 +429,12 @@ private:
 
   int rtl_sent_{0};
   double rtl_last_{0.0};
+  bool stay_landed_{false};
+  int land_sent_{0};
+  double land_last_{0.0};
+  double land_z_{0.0};
+  bool relaunch_{false};       // 自己降落過（land()），下次起飛要先切 offboard 模式
+  bool ready_warned_{false};
 
   bool hold_valid_{false};
   bool yielding_{false};

@@ -401,7 +401,7 @@ CBBA 的 UDP 不受 `ROS_DOMAIN_ID` 隔離：只重開一個節點時，任務�
 | 速度對齊 BT（無人機 0.5 m/s、狗 1.0 m/s） | ✅ 11/15 |
 | `docs/sim_scenario_plan.md` 第八節的實驗（w_E × 預設 half_life × 掉包率） | 規劃好，**CB-4 之後再做**（使用者 11/15）（`mission_sim` 要加收斂時間、5 s 收斂率、重複認領、換手次數、分數差距；`cbba_sim insert` 掃掉包率） |
 | **CB-4 協同**（同一件事多台；細節 `cbba_core/doc/cb4_design.md`） | 使用者 11/16 分三批。**第一批 precedence ✅ 11/16**（`f01978c`；單元＋`cb4_iface.sh` P0～P7＋回歸）：TASK_PROGRESS（v4 種類 12）、`task_progress`／`teammates`、里程碑、spec 步驟的 `wait_for`、gate、BT 的 BLOCKED。**第二批 ✅ 11/16（照 11/16 提的 4 點建議）**：spec 步驟 `sync` 會合點＋`sync_window_s`（逾時照樣開始、`timed_out`）、ARRIVED_WAITING（自動加 `sync_reached`）、all-or-nothing 的 WAITING_GROUP（湊齊穩定 1 s 各自提交）、`group_commit_timeout` 30 s → `task_orphaned` GROUP_INCOMPLETE；swarm_interfaces 2.2.0；測試 `GroupCommit`、`test_spec_gates`、`cb4b_iface.sh`（S0～S4）；**第三批 ✅ 11/16**：INCIDENT_UPDATE（種類 13，Proposal／Accepted／Rejected，組層級 incident state、閘道驗證）、TASK_PROGRESS 加 incident_revision、`incident_updates` 給 Planner（Planner 自己重新展開、inject_task 改版）、連鎖撤銷（只有合法取消、過期立即；沒有能做的載具、沒人得標、執行者失聯都是暫時不完整，共用 group_recovery_timeout_s 10 s，逾時 RECOVERY_TIMEOUT 並保留最初觸發原因；AON 整組，否則依賴的角色）、`fallback_request`（group_failure_version 冪等）、**distinct_agent_set**（出價硬限制＋Group Commit 再驗證）；swarm_interfaces 2.3.0；測試 `test_incident`、`test_wire_incident_update`、`cb4c_iface.sh` |
-| uav_adapter（M1 第二步） | 規劃好（下面），等伯宇的 BT 與 `ExecuteStep.action` |
+| uav_adapter（M1 第二步） | **11/26 使用者定：架構 A（獨立節點接管 PX4，BT 只用 `/uavN/execute_step` 呼叫），先做、欄位之後再和伯宇對**。分三步：① adapter＋go_to、inspect、wait、return_to_dock（**11/26 完成：單元、SITL 手動 ①～⑦**：`UavStepExecutor`〔`step_executor.hpp/.cpp`，不依賴 ROS〕、`uav_adapter` 節點、`UavFlight` 加降落後停在地上〔`land()`、`setStayLanded`〕、`requestLand`〔PX4 NAV_LAND〕、`test_step_executor` 6 項；新型任務看到火只發 `/uavN/detection`）② 無人機 BT 改成呼叫 Action、發 `task_progress` ③ patrol、track。`uav_adapter` 和 `uav_task_manager_node` 不能同時跑（都送 setpoint） |
 
 **M1 第一步：出價公式第二批（2026-11-15 ✅；A 方向；1a、1b 的 time_ref 與部分 half_life 之後被 TDR 取代）**：單元＋節點 3a～3d＋回歸＋itest
 `20261115_024431_comm`（C0～C9 PASS）、`20261115_024620_loss`（30%：100%、0.75／1.05 s；70%：90%、3.02／4.42 s、重複認領 2〔11/14 是 100%、2.46／3.06、0；
@@ -591,7 +591,20 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 - 注意：容器的主程序是 `sleep infinity`，**不要 `pkill -f "sleep infinity"`**（會把容器停掉，10/13 停過 sim 一次）；
   `px4_start` 改用 `tail -f /dev/null | px4_sitl.sh`，itest 結束時清掉。
 
-## 目前狀態（2026-11-23）
+## 目前狀態（2026-11-26）
+
+### 11/26 摘要（先看這裡）
+
+| 部分 | 狀態 |
+|---|---|
+| 事件流水線（swarm_events，L5／L6） | **我們這邊完成**：照伯宇規則逐條對齊（階段一 `d7541a9`）、釋放原因與到場保留（階段二 `04ed06f`，TASK_RELEASE 種類 16、swarm_interfaces 2.15.0）、判真放寬到 ON_SITE／EXECUTING（`06477f1`；「值班確認後才拍照」要做成等操作員核准的 gate，還沒做）。剩下的是和伯宇的 BT 對接 |
+| 伯宇的狗 BT | **由我們改**（使用者 11/26）：他 11/20 的 `task_manager`＋`docker/dog/task_manager_1120.patch`（2-1b 參數名、有 location 也套用 `standoff_m`、**BT 直接發 `task_progress`**〔不做轉接〕、改版時重讀 spec）；`dog_bt.sh prepare`（副本在 `dog_src/`，不進 repo）。`swarm_events/test/dog_bt_iface.sh`（B1～B5）通過：偵測 → event_manager（`event_rules_boyu.yaml`）→ 閘道 → 他的真 BT → 站開 2.5 m → EXECUTING → AWAITING_REVIEW → RESOLVED。commit `06477f1` |
+| 給伯宇的對接清單 | `docs/event_pipeline_unification.md` 開頭 6 項：1～3 我們改好（patch）；4 換協定 5／介面 2.15.0、5 停用 `event_bridge`、6 平板接管與急停接上後一起驗——等他 |
+| 場景 | 伯宇的 yard ＝ 我們的 yard（同一個 `yard_layout`，狗出生點＝DOCK_1～3）；8F 是 09-15 現場掃的 Nav2 地圖轉的世界（他的事件 demo 場景），**先不建（R6 延後）**，簡單驗證用 yard |
+| 無人機端 uav_adapter（M1 第二步，12/4） | 架構 A（獨立節點接管 PX4，BT 只呼叫 `/uavN/execute_step`）。**第一步完成（11/26 SITL 手動 ①～⑦ 都過）**：`UavStepExecutor`＋`uav_adapter`（go_to、inspect、wait、return_to_dock、取消、取代、自動起飛、降落後停在地上、EMERGENCY）、`cbba_uav.sh` 的 `EXECUTOR=adapter`；`test_step_executor` 6 項（降落指令只在沒下降時重送）。SITL 第 ⑥ 步（return_to_dock 落地後再 go_to）一開始沒起飛：PX4 落地後停在 Land 模式、起飛前檢查不過 → 加 `requestOffboardMode`（先切 offboard 再解鎖），重測通過。之後：② 無人機 BT 改成呼叫 Action、發 `task_progress` ③ patrol、track |
+| commit | uav_adapter 第一步（見下面的 commit 紀錄） |
+
+另外：`demo --dog bt` 不帶 `--world yard` 時預設 `demo_site`，11/26 那輪（`20261126_003635_demo`）R2 的火 tag 101 沒被看到（D2～D4 FAIL，和狗 BT 無關，沒查）；回歸請用 `--world yard --scenario assign_random --seed 7 --dog bt`。
 
 整體進度與缺失清單：`docs/progress.md`（10/12 更新，舊）；機間通訊的整理（做簡報用）：`docs/cbba_comm_status_20261012.md`（舊）。
 第 5 週的細節見「週計畫」底下的「第 5 週：弱網、100% 斷網」；下一階段見「下一階段：2-1b」。

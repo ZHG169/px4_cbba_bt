@@ -255,11 +255,24 @@ void Px4Platform::setSetpoint(const Vec3 & position, const Vec3 & velocity)
 
 void Px4Platform::requestOffboardAndArm()
 {
+  offboard_ = true;   // 降落（requestLand）後重新起飛：再開始送 offboard setpoint（2026-11-26）
   sendCommand(VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, 6.0f);   // custom mode, OFFBOARD
   sendCommand(VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0f);
 }
 
 void Px4Platform::requestReturnToLaunch() {sendCommand(VehicleCommand::VEHICLE_CMD_NAV_RETURN_TO_LAUNCH);}
+
+void Px4Platform::requestOffboardMode()
+{
+  offboard_ = true;
+  sendCommand(VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.0f, 6.0f);   // custom mode, OFFBOARD
+}
+
+void Px4Platform::requestLand()
+{
+  offboard_ = false;
+  sendCommand(VehicleCommand::VEHICLE_CMD_NAV_LAND);
+}
 
 void Px4Platform::reportResult(const AssignedTask & task, bool success, const std::string & detail)
 {

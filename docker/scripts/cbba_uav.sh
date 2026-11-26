@@ -8,6 +8,8 @@
 #    EXEC_ARGS="-p cbf.safe_radius:=1.5" cbba_uav.sh   執行者的參數（臨時改；常改的改 uav_px4_bt/config/uav_bt.yaml）
 #    EXECUTOR=bt cbba_uav.sh                      用備用 BT（uav_bt_node）
 #    EXECUTOR=task_executor cbba_uav.sh           用舊的代理執行者（沒有避碰、沒有火警偵測）
+#    EXECUTOR=adapter cbba_uav.sh                 只起 uav_adapter（2026-11-26，2-1b M1）：/uavN/execute_step，手動用
+#                                                 ros2 action send_goal 測；BT 還沒改成呼叫它之前，CBBA 派的任務沒人做
 #
 #  執行者（EXECUTOR）：
 #    task_manager（預設，2026-10-17 起）
@@ -17,6 +19,8 @@
 #    bt             uav_px4_bt/uav_bt_node（備用 BT：CBF 避碰、AprilTag 火警判定、電量返航；mode 由 bridge 自己判斷）
 #                   ＋ fire_detector_node；參數和 task_manager 相同
 #    task_executor  px4_waypoint_node/task_executor
+#    adapter        uav_px4_bt/uav_adapter（接管 PX4：起飛、避碰、待命、返航、降落；參數同 uav_bt.yaml）＋ fire_detector_node；
+#                   mode 由 bridge 自己判斷（在空中、巡檢高度、offboard 才 AUTO）
 #
 #  能量模型對齊 PX4 的模擬電池（px4_sitl.sh 設 SIM_BAT_DRAIN）：模擬電池依時間耗電，cbba_node 用 endurance_s 換算
 #    懸停每秒 = 100 / SIM_BAT_DRAIN（%）、每公尺 = 懸停每秒 / CBBA_SPEED（2026-11-15 起換算搬進 cbba_node，這裡只傳續航）。
@@ -42,9 +46,9 @@ mkdir -p "${LOG_DIR}"
 
 EXECUTOR="${EXECUTOR:-task_manager}"   # 2026-10-17 起預設正式 BT（原本 bt）
 case "${EXECUTOR}" in
-    bt|task_manager) NEED_PKGS="swarm_cbba px4_waypoint_node uav_px4_bt apriltag_fire_detector" ;;
+    bt|task_manager|adapter) NEED_PKGS="swarm_cbba px4_waypoint_node uav_px4_bt apriltag_fire_detector" ;;
     task_executor) NEED_PKGS="swarm_cbba px4_waypoint_node" ;;
-    *) echo "[cbba_uav] EXECUTOR 只能是 bt、task_manager 或 task_executor"; exit 1 ;;
+    *) echo "[cbba_uav] EXECUTOR 只能是 bt、task_manager、adapter 或 task_executor"; exit 1 ;;
 esac
 for pkg in ${NEED_PKGS}; do
     if ! ros2 pkg prefix "${pkg}" >/dev/null 2>&1; then
@@ -64,6 +68,7 @@ cleanup() {
     pkill -f "__node:=uav${UAV_ID}_task_executor( |$)" 2>/dev/null
     pkill -f "__node:=uav${UAV_ID}_bt( |$)" 2>/dev/null
     pkill -f "__node:=uav${UAV_ID}_task_manager( |$)" 2>/dev/null
+    pkill -f "__node:=uav${UAV_ID}_adapter( |$)" 2>/dev/null
     pkill -f "__node:=uav${UAV_ID}_fire_detector( |$)" 2>/dev/null
     kill "${PIDS[@]}" 2>/dev/null
     wait 2>/dev/null
@@ -104,9 +109,11 @@ wait_gate() {
 }
 
 BRIDGE_ARGS=()
-if [ "${EXECUTOR}" = bt ] || [ "${EXECUTOR}" = task_manager ]; then
+if [ "${EXECUTOR}" = bt ] || [ "${EXECUTOR}" = task_manager ] || [ "${EXECUTOR}" = adapter ]; then
     if [ "${EXECUTOR}" = bt ]; then
         BT_EXE=uav_bt_node; BT_NODE="uav${UAV_ID}_bt"
+    elif [ "${EXECUTOR}" = adapter ]; then
+        BT_EXE=uav_adapter; BT_NODE="uav${UAV_ID}_adapter"
     else
         BT_EXE=uav_task_manager_node; BT_NODE="uav${UAV_ID}_task_manager"
         # 正式 BT 決定 mode（起飛完成、被接管、PX4 失效保護、返航），bridge 照抄進 robot_state（2026-10-17）

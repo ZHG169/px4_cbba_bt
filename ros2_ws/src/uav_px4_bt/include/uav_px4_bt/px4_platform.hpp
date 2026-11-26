@@ -75,6 +75,8 @@ public:
   void requestOffboardAndArm() override;
   void requestReturnToLaunch() override;
   void stopOffboard() override {offboard_ = false;}
+  void requestLand() override;
+  void requestOffboardMode() override;
   void reportResult(const AssignedTask & task, bool success, const std::string & detail) override;
   TaskId createTask(std::uint8_t type, const Vec3 & p, double value, double duration,
     double deadline) override;
