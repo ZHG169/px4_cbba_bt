@@ -1,13 +1,14 @@
-// 機器狗端骨架＋無人機葉節點（trees/uav_mission.xml、skeleton/*.hpp）用假平台跑，不開 ROS。
-// node 層（uav_task_manager_node.cpp）的 onCurrentTask、releaseExternal 用同樣的純函式在這裡重做一份：
+// 無人機的正式 BT（trees/uav_mission.xml：機器狗端骨架＋ExecuteStep，skeleton/step_leaves.hpp）用假的 adapter 跑，不開 ROS；
+// 後半是 uav_adapter 用的樹外飛行（UavFlight，假平台見 fake_platform.hpp）。
+// node 層（uav_task_manager_node.cpp）的 onCurrentTask、revise、releaseExternal 用同樣的純函式在這裡重做一份：
 // insertExternal／cancelExternal 寫黑板 → 立刻 tick（kick）；每拍後用 waypointInHand 記「手上的點」。
-// 20 Hz tick；假平台見 fake_platform.hpp。
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,8 +21,8 @@
 #include "uav_px4_bt/bt_nodes.hpp"
 #include "uav_px4_bt/skeleton/bt_nodes.hpp"
 #include "uav_px4_bt/skeleton/external_task.hpp"
+#include "uav_px4_bt/skeleton/step_leaves.hpp"
 #include "uav_px4_bt/skeleton/uav_flight.hpp"
-#include "uav_px4_bt/skeleton/uav_leaves.hpp"
 
 using namespace uav_px4_bt;
 using task_manager::g_ctx;
@@ -39,7 +40,87 @@ struct Reported
   std::uint8_t reason;
 };
 
-class SkeletonTest : public ::testing::Test
+struct Progress
+{
+  std::uint64_t task_id;
+  std::uint8_t phase;
+  std::uint32_t step;
+  std::string milestone;
+};
+
+// 假的 adapter：記下送出的 goal，結果由測試決定（reply）；gate 由測試設定
+class FakePort : public StepPort
+{
+public:
+  std::uint64_t send(const StepRequest & req) override
+  {
+    if (!server_up) {
+      return 0;
+    }
+    sent.push_back(req);
+    open_.push_back(++token_);
+    return token_;
+  }
+  void cancel(std::uint64_t token) override
+  {
+    cancelled.push_back(token);
+    open_.erase(std::remove(open_.begin(), open_.end(), token), open_.end());
+    replies_.erase(token);
+  }
+  std::optional<StepReply> poll(std::uint64_t token) override
+  {
+    const auto it = replies_.find(token);
+    if (it == replies_.end()) {
+      return std::nullopt;
+    }
+    const StepReply r = it->second;
+    replies_.erase(it);
+    return r;
+  }
+  GateState gate(std::uint64_t, std::uint32_t step, bool & sync, std::string & waiting) override
+  {
+    const auto it = gates.find(step);
+    if (it == gates.end()) {
+      return GateState::OPEN;
+    }
+    sync = sync_steps.count(step) > 0;
+    waiting = "role 0: arrived";
+    return it->second;
+  }
+  void progress(std::uint64_t task_id, std::uint8_t ph, std::uint32_t step, const std::string & m) override
+  {
+    progresses.push_back({task_id, ph, step, m});
+  }
+
+  // 目前最後送出、還沒結束的 goal 回結果
+  void reply(std::uint8_t status, const std::string & code = "", const std::string & detail = "")
+  {
+    ASSERT_FALSE(open_.empty());
+    replies_[open_.back()] = StepReply{status, code, detail, "[]"};
+    open_.pop_back();
+  }
+  bool idle() const {return open_.empty();}
+
+  bool server_up{true};
+  std::vector<StepRequest> sent;
+  std::vector<std::uint64_t> cancelled;
+  std::vector<Progress> progresses;
+  std::map<std::uint32_t, GateState> gates;
+  std::map<std::uint32_t, bool> sync_steps;
+
+private:
+  std::uint64_t token_{0};
+  std::vector<std::uint64_t> open_;
+  std::map<std::uint64_t, StepReply> replies_;
+};
+
+// go_to（有 location）→ inspect（沒寫 location：任務的位置）
+const char * kSpec =
+  R"({"template":"fire_response","role":"aerial_overwatch","steps":[)"
+  R"({"action":"go_to","location":{"x":10,"y":2,"z":0}},)"
+  R"({"action":"inspect","object":"fire","params":{"duration_s":10,"mode":"rgb"}}]})";
+
+class StepTreeTest : public ::testing::Test
 {
 protected:
   void SetUp() override
@@ -49,40 +130,25 @@ protected:
     g_ctx.task_result_pub = [this](std::uint64_t id, bool ok, const std::string & detail) {
         reported.push_back({id, ok, detail, task_manager::failureReason(ok, detail)});
       };
-    // 已經在 5 m 懸停（起飛另外測）
-    platform.v.valid = true;
-    platform.v.ready = true;
-    platform.v.armed = true;
-    platform.v.offboard = true;
-    platform.v.landed = false;
-    platform.v.battery = 90.0;
-    platform.v.position = {0, 0, 5};
-    ctx = std::make_unique<UavContext>(platform, UavContextConfig{});
     task_manager::registerAll(factory);
-    registerUavLeaves(factory);
+    registerStepLeaves(factory);
     waypoints = std::make_shared<std::deque<Waypoint>>();
     bb = BT::Blackboard::create();
     bb->set("waypoints", waypoints);
     bb->set("current_task_id", std::uint64_t{0});
     bb->set("active_task_id", std::uint64_t{0});
-    bb->set<UavContext *>("uav_ctx", ctx.get());
-    bb->set<double>("altitude", 5.0);
-    bb->set<double>("fire_monitor_timeout", 30.0);
+    bb->set<StepPort *>("step_port", &port);
     tree = std::make_unique<BT::Tree>(factory.createTreeFromFile(UAV_MISSION_FILE, bb));
   }
 
   void TearDown() override {g_ctx = task_manager::Ctx{};}
 
-  // node 層的 onTick（任務部分）：佇列有點才開跑，跑完（不是哨兵那一拍）就結束
+  // node 層的 onTick（任務部分）：佇列有點才開跑，跑完（不是哨兵那一拍）就結束。
+  // LoopTask／LoopWaypoint 每拍只 tick 子節點一次：一步做完，下一拍才開始下一步
   void tick()
   {
-    for (auto & f : platform.fires) {
-      f.received = platform.t;   // 偵測持續在送
-    }
-    platform.velocity_cmd = {};
     if (!running) {
       if (waypoints->empty()) {
-        platform.advance(0.05);
         return;
       }
       g_ctx.reset();
@@ -98,73 +164,64 @@ protected:
     } else {
       in_hand = task_manager::waypointInHand(*tree);
     }
-    platform.advance(0.05);
   }
 
-  void run(double seconds)
+  void ticks(int n)
   {
-    for (double s = 0.0; s < seconds; s += 0.05) {
+    for (int i = 0; i < n; ++i) {
       tick();
     }
   }
 
-  template<typename F>
-  bool runUntil(F done, double seconds)
-  {
-    for (double s = 0.0; s < seconds; s += 0.05) {
-      if (done()) {
-        return true;
-      }
-      tick();
-    }
-    return done();
-  }
+  const Waypoint * active(Waypoint & buf) {return in_hand ? &(buf = *in_hand) : nullptr;}
 
-  // node 層的 onCurrentTask
-  void dispatch(std::uint64_t id, double x, double y, double duration, const char * prefix = "cbba_")
+  // node 層的 onCurrentTask（新任務）
+  void dispatch(std::uint64_t id, const std::string & spec = kSpec, std::uint16_t revision = 1)
   {
     std::uint64_t cur = bb->get<std::uint64_t>("current_task_id");
-    if (id == 0) {
-      Waypoint buf;
-      const Waypoint * active = in_hand ? &(buf = *in_hand) : nullptr;
-      if (task_manager::cancelExternal(*waypoints, active, "cbba_", cur)) {
-        bb->set("current_task_id", cur);
-        g_ctx.preempt_t0 = std::chrono::steady_clock::now();
-        tick();
-      }
-      return;
-    }
-    if (id == cur) {
-      return;
-    }
+    std::string err;
+    const auto wp = makeSpecWaypoint("cbba_", id, revision, spec, 0, 4.0, -3.0, 0.0, err);
+    ASSERT_TRUE(wp.has_value()) << err;
     Waypoint buf;
-    const Waypoint * active = in_hand ? &(buf = *in_hand) : nullptr;
-    const Waypoint wp = task_manager::makeExternalWaypoint(prefix, id, x, y, 5.0, 5.0, duration);
-    task_manager::insertExternal(*waypoints, active, wp, id, cur);
+    task_manager::insertExternal(*waypoints, active(buf), *wp, id, cur);
     bb->set("current_task_id", cur);
-    g_ctx.preempt_t0 = std::chrono::steady_clock::now();
-    tick();
+    ticks(2);   // kick（哨兵 FAILURE 一次、halt 手上的）＋下一拍（新任務的第一步送出）
   }
 
-  long countLogs(const std::string & key) const
+  // node 層的 revise：從手上那一步起照新的 steps，哨兵 halt 舊的
+  void revise(std::uint64_t id, const std::string & spec, std::uint16_t revision, std::size_t from)
   {
-    return std::count_if(platform.logs.begin(), platform.logs.end(),
-             [&](const std::string & l) {return l.find(key) != std::string::npos;});
+    std::uint64_t cur = bb->get<std::uint64_t>("current_task_id");
+    std::string err;
+    const auto wp = makeSpecWaypoint("cbba_", id, revision, spec, from, 4.0, -3.0, 0.0, err);
+    ASSERT_TRUE(wp.has_value()) << err;
+    Waypoint buf;
+    task_manager::insertExternal(*waypoints, active(buf), *wp, id, cur);
+    bb->set("current_task_id", cur);
+    bb->set("active_task_id", std::uint64_t{0});
+    ticks(2);
   }
 
-  FireObservation fire(Vec3 p)
+  void cancelCbba()
   {
-    FireObservation o;
-    o.tag_id = 101;
-    o.confidence = 0.9;
-    o.frames = 10;
-    o.position = p;
-    o.received = platform.t;
-    return o;
+    std::uint64_t cur = bb->get<std::uint64_t>("current_task_id");
+    Waypoint buf;
+    if (task_manager::cancelExternal(*waypoints, active(buf), "cbba_", cur)) {
+      bb->set("current_task_id", cur);
+      tick();
+    }
   }
 
-  FakePlatform platform;
-  std::unique_ptr<UavContext> ctx;
+  std::vector<std::uint8_t> phases() const
+  {
+    std::vector<std::uint8_t> out;
+    for (const auto & p : port.progresses) {
+      out.push_back(p.phase);
+    }
+    return out;
+  }
+
+  FakePort port;
   BT::BehaviorTreeFactory factory;
   BT::Blackboard::Ptr bb;
   std::shared_ptr<std::deque<Waypoint>> waypoints;
@@ -177,339 +234,238 @@ protected:
 };
 }  // namespace
 
-TEST_F(SkeletonTest, CbbaTaskFliesHoversAndReportsOnce)
+TEST(SpecWaypoint, StepsBecomeTasksWithReportLast)
 {
-  // 指派 → NavigateTo 飛到上空 → AirRecon 懸停 duration → ReportTaskResult 回報成功一次、兩個 id 歸零 → 樹結束
-  dispatch(0x00010001, 10, 0, 3.0);
-  EXPECT_TRUE(running);
-  run(0.5);
-  EXPECT_EQ(platform.exec.mode, ExecMode::NAVIGATING);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 20.0));
-  EXPECT_EQ(reported[0].task_id, 0x00010001u);
+  // spec 的每一步一個 Task（task_id、revision、step_index、object、location_json、params_json），最後 report_result；
+  // inspect 沒寫 location 用任務的位置
+  std::string err;
+  const auto w = makeSpecWaypoint("cbba_", 0x00C8000100000007ull, 3, kSpec, 0, 4.0, -3.0, 0.0, err);
+  ASSERT_TRUE(w.has_value()) << err;
+  EXPECT_EQ(w->id, "cbba_" + std::to_string(0x00C8000100000007ull));
+  ASSERT_EQ(w->tasks.size(), 3u);
+  EXPECT_EQ(w->tasks[0].action, "go_to");
+  EXPECT_EQ(w->tasks[0].get("location_json"), R"({"x":10,"y":2,"z":0})");
+  EXPECT_EQ(w->tasks[0].get("revision"), "3");
+  EXPECT_EQ(w->tasks[1].action, "inspect");
+  EXPECT_EQ(w->tasks[1].get("step_index"), "1");
+  EXPECT_EQ(w->tasks[1].get("object"), "fire");
+  EXPECT_EQ(w->tasks[1].get("params_json"), R"({"duration_s":10,"mode":"rgb"})");
+  EXPECT_NE(w->tasks[1].get("location_json").find("\"x\":4.0"), std::string::npos);
+  EXPECT_EQ(w->tasks[2].action, "report_result");
+  // 從第 1 步起（改版）：只有 inspect＋report_result，step_index 照原本的
+  const auto from1 = makeSpecWaypoint("cbba_", 1, 4, kSpec, 1, 0, 0, 0, err);
+  ASSERT_TRUE(from1.has_value());
+  ASSERT_EQ(from1->tasks.size(), 2u);
+  EXPECT_EQ(from1->tasks[0].get("step_index"), "1");
+}
+
+TEST(SpecWaypoint, BadSpecsAreRejected)
+{
+  // 舊型任務（spec 空）、沒有 steps、某一步沒有 action、不是 JSON → 做不了（node 層回 E_PRECONDITION）
+  std::string err;
+  EXPECT_FALSE(makeSpecWaypoint("cbba_", 1, 0, "", 0, 0, 0, 0, err).has_value());
+  EXPECT_FALSE(makeSpecWaypoint("cbba_", 1, 0, R"({"steps":[]})", 0, 0, 0, 0, err).has_value());
+  EXPECT_FALSE(makeSpecWaypoint("cbba_", 1, 0, R"({"steps":[{"params":{}}]})", 0, 0, 0, 0, err).has_value());
+  EXPECT_FALSE(makeSpecWaypoint("cbba_", 1, 0, R"({"steps":[{"action":"go_to")", 0, 0, 0, 0, err).has_value());
+  EXPECT_FALSE(err.empty());
+}
+
+TEST(SpecWaypoint, JsonKeepsStringsQuoted)
+{
+  // 原本加引號的字串（"5"）照字串、數字原樣、巢狀的物件與陣列
+  const YAML::Node n = YAML::Load(R"({"a":"5","b":5,"c":[1,"x",true],"d":{"e":null}})");
+  EXPECT_EQ(toJson(n), R"({"a":"5","b":5,"c":[1,"x",true],"d":{"e":null}})");
+}
+
+TEST(SpecWaypoint, ManualIsGoToThenWait)
+{
+  const Waypoint w = makeManualWaypoint(9, 3.0, 4.0, 12.0);
+  EXPECT_EQ(w.id, "manual_9");
+  ASSERT_EQ(w.tasks.size(), 3u);
+  EXPECT_EQ(w.tasks[0].action, "go_to");
+  EXPECT_EQ(w.tasks[1].action, "wait");
+  EXPECT_NE(w.tasks[1].get("params_json").find("duration_s"), std::string::npos);
+  EXPECT_EQ(w.tasks[2].action, "report_result");
+  EXPECT_EQ(makeManualWaypoint(9, 0, 0, 0.0).tasks.size(), 2u);   // 不停留：go_to → report_result
+}
+
+TEST(SpecWaypoint, FailureCodeIsTakenFromDetail)
+{
+  EXPECT_EQ(failureCodeOf("E_TIMEOUT 超過 40 s"), "E_TIMEOUT");
+  EXPECT_EQ(failureCodeOf("E_PRECONDITION BAD_SPEC: x"), "E_PRECONDITION");
+  EXPECT_EQ(failureCodeOf("PREEMPTED_BY_MANUAL"), "");
+}
+
+TEST_F(StepTreeTest, StepsRunInOrderAndReportOnce)
+{
+  // 指派 → go_to 送給 adapter（EN_ROUTE）→ 成功（ARRIVED、arrived）→ inspect（EXECUTING、started）→ 成功（has_observation）
+  // → task_result 成功一次、兩個 id 歸零 → 樹結束
+  dispatch(0x00010001);
+  ASSERT_EQ(port.sent.size(), 1u);
+  EXPECT_EQ(port.sent[0].action, "go_to");
+  EXPECT_EQ(port.sent[0].task_id, 0x00010001u);
+  EXPECT_EQ(port.sent[0].revision, 1u);
+  ticks(5);
+  EXPECT_EQ(port.sent.size(), 1u);   // 結果還沒到：不送下一步
+  port.reply(0);
+  ticks(2);
+  ASSERT_EQ(port.sent.size(), 2u);
+  EXPECT_EQ(port.sent[1].action, "inspect");
+  EXPECT_EQ(port.sent[1].step_index, 1u);
+  EXPECT_EQ(port.sent[1].object, "fire");
+  EXPECT_TRUE(reported.empty());
+  port.reply(0);
+  ticks(6);
+  ASSERT_EQ(reported.size(), 1u);
   EXPECT_TRUE(reported[0].success);
-  EXPECT_EQ(reported[0].reason, task_manager::reason::NONE);
-  EXPECT_NEAR(platform.v.position.x, 10.0, 0.5);
-  EXPECT_NEAR(platform.v.position.z, 5.0, 0.3);
-  run(1.0);
   EXPECT_FALSE(running);
   EXPECT_EQ(finished, 1);
-  EXPECT_EQ(reported.size(), 1u);
   EXPECT_EQ(bb->get<std::uint64_t>("current_task_id"), 0u);
   EXPECT_EQ(bb->get<std::uint64_t>("active_task_id"), 0u);
-  EXPECT_TRUE(platform.created.empty());
+  EXPECT_EQ(phases(), (std::vector<std::uint8_t>{phase::EN_ROUTE, phase::ARRIVED, phase::EXECUTING, phase::EXECUTING}));
+  EXPECT_EQ(port.progresses[1].milestone, "arrived");
+  EXPECT_EQ(port.progresses[2].milestone, "started");
+  EXPECT_EQ(port.progresses[3].milestone, "has_observation");
 }
 
-TEST_F(SkeletonTest, HoverLastsDurationAfterArrival)
+TEST_F(StepTreeTest, StepFailureHandsBackWithFailureCodeAndSkipsTheRest)
 {
-  // 懸停時間從 AirRecon 開始（到達後）算
-  dispatch(0x00010001, 10, 0, 4.0);
-  ASSERT_TRUE(runUntil([&] {return ctx->arrival >= 0.0;}, 15.0));
-  const double arrived = platform.t;
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 10.0));
-  EXPECT_NEAR(platform.t - arrived, 4.0, 0.2);
-}
-
-TEST_F(SkeletonTest, V4TaskIdIsReportedUnchanged)
-{
-  // 協定版本 4 的 task_id（64 位元，建立者 200、世代 3、流水號 0x11）：外部點名稱、哨兵、回報都不截斷（2026-11-11）
-  const std::uint64_t id = 0x00C8000300000011ULL;
-  dispatch(id, 10, 0, 1.0);
-  EXPECT_EQ(bb->get<std::uint64_t>("active_task_id"), id);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 20.0));
+  // adapter 回失敗（逾時）→ 後面的步驟不做，task_result 失敗、detail 開頭是失敗碼（cbba_node 照它排除）
+  dispatch(0x00010002);
+  port.reply(3, "E_TIMEOUT", "超過 40 s");
+  ticks(3);
   ASSERT_EQ(reported.size(), 1u);
-  EXPECT_EQ(reported[0].task_id, id);
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_EQ(task_manager::externalTaskId("cbba_" + std::to_string(id)), id);
-}
-
-TEST_F(SkeletonTest, NewTaskPreemptsWithinOneTickAndOldIsNotReported)
-{
-  // 飛往 A 途中換成 B：哨兵在 kick 的那一拍 halt NavigateTo，接著做 B；A 不回報（CBBA 自己換掉的）
-  dispatch(0x00010001, 20, 0, 2.0);
-  run(1.0);
-  const int halts_before = g_ctx.tick;
-  dispatch(0x00010002, 0, 10, 2.0);
-  EXPECT_EQ(g_ctx.tick, halts_before + 1);
-  EXPECT_FALSE(g_ctx.preempt_t0.has_value());   // NavigateTo::onHalted 印了中斷延遲
-  EXPECT_EQ(bb->get<std::uint64_t>("active_task_id"), 0x00010002u);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 20.0));
-  ASSERT_EQ(reported.size(), 1u);
-  EXPECT_EQ(reported[0].task_id, 0x00010002u);
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_NEAR(platform.v.position.y, 10.0, 0.5);
-  EXPECT_TRUE(waypoints->empty());
-}
-
-TEST_F(SkeletonTest, PreemptDuringAirReconHaltsHover)
-{
-  // 懸停中換任務：AirRecon 被 halt，不記結果、不回報舊的
-  dispatch(0x00010001, 5, 0, 10.0);
-  ASSERT_TRUE(runUntil([&] {return platform.exec.mode == ExecMode::EXECUTING;}, 15.0));
-  dispatch(0x00010002, 5, 8, 1.0);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 20.0));
-  ASSERT_EQ(reported.size(), 1u);
-  EXPECT_EQ(reported[0].task_id, 0x00010002u);
-}
-
-TEST_F(SkeletonTest, ResendOfSameTaskIsIgnored)
-{
-  // transient_local 重播同一個 task_id：什麼都不變
-  dispatch(0x00010001, 10, 0, 1.0);
-  run(0.5);
-  const int tick_before = g_ctx.tick;
-  dispatch(0x00010001, 10, 0, 1.0);
-  EXPECT_EQ(g_ctx.tick, tick_before);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 20.0));
-  EXPECT_EQ(reported.size(), 1u);
-}
-
-TEST_F(SkeletonTest, CancelWhileFlyingHaltsWithoutReport)
-{
-  // task_id 0（CBBA 撤銷）：哨兵 halt，佇列空 → 樹結束；不回報（CBBA 自己撤的）
-  dispatch(0x00010001, 20, 0, 1.0);
-  run(1.0);
-  dispatch(0, 0, 0, 0);
-  run(0.5);
+  EXPECT_FALSE(reported[0].success);
+  EXPECT_EQ(failureCodeOf(reported[0].detail), "E_TIMEOUT");
+  EXPECT_EQ(port.sent.size(), 1u);
   EXPECT_FALSE(running);
-  EXPECT_TRUE(reported.empty());
   EXPECT_EQ(bb->get<std::uint64_t>("current_task_id"), 0u);
 }
 
-TEST_F(SkeletonTest, CancelAfterReportIsIgnored)
+TEST_F(StepTreeTest, TakeoverIsHandedBackAsPreempted)
 {
-  // 回報之後 cbba_node 才送 task_id 0：已經不在手上，不當成取消
-  dispatch(0x00010001, 5, 0, 1.0);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 15.0));
-  std::uint64_t cur = bb->get<std::uint64_t>("current_task_id");
-  Waypoint buf;
-  const Waypoint * active = in_hand ? &(buf = *in_hand) : nullptr;
-  EXPECT_FALSE(task_manager::cancelExternal(*waypoints, active, "cbba_", cur));
-}
-
-TEST_F(SkeletonTest, FireSeenEnRouteDivertsHoversThenResumes)
-{
-  // 路過發現（週計畫，2026-10-14）：目的地 (20, 0)，航線旁 (8, 3) 有火點 → 發布地面處置任務（z = 0）一次 →
-  // 轉向火點上空懸停監控（執行中）→ 地面任務結束 → 回到原本的目的地、照樣完成
-  platform.fires.push_back(fire({8.0, 3.0, 0.2}));
-  dispatch(0x00010001, 20, 0, 1.0);
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 15.0));
-  EXPECT_EQ(platform.created[0].type, kTaskGroundIntervention);
-  EXPECT_NEAR(platform.created[0].position.x, 8.0, 1e-9);
-  EXPECT_DOUBLE_EQ(platform.created[0].position.z, 0.0);
-  const std::uint64_t ground = platform.created[0].task_id;
-  ASSERT_TRUE(runUntil([&] {return std::hypot(platform.v.position.x - 8.0, platform.v.position.y - 3.0) < 0.5;},
-    15.0));
-  run(5.0);   // 懸停監控中：不離開、不回報
-  EXPECT_NEAR(platform.v.position.x, 8.0, 0.5);
-  EXPECT_NEAR(platform.v.position.y, 3.0, 0.5);
-  EXPECT_EQ(platform.exec.mode, ExecMode::EXECUTING);
-  EXPECT_TRUE(reported.empty());
-  platform.closed.insert(ground);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 25.0));
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_EQ(platform.created.size(), 1u);
-  EXPECT_NEAR(platform.v.position.x, 20.0, 0.5);
-}
-
-TEST_F(SkeletonTest, FireSeenEnRouteMonitorTimesOutThenResumes)
-{
-  // 轉向火點後地面任務一直沒結束（沒有狗）：monitor_timeout（這裡 30 s）後回到航線、完成原本的任務
-  platform.fires.push_back(fire({8.0, 3.0, 0.2}));
-  dispatch(0x00010001, 20, 0, 1.0);
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 15.0));
-  run(20.0);
-  EXPECT_TRUE(reported.empty());
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 40.0));
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_NEAR(platform.v.position.x, 20.0, 0.5);
-}
-
-TEST_F(SkeletonTest, FireAtPatrolPointHoversUntilGroundTaskClosed)
-{
-  // 週計畫：巡檢點上有火 → 途中不報；到了懸停穩定 settle_sec 後 AirRecon 發布地面任務一次、移到火點上空 →
-  // 停留時間到了繼續懸停監控 → 地面任務結束（狗處理完，task_closed）才完成這個點、回報成功
-  platform.fires.push_back(fire({10.2, 0.1, 0.2}));
-  dispatch(0x00010001, 10, 0, 3.0);
-  ASSERT_TRUE(runUntil([&] {return ctx->arrival >= 0.0;}, 15.0));
-  EXPECT_TRUE(platform.created.empty());
-  const double arrived = platform.t;
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 3.0));
-  EXPECT_GE(platform.t - arrived, 1.0 - 1e-9);
-  const std::uint64_t ground = platform.created[0].task_id;
-  EXPECT_EQ(platform.created[0].type, kTaskGroundIntervention);
-  run(10.0);   // 停留 3 s 早就到了：還在監控
-  EXPECT_TRUE(reported.empty());
-  EXPECT_EQ(platform.exec.mode, ExecMode::EXECUTING);
-  EXPECT_NEAR(platform.v.position.x, 10.2, 0.3);
-  platform.closed.insert(ground);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 1.0));
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_EQ(platform.created.size(), 1u);
-}
-
-TEST_F(SkeletonTest, FireBesidePatrolPointReturnsToFinishHover)
-{
-  // 巡檢點 (10, 0) 旁 2 m 有火：停 1 s（settle）看到 → 移到火點上空監控 → 狗處理完 → 飛回 (10, 0) 補完剩下的停留時間
-  // 才回報完成（2026-10-20：原本狗處理完就直接回報，巡檢點只停了 1 s）
-  platform.fires.push_back(fire({12.0, 0.0, 0.2}));
-  dispatch(0x00010001, 10, 0, 4.0);
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 20.0));
-  run(8.0);
-  EXPECT_NEAR(platform.v.position.x, 12.0, 0.3);   // 在火點上空監控
-  EXPECT_TRUE(reported.empty());
-  platform.closed.insert(platform.created[0].task_id);
-  const double closed = platform.t;
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 20.0));
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_NEAR(platform.v.position.x, 10.0, 0.5);   // 回到巡檢點上空
-  EXPECT_GT(platform.t - closed, 3.0 - 1e-9);      // 停留 4 s、到達後 1 s 就離開 → 回來補約 3 s（加上飛回來的時間）
-  EXPECT_EQ(platform.created.size(), 1u);
-}
-
-TEST_F(SkeletonTest, ManualPointFireFollowsFireFlowAndLogsDelay)
-{
-  // 人工指派的點（manual_）旁 2 m 有火：照火警流程（發布地面任務、移到火點上空監控、狗處理完、回指定點補完停留），
-  // 另外印「人工指派 … 延遲」（開始監控、完成時的延遲）；不發 task_result（manual 不是 CBBA 任務）（2026-10-20）
-  g_ctx.manual_active = true;
-  platform.fires.push_back(fire({12.0, 0.0, 0.2}));
-  dispatch(7, 10, 0, 4.0, "manual_");
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 20.0));
-  EXPECT_EQ(countLogs("人工指派 manual_7 延遲"), 1);
-  run(8.0);
-  EXPECT_NEAR(platform.v.position.x, 12.0, 0.3);
-  platform.closed.insert(platform.created[0].task_id);
-  ASSERT_TRUE(runUntil([&] {return !g_ctx.manual_active;}, 20.0));
-  EXPECT_NEAR(platform.v.position.x, 10.0, 0.5);
-  EXPECT_EQ(countLogs("人工指派 manual_7 完成"), 1);
-  EXPECT_TRUE(reported.empty());
-}
-
-TEST_F(SkeletonTest, ManualPointFireEnRouteLogsDelayAndResumes)
-{
-  // 飛往人工指派點的路上看到火：發布、轉向監控、印延遲；狗處理完 → 印「繼續」、飛到指定點做完
-  g_ctx.manual_active = true;
-  platform.fires.push_back(fire({10.0, 0.0, 0.2}));
-  dispatch(8, 20, 0, 1.0, "manual_");
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 15.0));
-  EXPECT_EQ(countLogs("人工指派 manual_8 延遲"), 1);
-  run(5.0);
-  platform.closed.insert(platform.created[0].task_id);
-  ASSERT_TRUE(runUntil([&] {return countLogs("人工指派 manual_8 繼續") == 1;}, 15.0));
-  ASSERT_TRUE(runUntil([&] {return !g_ctx.manual_active;}, 20.0));
-  EXPECT_NEAR(platform.v.position.x, 20.0, 0.5);
-}
-
-TEST_F(SkeletonTest, FireMonitorGivesUpAfterTimeout)
-{
-  // 地面任務一直沒結束（沒有狗）：monitor_timeout（這裡 30 s）後照樣完成、離開
-  platform.fires.push_back(fire({10.2, 0.1, 0.2}));
-  dispatch(0x00010001, 10, 0, 3.0);
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 20.0));
-  const double seen = platform.t;
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 40.0));
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_NEAR(platform.t - seen, 2.0 + 30.0, 1.0);   // 停留剩下的約 2 s＋監控 30 s
-}
-
-TEST_F(SkeletonTest, FireSeenEnRouteToItsPointIsMonitoredNotRepublished)
-{
-  // 路上先看到（離目的地 3 m 外，發布一次、轉向上空監控），處理完回到目的地又看到同一個火點：不再發布、
-  // 已經處理完不再過去，停留時間到就完成
-  platform.fires.push_back(fire({16.5, 0.0, 0.2}));
-  dispatch(0x00010001, 20, 0, 1.0);
-  ASSERT_TRUE(runUntil([&] {return !platform.created.empty();}, 15.0));
-  const std::uint64_t ground = platform.created[0].task_id;
-  ASSERT_TRUE(runUntil([&] {return platform.exec.mode == ExecMode::EXECUTING;}, 15.0));
-  run(5.0);
-  EXPECT_EQ(platform.created.size(), 1u);
-  EXPECT_TRUE(reported.empty());
-  platform.closed.insert(ground);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 15.0));
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_EQ(platform.created.size(), 1u);
-  EXPECT_NEAR(platform.v.position.x, 20.0, 0.5);
-}
-
-TEST_F(SkeletonTest, FireReportedByOtherUavIsNotRepublishedNorDiverted)
-{
-  // 別台已經報過的火（cbba_node 的 task_announced，2026-10-14）：航線旁看到 → 不再發布、不轉向，照常飛到目的地完成
-  platform.ground.push_back({0x00028001u, {8.0, 3.0, 0.0}});
-  platform.fires.push_back(fire({8.2, 3.1, 0.2}));
-  dispatch(0x00010001, 20, 0, 1.0);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 25.0));
-  EXPECT_TRUE(platform.created.empty());
-  EXPECT_TRUE(reported[0].success);
-  EXPECT_NEAR(platform.v.position.x, 20.0, 0.5);
-}
-
-TEST_F(SkeletonTest, FireAtPatrolPointReportedByOtherIsNotMonitored)
-{
-  // 巡檢點上的火別台已經報過（它在監控）：不再發布、不移過去、不等地面任務，停留時間到就完成
-  platform.ground.push_back({0x00028001u, {10.2, 0.1, 0.0}});
-  platform.fires.push_back(fire({10.2, 0.1, 0.2}));
-  dispatch(0x00010001, 10, 0, 3.0);
-  ASSERT_TRUE(runUntil([&] {return ctx->arrival >= 0.0;}, 15.0));
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 5.0));
-  EXPECT_TRUE(platform.created.empty());
-  EXPECT_TRUE(reported[0].success);
-}
-
-TEST_F(SkeletonTest, NavTimeoutHandsBackTransientAndSkips)
-{
-  // 飛不到（卡住）：NAV_FAILED(TIMEOUT) → HandleWaypointFailure 交還 CBBA（TRANSIENT）、跳過這點、樹正常結束
-  platform.stuck = true;
-  dispatch(0x00010001, 10, 0, 1.0);
-  ASSERT_TRUE(runUntil([&] {return !reported.empty();}, 60.0));
-  EXPECT_EQ(reported[0].detail, "NAV_FAILED(TIMEOUT)");
-  EXPECT_FALSE(reported[0].success);
-  EXPECT_EQ(reported[0].reason, task_manager::reason::TRANSIENT);
-  run(0.5);
-  EXPECT_FALSE(running);
-  EXPECT_EQ(last, BT::NodeStatus::SUCCESS);
-  EXPECT_FALSE(g_ctx.aborted);
-  EXPECT_EQ(reported.size(), 1u);
-}
-
-TEST_F(SkeletonTest, OffboardLostAbortsWithNoAck)
-{
-  // 飛行中掉出 offboard：NAV_NO_ACK → 交還 CBBA、整趟中止
-  dispatch(0x00010001, 20, 0, 1.0);
-  run(1.0);
-  platform.v.offboard = false;
-  run(0.5);
+  // 被人用遙控器接管：adapter 回 E_SAFETY_STOP（PREEMPTED_BY_MANUAL）→ 照狗的 PREEMPTED（5 s 不接、不算失敗）
+  dispatch(0x00010003);
+  port.reply(1, "E_SAFETY_STOP", "平台在 EMERGENCY（PREEMPTED_BY_MANUAL）");
+  ticks(2);
   ASSERT_EQ(reported.size(), 1u);
-  EXPECT_EQ(reported[0].detail, "NAV_NO_ACK");
-  EXPECT_FALSE(running);
-  EXPECT_TRUE(g_ctx.aborted);
+  EXPECT_EQ(reported[0].detail, "PREEMPTED_BY_MANUAL");
+  EXPECT_EQ(reported[0].reason, task_manager::reason::PREEMPTED);
 }
 
-TEST_F(SkeletonTest, EmergencyHaltsTree)
+TEST_F(StepTreeTest, NewTaskPreemptsWithinOneTickAndCancelsGoal)
 {
-  // 急停：安全守門 FAILURE、樹 halt；node 層據此交還（這裡只看樹停了、沒有回報成功）
-  dispatch(0x00010001, 20, 0, 1.0);
-  run(1.0);
+  // 執行中換任務：同一拍哨兵 halt → 取消舊的 goal；舊的不回報；下一拍新任務的第一步送出
+  dispatch(0x00010004);
+  ASSERT_EQ(port.sent.size(), 1u);
+  dispatch(0x00010005);
+  EXPECT_EQ(port.cancelled.size(), 1u);
+  ASSERT_EQ(port.sent.size(), 2u);
+  EXPECT_EQ(port.sent[1].task_id, 0x00010005u);
+  EXPECT_TRUE(reported.empty());
+}
+
+TEST_F(StepTreeTest, CancelHaltsWithoutReport)
+{
+  // CBBA 取消（current_task 0）：halt → 取消 goal，不回報
+  dispatch(0x00010006);
+  cancelCbba();
+  ticks(2);
+  EXPECT_EQ(port.cancelled.size(), 1u);
+  EXPECT_TRUE(reported.empty());
+  EXPECT_FALSE(running);
+}
+
+TEST_F(StepTreeTest, GateBlocksUntilOpenThenRuns)
+{
+  // 第 1 步有 wait_for、還沒滿足：go_to 做完後停住、只回報一次 BLOCKED、不送 goal；gate 開了才送 inspect
+  port.gates[1] = GateState::WAITING;
+  dispatch(0x00010007);
+  port.reply(0);
+  ticks(10);
+  EXPECT_EQ(port.sent.size(), 1u);
+  EXPECT_TRUE(running);
+  const auto ph = phases();
+  EXPECT_EQ(std::count(ph.begin(), ph.end(), phase::BLOCKED), 1);
+  port.gates[1] = GateState::OPEN;
+  tick();
+  ASSERT_EQ(port.sent.size(), 2u);
+  EXPECT_EQ(port.sent[1].action, "inspect");
+}
+
+TEST_F(StepTreeTest, SyncGateReportsArrivedWaiting)
+{
+  // 會合點：到了在等同伴 → ARRIVED_WAITING（cbba_node 自動加 sync_reached）
+  port.gates[1] = GateState::WAITING;
+  port.sync_steps[1] = true;
+  dispatch(0x00010008);
+  port.reply(0);
+  ticks(3);
+  EXPECT_EQ(phases().back(), phase::ARRIVED_WAITING);
+}
+
+TEST_F(StepTreeTest, RevisionRedoesFromStepInHand)
+{
+  // 執行到第 1 步（inspect）時改版：取消手上的 goal，照新的 steps 從第 1 步重做（go_to 不重做），最後只回報一次
+  dispatch(0x00010009);
+  port.reply(0);
+  ticks(2);
+  ASSERT_EQ(port.sent.size(), 2u);
+  const std::string moved =
+    R"({"steps":[{"action":"go_to","location":{"x":20,"y":2}},{"action":"inspect","location":{"x":20,"y":2}}]})";
+  revise(0x00010009, moved, 2, 1);
+  EXPECT_EQ(port.cancelled.size(), 1u);
+  ASSERT_EQ(port.sent.size(), 3u);
+  EXPECT_EQ(port.sent[2].action, "inspect");
+  EXPECT_EQ(port.sent[2].revision, 2u);
+  EXPECT_NE(port.sent[2].location_json.find("20"), std::string::npos);
+  port.reply(0);
+  ticks(6);
+  ASSERT_EQ(reported.size(), 1u);
+  EXPECT_TRUE(reported[0].success);
+}
+
+TEST_F(StepTreeTest, AdapterMissingHandsBackWithComm)
+{
+  // adapter 不在（execute_step 沒有 server）→ E_COMM（暫時的，可以再試）
+  port.server_up = false;
+  dispatch(0x0001000A);
+  ticks(2);
+  ASSERT_EQ(reported.size(), 1u);
+  EXPECT_EQ(failureCodeOf(reported[0].detail), "E_COMM");
+  EXPECT_EQ(reported[0].reason, task_manager::reason::TRANSIENT);
+}
+
+TEST_F(StepTreeTest, ManualPointDoesNotReportToCbbaNorProgress)
+{
+  // 人工指派：go_to → wait，做完解除 manual_active，不發 task_result、task_progress
+  std::uint64_t cur = 0;
+  g_ctx.manual_active = true;
+  Waypoint buf;
+  task_manager::insertExternal(*waypoints, active(buf), makeManualWaypoint(5, 1.0, 2.0, 3.0), 5, cur);
+  bb->set("current_task_id", cur);
+  ticks(2);
+  ASSERT_EQ(port.sent.size(), 1u);
+  EXPECT_EQ(port.sent[0].task_id, 0u);
+  port.reply(0);
+  ticks(2);
+  ASSERT_EQ(port.sent.size(), 2u);
+  EXPECT_EQ(port.sent[1].action, "wait");
+  port.reply(0);
+  ticks(6);
+  EXPECT_TRUE(reported.empty());
+  EXPECT_TRUE(port.progresses.empty());
+  EXPECT_FALSE(g_ctx.manual_active);
+}
+
+TEST_F(StepTreeTest, EmergencyHaltsTreeAndCancelsGoal)
+{
+  // 急停：IsEmergency 讓樹 FAILURE（不是哨兵）→ halt、取消 goal、任務結束（node 層用 EMERGENCY 交還）
+  dispatch(0x0001000B);
   g_ctx.emergency = true;
   tick();
   EXPECT_FALSE(running);
-  EXPECT_EQ(last, BT::NodeStatus::FAILURE);
-  EXPECT_TRUE(reported.empty());
-}
-
-TEST(ExternalWaypoint, AboveTargetWithAirReconAndReport)
-{
-  // 無人機版的外部點：目標正上方、z = max(高度, 目標 z)、air_recon → report_result
-  const Waypoint w = task_manager::makeExternalWaypoint("cbba_", 0x00030007, 4.0, -2.0, 8.0, 5.0, 12.0);
-  EXPECT_EQ(w.id, "cbba_" + std::to_string(0x00030007));
-  EXPECT_DOUBLE_EQ(w.x, 4.0);
-  EXPECT_DOUBLE_EQ(w.y, -2.0);
-  ASSERT_EQ(w.tasks.size(), 2u);
-  EXPECT_EQ(w.tasks[0].action, "air_recon");
-  EXPECT_DOUBLE_EQ(std::stod(w.tasks[0].get("target.z")), 8.0);
-  EXPECT_DOUBLE_EQ(std::stod(w.tasks[0].get("duration_sec")), 12.0);
-  EXPECT_EQ(w.tasks[1].action, "report_result");
-  EXPECT_EQ(w.tasks[1].get("task_id"), std::to_string(0x00030007));
-  const Waypoint low = task_manager::makeExternalWaypoint("cbba_", 1, 0, 0, 0.0, 5.0, 1.0);
-  EXPECT_DOUBLE_EQ(std::stod(low.tasks[0].get("target.z")), 5.0);
+  EXPECT_EQ(port.cancelled.size(), 1u);
 }
 
 TEST(FailureReason, UavStopReasons)

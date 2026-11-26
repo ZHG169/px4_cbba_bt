@@ -49,6 +49,22 @@ PlatformState UavStepExecutor::platformState() const
   return PlatformState::LANDED;
 }
 
+std::string UavStepExecutor::emergencyCode() const
+{
+  if (platformState() != PlatformState::EMERGENCY) {
+    return "";
+  }
+  return flight_.phase() == FlightPhase::RTL ? "E_LOW_BATTERY" : "E_SAFETY_STOP";
+}
+
+std::string UavStepExecutor::emergencyDetail() const
+{
+  if (platformState() != PlatformState::EMERGENCY) {
+    return "";
+  }
+  return flight_.phase() == FlightPhase::RTL ? "低電量返航" : flight_.overrideReason();
+}
+
 bool UavStepExecutor::needsFlight() const
 {
   return goal_.action == "go_to" || goal_.action == "inspect";
@@ -101,9 +117,7 @@ std::optional<StepOutcome> UavStepExecutor::start(const StepGoal & goal)
   }
   const PlatformState ps = platformState();
   if (ps == PlatformState::EMERGENCY) {
-    return reject(flight_.phase() == FlightPhase::RTL ? "E_LOW_BATTERY" : "E_SAFETY_STOP",
-      std::string("平台在 EMERGENCY（") + (flight_.phase() == FlightPhase::RTL ? "低電量返航" : flight_.overrideReason()) +
-      "），不接新的步驟");
+    return reject(emergencyCode(), "平台在 EMERGENCY（" + emergencyDetail() + "），不接新的步驟");
   }
   if (active_) {
     finish(StepStatus::CANCELED, "", "被新的 goal 取代");

@@ -97,6 +97,10 @@ public:
   std::optional<StepOutcome> takeOutcome();
   StepFeedback feedback() const {return feedback_;}
   PlatformState platformState() const;
+  // EMERGENCY 的原因：failure_code（低電量返航 E_LOW_BATTERY；被接管、失效保護 E_SAFETY_STOP）與說明；
+  // 不是 EMERGENCY 時兩個都是空字串。/<ns>/platform_state 和拒絕新步驟共用
+  std::string emergencyCode() const;
+  std::string emergencyDetail() const;
   std::vector<FireSighting> takeSightings();
 
 private:

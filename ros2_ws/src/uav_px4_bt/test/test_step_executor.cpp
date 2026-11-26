@@ -219,6 +219,7 @@ TEST_F(StepTest, RejectsAndEmergency)
   // 還不支援的動作、go_to 沒有 location、參數不是正數 → E_PRECONDITION；
   // 執行中低電量 → PX4 返航 → 步驟 E_LOW_BATTERY；EMERGENCY 時新的步驟拒絕
   airborne();
+  EXPECT_EQ(exec->emergencyCode(), "");
   StepGoal p;
   p.action = "patrol";
   ASSERT_TRUE(exec->start(p).has_value());
@@ -237,6 +238,8 @@ TEST_F(StepTest, RejectsAndEmergency)
   EXPECT_EQ(o->status, StepStatus::FAILED);
   EXPECT_EQ(o->failure_code, "E_LOW_BATTERY");
   EXPECT_EQ(exec->platformState(), PlatformState::EMERGENCY);
+  EXPECT_EQ(exec->emergencyCode(), "E_LOW_BATTERY");   // /<ns>/platform_state 的原因
+  EXPECT_FALSE(exec->emergencyDetail().empty());
   const auto rej = exec->start(goTo(1.0, 0.0));
   ASSERT_TRUE(rej.has_value());
   EXPECT_EQ(rej->failure_code, "E_LOW_BATTERY");

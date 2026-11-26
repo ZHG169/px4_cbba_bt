@@ -2915,7 +2915,7 @@ class UavSuite(Suite):
         env, run, res, u = self.env, self.run, self.res, self.cfg["uav"]
         ids = env.ids
         world = world or u.get("world")
-        # 無人機的 BT：bt（備用）或 task_manager（照機器狗端骨架，2026-10-13）
+        # 無人機的執行端：task_manager（uav_adapter＋正式 BT，2026-11-26 起）
         # 巡檢高度、出生原點一定要給（場景決定，2026-10-24）；速度沒給時用 uav.speed（uav 這組照舊 5 m/s）
         stack_env = {"CBBA_ALTITUDE": f"{u['altitude']:g}", **({"CBBA_SPEED": f"{u['speed']:g}"} if "speed" in u else {}),
                      **(stack_env or {}), **env.spawn_env(), "EXECUTOR": env.executor}
@@ -4953,8 +4953,9 @@ def main():
     ap.add_argument("--world", default=None,
                     help="demo 的場景（預設 config 的 demo.world＝demo_site）；yard = 伯宇的變電所（出生在起降板、巡檢高度 8 m，"
                          "設定在 config 的 worlds.yard）")
-    ap.add_argument("--executor", choices=["bt", "task_manager"], default="task_manager",
-                    help="uav、demo：無人機的 BT（task_manager = 照機器狗端骨架的 uav_task_manager_node，預設；bt = 備用 uav_bt_node）")
+    ap.add_argument("--executor", choices=["task_manager", "adapter"], default="task_manager",
+                    help="uav、demo：無人機的執行端（task_manager = uav_adapter＋正式 BT，預設；adapter = 只有 uav_adapter）。"
+                         "備用 BT（bt）2026-11-26 刪掉")
     ap.add_argument("--no-restart", action="store_true",
                     help="loss：每個掉包率不重新啟動 cbba_node（2026-10-27 起預設重新啟動；要重現長時間累積的問題時用）")
     ap.add_argument("--gdb", action="store_true",

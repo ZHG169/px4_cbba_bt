@@ -1,32 +1,9 @@
-// 無人機備用 BT 的節點（BehaviorTree.CPP v4，2026-10-09）。樹在 trees/main_uav_tree.xml，結構照週計畫的 MainUAVTree：
-//
-//   IsUAVBatteryCritical / ExecuteReturnToLaunch   電量 ≤ min_battery → 回報目前任務失敗、執行狀態故障、PX4 返航
-//   TakeOff                                        offboard＋解鎖、爬升到 altitude（週計畫沒有，前台樹要先起飛）
-//   IsTaskValidAndUnchanged                        比對 cbba_node 的 current_task（task_id；2026-10-12 起介面不帶指派版本）
-//                                                  和執行中的任務：換了 → 回傳 FAILURE 一次（中斷舊的序列）並換成新的
-//   FlyToWaypoint                                  CBF 避碰、飛到任務點上方 altitude；飛行途中相機持續偵測（watch_fire_tag，
-//                                                  2026-10-12）：路過看到新的火點 → 建立地面處置任務（給 V60 競標），
-//                                                  繼續飛自己的任務。fire_divert_on_sight = true 時另外建立火點監控任務
-//                                                  （AIR_RECON，停留 fire_monitor_sec）、手上的任務回報 FIRE_FOUND 交回 CBBA，
-//                                                  自己改去火點懸停（週計畫沒有，預設關閉）
-//   DetectAprilTagFire / ReportFireEvent           到達、懸停穩定 settle_sec 後觀察到 observe_sec：
-//                                                  expected_tag_id 的 confidence ≥ min_confidence
-//                                                  → 對 cbba_node 建立 GROUND_INTERVENTION 任務（同一個火點只報一次：
-//                                                  離已回報的火點 fire_dedup_radius 以內不再報；2026-10-12 前只看
-//                                                  tag 編號，火點都貼 tag 101，第二個火點就不會報）
-//   HoverAndMonitor                                停留到任務的 duration_sec（從到達算起，含觀察的時間）
-//   ReportTaskResult                               task_result（success、detail、reason）
-//   LandOrLoiter                                   沒有任務：原地懸停（目前只做 loiter；降落後 cbba_node 會停止出價）；
-//                                                  執行任務中的鄰機靠近時讓路（不拉回待命點，被推開後在新位置待命）
+// 無人機的飛行共用狀態 UavContext（uav_adapter 用：UavFlight、UavStepExecutor）。
+// 檔名沿用 2026-10-09 的備用 BT（uav_bt_node、trees/main_uav_tree.xml）；備用 BT 2026-11-26 刪掉（只會舊型任務，
+// 而且和 uav_adapter 搶著送 PX4 的 setpoint），這裡只留它和正式 BT 共用的飛行部分。
 //
 // 所有移動都經過 UavContext::moveTo：避碰（avoidance.hpp：預測衝突 → 路權 → VO 繞行 → CBF 保底，2026-10-24）→
-// 運動平滑層（加速度上限、剎車曲線）→
-// 位置＋速度前饋的 setpoint 給 PX4（2026-10-12 前只送速度，SITL 很晃）。懸停時也會閃避飛過來的鄰機。
-// 和週計畫 XML 不同的地方：
-//   - 加 TakeOff；頂層用 ReactiveFallback，電量檢查每個 tick 都做
-//   - HoverAndMonitor 不是無限期：任務的 duration_sec 到了就回報完成，否則 cbba_node 一直認為它在執行
-//   - FlyToWaypoint 逾時（距離 / 速度 × 2 + fly_timeout_margin）回報失敗（交回競標池）；
-//     fly_timeout_abort = false 時只印警告、繼續飛
+// 運動平滑層（加速度上限、剎車曲線）→ 位置＋速度前饋的 setpoint 給 PX4。懸停時也會閃避飛過來的鄰機。
 #pragma once
 
 #include <cstdint>
@@ -35,8 +12,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <behaviortree_cpp/bt_factory.h>
 
 #include "uav_px4_bt/avoidance.hpp"
 #include "uav_px4_bt/cbf.hpp"
@@ -63,7 +38,7 @@ struct UavContextConfig
   double fire_monitor_sec{20.0};
 };
 
-// 樹裡共用的狀態，放在 blackboard 的 "ctx"（UavContext*）
+// 飛行共用的狀態（uav_adapter 一份）
 class UavContext
 {
 public:
@@ -115,8 +90,5 @@ private:
   CollisionAvoider avoider_;         // 避碰：每台鄰機的交會狀態（誰讓、往哪邊）
   ExecMode exec_mode_{ExecMode::IDLE};   // setExec 最後一次的狀態（路權的 busy）
 };
-
-// 註冊全部節點（blackboard 要先放 "ctx"）
-void registerUavNodes(BT::BehaviorTreeFactory & factory);
 
 }  // namespace uav_px4_bt

@@ -18,7 +18,7 @@ find_package(yaml-cpp REQUIRED)        # uav_adapter 解析 location_json、para
 find_package(std_msgs REQUIRED)
 find_package(swarm_interfaces REQUIRED)
 
-# BT 節點、CBF、位置廣播：不依賴 ROS（PX4、cbba_node 的介面由 UavPlatform 注入），可以不開模擬器測
+# 飛行（UavContext）、CBF、避碰、位置廣播、步驟執行：不依賴 ROS（PX4 的介面由 UavPlatform 注入），可以不開模擬器測
 add_library(${PROJECT_NAME}_core src/cbf.cpp src/avoidance.cpp src/motion.cpp src/flight_beacon.cpp src/bt_nodes.cpp
   src/step_executor.cpp)
 target_include_directories(${PROJECT_NAME}_core PUBLIC
@@ -27,40 +27,34 @@ target_include_directories(${PROJECT_NAME}_core PUBLIC
 )
 target_link_libraries(${PROJECT_NAME}_core PUBLIC behaviortree_cpp::behaviortree_cpp cbba_core::cbba_core_core)
 
-# 無人機的備用 BT 節點（取代 px4_waypoint_node/task_executor）
-add_executable(uav_bt_node src/uav_bt_node.cpp src/px4_platform.cpp)
-target_link_libraries(uav_bt_node ${PROJECT_NAME}_core rclcpp::rclcpp ament_index_cpp::ament_index_cpp
-  ${px4_msgs_TARGETS} ${swarm_interfaces_TARGETS})
+# 正式的無人機 BT：機器狗端（伯宇）task_manager 骨架＋ExecuteStep（skeleton/step_leaves.hpp），樹在 trees/uav_mission.xml。
+# 2026-11-26 起不控制 PX4：每一步交給 uav_adapter（/<ns>/execute_step），兩個一起跑
+add_executable(uav_task_manager_node src/uav_task_manager_node.cpp)
+target_link_libraries(uav_task_manager_node ${PROJECT_NAME}_core rclcpp::rclcpp rclcpp_action::rclcpp_action
+  ament_index_cpp::ament_index_cpp yaml-cpp::yaml-cpp ${std_msgs_TARGETS} ${swarm_interfaces_TARGETS})
 
-# 正式的無人機 BT（2026-10-13）：機器狗端（伯宇）task_manager 骨架＋無人機葉節點（skeleton/），樹在 trees/uav_mission.xml
-add_executable(uav_task_manager_node src/uav_task_manager_node.cpp src/px4_platform.cpp)
-target_link_libraries(uav_task_manager_node ${PROJECT_NAME}_core rclcpp::rclcpp ament_index_cpp::ament_index_cpp
-  ${px4_msgs_TARGETS} ${std_msgs_TARGETS} ${swarm_interfaces_TARGETS})
-
-# uav_adapter（2026-11-26，2-1b M1 第二步）：接管 PX4，提供 /<ns>/execute_step（ExecuteStep.action）；和 uav_task_manager_node 不能同時跑
+# uav_adapter（2026-11-26，2-1b M1 第二步）：唯一控制 PX4 的程式，提供 /<ns>/execute_step（ExecuteStep.action）
 add_executable(uav_adapter src/uav_adapter_node.cpp src/px4_platform.cpp)
 target_link_libraries(uav_adapter ${PROJECT_NAME}_core rclcpp::rclcpp rclcpp_action::rclcpp_action yaml-cpp::yaml-cpp
-  ${px4_msgs_TARGETS} ${swarm_interfaces_TARGETS})
+  ${px4_msgs_TARGETS} ${std_msgs_TARGETS} ${swarm_interfaces_TARGETS})
 
 # 避碰的離線對照（舊的一階 CBF vs 新的避碰，報告用；不安裝，執行檔在 build 目錄）
 add_executable(avoidance_compare tools/avoidance_compare.cpp)
 target_link_libraries(avoidance_compare ${PROJECT_NAME}_core)
 
 install(TARGETS ${PROJECT_NAME}_core ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
-install(TARGETS uav_bt_node uav_task_manager_node uav_adapter DESTINATION lib/${PROJECT_NAME})
+install(TARGETS uav_task_manager_node uav_adapter DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY trees config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  foreach(test_name test_cbf test_avoidance test_motion test_flight_beacon test_tree)
+  foreach(test_name test_cbf test_avoidance test_motion test_flight_beacon)
     ament_add_gtest(${test_name} test/${test_name}.cpp TIMEOUT 120)
     target_link_libraries(${test_name} ${PROJECT_NAME}_core)
-    target_compile_definitions(${test_name} PRIVATE
-      TREE_FILE="${CMAKE_CURRENT_SOURCE_DIR}/trees/main_uav_tree.xml")
   endforeach()
-  # 骨架（skeleton/*.hpp 的 say() 用 rclcpp 的 logger，不用 rclcpp::init）
+  # 骨架＋ExecuteStep（skeleton/*.hpp 的 say() 用 rclcpp 的 logger，不用 rclcpp::init）、樹外的飛行（UavFlight）
   ament_add_gtest(test_skeleton test/test_skeleton.cpp TIMEOUT 120)
-  target_link_libraries(test_skeleton ${PROJECT_NAME}_core rclcpp::rclcpp)
+  target_link_libraries(test_skeleton ${PROJECT_NAME}_core rclcpp::rclcpp yaml-cpp::yaml-cpp)
   target_compile_definitions(test_skeleton PRIVATE
     UAV_MISSION_FILE="${CMAKE_CURRENT_SOURCE_DIR}/trees/uav_mission.xml")
   # uav_adapter 的步驟執行（2026-11-26）

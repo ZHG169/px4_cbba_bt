@@ -1,7 +1,8 @@
 // 機器狗端（伯宇）task_manager 骨架的外部任務佇列規則，給無人機用（2026-10-12）
 // 來源：docs/handoff_uav_2026-10-12/bt/task_manager/include/task_manager/external_task.hpp。
 // 只改了這些，其餘一字未改：
-//   - makeExternalWaypoint（狗：站在目標前 1.5 m、雲台；無人機：目標正上方、air_recon）
+//   - 拿掉 makeExternalWaypoint（2026-11-26：無人機只執行新型任務，外部點由 skeleton/step_leaves.hpp 的
+//     makeSpecWaypoint、makeManualWaypoint 從 spec 的 steps 產生）
 //   - failureReason 加無人機的停止原因 BATTERY_RTL（低電量返航）、NOT_AIRBORNE（降落、上鎖）→ STOPPED（UAV_BT_GUIDE §2.1）
 //     、PX4_FAILSAFE（PX4 自己的失效保護，2026-10-17）。被人接管照狗用 PREEMPTED_BY_MANUAL（原本就是 PREEMPTED）
 //   - task_id 的型別 uint32_t → uint64_t（2026-11-11，協定版本 4）
@@ -18,23 +19,6 @@
 #include <utility>
 
 namespace task_manager {
-
-// 無人機版（伯宇 UAV_BT_GUIDE §4.1）：狗站在目標前 1.5 m 面向它、雲台盯目標；無人機飛到目標正上方
-// z = max(altitude, 目標 z)，tasks = [air_recon（target、duration_sec）, report_result（task_id）]。id 一樣是 <prefix><task_id>
-inline Waypoint makeExternalWaypoint(const char* prefix, uint64_t task_id, double tx, double ty, double tz,
-                                     double altitude, double duration_sec) {
-  Waypoint w;
-  w.id = prefix + std::to_string(task_id);
-  w.x = tx; w.y = ty; w.yaw = 0;
-  w.on_nav_fail = "skip_waypoint";
-  Task recon; recon.action = "air_recon";
-  recon.params = {{"target.x", std::to_string(tx)}, {"target.y", std::to_string(ty)},
-                  {"target.z", std::to_string(std::max(altitude, tz))}, {"duration_sec", std::to_string(duration_sec)}};
-  Task rep; rep.action = "report_result";
-  rep.params = {{"task_id", std::to_string(task_id)}};
-  w.tasks = {recon, rep};
-  return w;
-}
 
 // Id of the unreported external point with this prefix in hand: the one being worked on (`active`) or the queue head. "" if none.
 // current_task_id == 0 means ReportTaskResult / HandleWaypointFailure already reported it: the point is only finishing (LoopTask needs

@@ -17,15 +17,11 @@ find_package(swarm_interfaces REQUIRED)
 add_executable(takeoff_hover src/takeoff_hover.cpp)
 target_link_libraries(takeoff_hover rclcpp::rclcpp ${px4_msgs_TARGETS})
 
-# 代替 BT 的任務執行者（測試 cbba_node 用）：起飛、飛到指派的任務、回報完成
-add_executable(task_executor src/task_executor.cpp)
-target_link_libraries(task_executor rclcpp::rclcpp ${px4_msgs_TARGETS} ${swarm_interfaces_TARGETS})
-
 # 轉接節點：PX4 的話題 → 通用 cbba_node 的 RobotState（NED → map ENU；解鎖且離地才送）
 add_executable(px4_state_bridge src/px4_state_bridge.cpp)
 target_link_libraries(px4_state_bridge rclcpp::rclcpp ${px4_msgs_TARGETS} ${std_msgs_TARGETS} ${swarm_interfaces_TARGETS})
 
-install(TARGETS takeoff_hover task_executor px4_state_bridge DESTINATION lib/${PROJECT_NAME})
+install(TARGETS takeoff_hover px4_state_bridge DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/hover_report.py DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

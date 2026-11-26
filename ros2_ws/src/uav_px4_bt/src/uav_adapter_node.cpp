@@ -5,6 +5,10 @@
 //   /<ns>/execute_step（swarm_interfaces/ExecuteStep）  BT 的 ExecuteSteps 依序呼叫；同時只執行一個 goal，新的 goal 取代舊的
 //                                                     （舊的結果 CANCELED、detail「被新的 goal 取代」）；可以取消
 //   /<ns>/detection（swarm_interfaces/Detection）      飛行途中、待命時看到的火（apriltag_fire），cbba_node 轉給閘道
+//   /<ns>/platform_state（std_msgs/String，JSON）       平台狀態（2026-11-26，第二步）：BT 沒有 goal 時也要知道能不能出價
+//                                                     （LANDED、AIRBORNE → AUTO；EMERGENCY → MANUAL）、手上的任務要不要交還。
+//                                                     {"state", "failure_code", "detail", "phase", "busy"}；變化時立刻、
+//                                                     否則每 platform_state_period（1 s）；transient_local
 // 和 uav_task_manager_node（舊的正式 BT）**不能同時跑**：兩個都會送 PX4 的 setpoint。
 // location_json 只收座標（{"x", "y"[, "z"]} 或 {"frame": "map", ...}）：閘道的展開器已經把觀察點、設備、區域換成座標；
 // return_to_dock 的 {"dock": id} 收下不用（回第一次起飛的位置）。
@@ -12,7 +16,8 @@
 // 參數：Px4Platform 的（agent_id、px4_ns、ns、altitude、spawn_enu…）、CBF／運動平滑（Px4Platform::declareConfig）、
 //   tick_period_ms（50）、min_battery（20）、return_home_delay（2；待命這麼久飛回起降點上空，負值 = 原地）、
 //   takeoff_on_start（true：開機就起飛到巡檢高度，和舊 BT 一樣；false：停在地上，第一個要飛的步驟才起飛）、
-//   inspect_duration（5）、wait_duration（5）、timeout_margin（30）、fire_tag（101；0 = 不看火）、feedback_period（0.5 s）
+//   inspect_duration（5）、wait_duration（5）、timeout_margin（30）、fire_tag（101；0 = 不看火）、feedback_period（0.5 s）、
+//   platform_state_period（1 s）
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -24,6 +29,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <swarm_interfaces/action/execute_step.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <swarm_interfaces/msg/detection.hpp>
 #include <yaml-cpp/yaml.h>
 
@@ -54,6 +60,7 @@ public:
     const double return_home_delay = declare_parameter<double>("return_home_delay", 2.0);
     const bool takeoff_on_start = declare_parameter<bool>("takeoff_on_start", true);
     feedback_period_ = declare_parameter<double>("feedback_period", 0.5);
+    state_period_ = declare_parameter<double>("platform_state_period", 1.0);
     StepConfig sc;
     sc.inspect_duration = declare_parameter<double>("inspect_duration", sc.inspect_duration);
     sc.wait_duration = declare_parameter<double>("wait_duration", sc.wait_duration);
@@ -69,6 +76,8 @@ public:
 
     const std::string ns = "/" + platform_->ns();
     detection_pub_ = create_publisher<swarm_interfaces::msg::Detection>(ns + "/detection", rclcpp::QoS(50).reliable());
+    state_pub_ = create_publisher<std_msgs::msg::String>(ns + "/platform_state",
+      rclcpp::QoS(1).reliable().transient_local());
     server_ = rclcpp_action::create_server<ExecuteStep>(this, ns + "/execute_step",
         [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const ExecuteStep::Goal>) {
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -76,7 +85,7 @@ public:
         [](const std::shared_ptr<GoalHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
         [this](const std::shared_ptr<GoalHandle> h) {onGoal(h);});
     timer_ = create_wall_timer(std::chrono::milliseconds(tick_ms), [this]() {onTick();});
-    RCLCPP_INFO(get_logger(), "uav%u adapter：%s/execute_step、%s/detection；速度 %.1f m/s、返航電量 %.0f %%、%s；%s",
+    RCLCPP_INFO(get_logger(), "uav%u adapter：%s/execute_step、%s/detection、platform_state；速度 %.1f m/s、返航電量 %.0f %%、%s；%s",
       platform_->agentId(), ns.c_str(), ns.c_str(), cfg.cbf.max_speed, min_battery,
       takeoff_on_start ? "開機起飛" : "停在地上等第一個要飛的步驟", platform_->describe().c_str());
   }
@@ -216,6 +225,38 @@ private:
     }
     publishSightings();
     publishFeedback();
+    publishPlatformState();
+  }
+
+  void publishPlatformState()
+  {
+    const std::string state = platformStateName(executor_->platformState());
+    const std::string code = executor_->emergencyCode();
+    const std::string detail = executor_->emergencyDetail();
+    const StepFeedback fb = executor_->feedback();
+    const bool busy = executor_->active();
+    // phase 每一步都在變，不算「變化」（否則幾乎每個 tick 都發）；只在狀態、原因、有沒有步驟改變時立刻發
+    const std::string key = state + "|" + code + "|" + detail + "|" + (busy ? "1" : "0");
+    const double t = now().seconds();
+    if (key == last_state_key_ && t - last_state_pub_ < state_period_) {
+      return;
+    }
+    if (key != last_state_key_) {
+      RCLCPP_INFO(get_logger(), "平台狀態 %s%s", state.c_str(), code.empty() ? "" : ("（" + code + "，" + detail + "）").c_str());
+    }
+    last_state_key_ = key;
+    last_state_pub_ = t;
+    YAML::Emitter e;
+    e << YAML::Flow << YAML::DoubleQuoted << YAML::BeginMap
+      << YAML::Key << "state" << YAML::Value << state
+      << YAML::Key << "failure_code" << YAML::Value << code
+      << YAML::Key << "detail" << YAML::Value << detail
+      << YAML::Key << "phase" << YAML::Value << fb.phase
+      << YAML::Key << "busy" << YAML::Value << YAML::TrueFalseBool << busy
+      << YAML::EndMap;
+    std_msgs::msg::String m;
+    m.data = e.c_str();
+    state_pub_->publish(m);
   }
 
   void publishFeedback()
@@ -268,9 +309,13 @@ private:
   rclcpp_action::Server<ExecuteStep>::SharedPtr server_;
   std::shared_ptr<GoalHandle> handle_;
   rclcpp::Publisher<swarm_interfaces::msg::Detection>::SharedPtr detection_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
   double feedback_period_{0.5};
   double last_feedback_{0.0};
+  double state_period_{1.0};
+  double last_state_pub_{0.0};
+  std::string last_state_key_;
   std::uint32_t detection_seq_{0};
 };
 
