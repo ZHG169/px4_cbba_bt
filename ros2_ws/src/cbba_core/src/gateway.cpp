@@ -304,7 +304,15 @@ std::vector<DroppedOptional> Gateway::step(double now)
     }
     watched.insert(id);
     if (comm_.groupMandatoryDone(task.ext.group_id, task.ext.role_count)) {
-      todo.push_back({id, DroppedOptional{id, OptionalDrop::GROUP_DONE, 0.0}});   // O3：執行中的也關
+      // O3：沒有正式指派的馬上關；有正式指派的等執行者自己做完（回報成功＝完成），optional_finish_grace 後才略過
+      if (comm_.assignment(id).assignee == kNoAgent) {
+        todo.push_back({id, DroppedOptional{id, OptionalDrop::GROUP_DONE, 0.0}});
+      } else {
+        const double since = group_done_since_.emplace(id, now).first->second;
+        if (now - since >= config_.optional_finish_grace) {
+          todo.push_back({id, DroppedOptional{id, OptionalDrop::GROUP_DONE, now - since}});
+        }
+      }
       continue;
     }
     if (comm_.assignment(id).assignee != kNoAgent) {
@@ -339,7 +347,7 @@ std::vector<DroppedOptional> Gateway::step(double now)
     watched.erase(id);
   }
   // 結束了、不再看的任務：計時清掉
-  for (auto * timers : {&no_capable_since_, &unassigned_since_}) {
+  for (auto * timers : {&no_capable_since_, &unassigned_since_, &group_done_since_}) {
     for (auto it = timers->begin(); it != timers->end(); ) {
       it = watched.count(it->first) > 0 ? std::next(it) : timers->erase(it);
     }

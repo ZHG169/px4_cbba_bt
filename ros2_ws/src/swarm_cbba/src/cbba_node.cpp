@@ -755,6 +755,8 @@ public:
       gc.restore_confirm = declare_parameter<double>("restore_confirm_s", gc.restore_confirm);
       // 單獨 P0 任務沒人得標的看門狗（任務欄位補齊 07）：0 = 不用
       gc.p0_unassigned_timeout = declare_parameter<double>("p0_unassigned_timeout_s", gc.p0_unassigned_timeout);
+      // O3 時已有正式指派的 optional 角色，等執行者自己做完多久才略過（2026-11-28）
+      gc.optional_finish_grace = declare_parameter<double>("optional_finish_grace_s", gc.optional_finish_grace);
       gateway_ = std::make_unique<Gateway>(*comm_, gc);
       gateway_state_file_ = declare_parameter<std::string>("gateway_state_file",
           state_dir + "/gateway_" + std::to_string(agent_id) + ".state");

@@ -164,7 +164,7 @@ TEST(Registry, RepoRegistryLoadsAndMatchesCode)
   EXPECT_FALSE(reg.objectClass("gauge")->safety_distance_m.at("uav").has_value());   // 原文的「—」
 
   // 事件：原文的 perimeter_intrusion、unknown＋我們的 4 種；只有火警的偵測器（apriltag_fire_detector）已經有
-  EXPECT_EQ(reg.event_types.size(), 6u);
+  EXPECT_EQ(reg.event_types.size(), 7u);   // 2026-11-28 加 inspection_request
   const EventType * intrusion = reg.eventType("perimeter_intrusion");
   ASSERT_NE(intrusion, nullptr);
   EXPECT_EQ(intrusion->priority, 0);
@@ -172,8 +172,10 @@ TEST(Registry, RepoRegistryLoadsAndMatchesCode)
   EXPECT_EQ(intrusion->zone_attr, "restricted");
   EXPECT_EQ(intrusion->default_rule, "perimeter_intrusion");
   EXPECT_TRUE(reg.eventType("unknown")->requires_approval);
+  // 已經有的：火警（apriltag_fire_detector）、值班的巡檢需求（operator_request，2026-11-28；itest 由 fixed_camera.py 送）
   for (const DetectorEntry & d : reg.detectors) {
-    EXPECT_EQ(d.status, d.name == "apriltag_fire" ? "available" : "planned") << d.name;
+    const bool available = d.name == "apriltag_fire" || d.name == "operator_request";
+    EXPECT_EQ(d.status, available ? "available" : "planned") << d.name;
   }
 }
 
@@ -693,7 +695,7 @@ TEST(Registry, SiteZonesForCbba)
 TEST(Registry, SupportedActionsFromRegistry)
 {
   // 能做的動作（2026-11-20）：actions.yaml 的 open、非 internal、有這個平台的實作，而且 requires.any_of 有一組能力都有。
-  // autonomy 不看（UAV 的 track 是 not_started 也算）；能力故障（拿掉 rgb_camera）時需要它的動作就不能做
+  // autonomy 不看（not_started 也算）；能力故障（拿掉 rgb_camera）時需要它的動作就不能做
   const Registry reg = loadRegistry(REGISTRY_DIR);
   const auto dog = supportedActions(reg, "quadruped", {"mobility_ground", "rgb_camera", "speaker"});
   for (const char * a : {"go_to", "inspect", "track", "speak", "wait", "return_to_dock", "alert_operator", "emergency_stop"}) {

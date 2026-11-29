@@ -4,6 +4,7 @@
 // precedence、distinct、all-or-nothing、sync_window、steps（wait_for、sync、參數）。fallback_template、expires 是新加的
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -367,12 +368,12 @@ TEST(Expander, InspectLooksAtTheTargetNotTheStandPoint)
   EXPECT_DOUBLE_EQ(fs[0]["location"]["x"].as<double>(), -17.0);   // 站：觀察點
   EXPECT_DOUBLE_EQ(fs[1]["location"]["x"].as<double>(), -20.0);   // 看：事件
   EXPECT_DOUBLE_EQ(fs[1]["location"]["y"].as<double>(), 8.0);
-  // 火警：go_to 帶 standoff_m 2.5、location 是事件，inspect 也看事件
+  // 火警（2026-11-28）：站位由展開器算好——go_to.location 是離火 2.5 m、禁狗區外的點，standoff_m 拿掉；inspect 看火
   const Plan fire = swarm_events::expand(incident("fire", 20.0, -25.0), fx().rules, fx().registry, fx().site);
   ASSERT_TRUE(fire.ok) << fire.reason;
   const auto gs = steps(role(fire, "ground_fire_verify"));
-  EXPECT_DOUBLE_EQ(gs[0]["params"]["standoff_m"].as<double>(), 2.5);
-  EXPECT_DOUBLE_EQ(gs[0]["location"]["x"].as<double>(), 20.0);
+  EXPECT_FALSE(gs[0]["params"] && gs[0]["params"]["standoff_m"]);
+  EXPECT_NEAR(std::hypot(gs[0]["location"]["x"].as<double>() - 20.0, gs[0]["location"]["y"].as<double>() + 25.0), 2.5, 0.05);
   EXPECT_DOUBLE_EQ(gs[1]["location"]["x"].as<double>(), 20.0);
   // 設備：站在設備的觀察姿態，看的是設備本身
   Incident hot = incident("thermal_anomaly", 0.0, 0.0);
@@ -384,6 +385,30 @@ TEST(Expander, InspectLooksAtTheTargetNotTheStandPoint)
   const auto ts = steps(th.roles[0]);
   EXPECT_DOUBLE_EQ(ts[1]["location"]["x"].as<double>(), dev->x);
   EXPECT_DOUBLE_EQ(ts[1]["location"]["y"].as<double>(), dev->y);
+}
+
+TEST(Expander, StandPointStaysOutOfNoDogZones)
+{
+  // 2026-11-28（itest demo：F_T2 在中間的高壓區 Z_HV_B 裡，狗 BT 依自己過來的方向往後退 2.5 m，退回禁區）：
+  // 火在禁狗區裡 → 狗的站位離火 ≥ 2.5 m、在禁狗區外、離邊線 ≥ 0.5 m；任務位置（出價用）照舊是禁區外的觀察點
+  for (const auto & xy : {std::array<double, 2>{{9.9, 0.8}}, std::array<double, 2>{{-5.2, -19.5}},
+      std::array<double, 2>{{0.0, 14.0}}})
+  {
+    const Plan plan = swarm_events::expand(incident("fire", xy[0], xy[1]), fx().rules, fx().registry, fx().site);
+    ASSERT_TRUE(plan.ok) << plan.reason;
+    const auto & g = role(plan, "ground_fire_verify");
+    const auto st = steps(g);
+    const double sx = st[0]["location"]["x"].as<double>(), sy = st[0]["location"]["y"].as<double>();
+    EXPECT_GE(std::hypot(sx - xy[0], sy - xy[1]), 2.5 - 0.05);
+    EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", sx, sy).empty()) << sx << ", " << sy;
+    for (int k = 0; k < 8; ++k) {
+      const double a = 3.14159265358979 * k / 4.0;
+      EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", sx + 0.45 * std::cos(a), sy + 0.45 * std::sin(a)).empty());
+    }
+    EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", g.x, g.y).empty());
+    EXPECT_NE(g.location_source.find("stand"), std::string::npos) << g.location_source;
+    EXPECT_DOUBLE_EQ(st[1]["location"]["x"].as<double>(), xy[0]);   // inspect 看的是火本身
+  }
 }
 
 TEST(Expander, BoyuRulesAreOneDogEach)
@@ -418,7 +443,11 @@ TEST(Expander, BoyuRulesAreOneDogEach)
       EXPECT_EQ(st[2]["params"]["template"].as<std::string>(), "intrusion_warning");
       EXPECT_EQ(st[3]["params"]["severity"].as<std::string>(), "critical");
     } else if (std::string(c.rule) != "zone_patrol") {
-      EXPECT_DOUBLE_EQ(st[0]["params"]["standoff_m"].as<double>(), 2.5) << c.type;
+      // 站開 2.5 m 由展開器算進 go_to.location（2026-11-28），不在禁狗區
+      EXPECT_FALSE(st[0]["params"] && st[0]["params"]["standoff_m"]) << c.type;
+      const double sx = st[0]["location"]["x"].as<double>(), sy = st[0]["location"]["y"].as<double>();
+      EXPECT_GE(std::hypot(sx - c.x, sy - c.y), 2.5 - 0.05) << c.type;
+      EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", sx, sy).empty()) << c.type;
     }
   }
 }

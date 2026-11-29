@@ -943,8 +943,9 @@ std::vector<std::string> checkRegistry(const Registry & reg)
       }
     }
     for (const std::string & k : d.source_kinds) {
-      if (!oneOf(k, {"fixed_camera", "robot_camera", "vms_analytics", "scada", "sensor"})) {
-        errors.push_back(at + " 的 source_kinds " + k + " 要是 fixed_camera／robot_camera／vms_analytics／scada／sensor");
+      // operator（2026-11-28）：值班、排程提出的需求（巡檢需求）走同一條事件流程
+      if (!oneOf(k, {"fixed_camera", "robot_camera", "vms_analytics", "scada", "sensor", "operator"})) {
+        errors.push_back(at + " 的 source_kinds " + k + " 要是 fixed_camera／robot_camera／vms_analytics／scada／sensor／operator");
       }
     }
     if (d.min_score < 0.0 || d.min_score > 1.0) {

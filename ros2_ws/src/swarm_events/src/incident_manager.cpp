@@ -539,18 +539,39 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
     if (detector->labels.size() > 1 && et.name != det.label && et.object_class != det.label) {
       continue;
     }
-    // ---- L3 關聯 ----
+    // ---- L3 關聯（2026-11-27 改）----
+    // 1. 有 track_id：同類型、未結案、同 track_id 的事件優先（不看時間、距離：追蹤中的目標會移動）
+    // 2. 沒有可靠的 track_id 時看位置：同類型、未結案、r_m 內，取最近的那個；**不看離上一筆偵測多久**——原本超過 dt_s（火 5 s）
+    //    就開新事件，同一個火處理完、等值班判斷（AWAITING_REVIEW）時被巡邏的無人機再看到，會再成立一個事件、再派一次範本。
+    //    dt_s 只剩一個用途：偵測和事件都有 track_id 但不同 → dt_s 內才沿用（追蹤器換號），否則當成另一個目標
     EventRecord * rec = nullptr;
-    for (auto & [id, r] : events_) {
-      if (r.event_type != et.name || isTerminal(r.state) || !r.parent.empty() || r.storm) {
-        continue;
+    auto candidate = [&](const EventRecord & r) {
+        return r.event_type == et.name && !isTerminal(r.state) && r.parent.empty() && !r.storm;
+      };
+    if (det.track_id != 0) {
+      for (auto & [id, r] : events_) {
+        if (candidate(r) && r.track_id == det.track_id) {
+          rec = &r;
+          break;
+        }
       }
-      const bool same_track = det.track_id != 0 && det.track_id == r.track_id;
-      const bool near = det.position_valid && (!et.has_associate || now - r.last_t <= et.associate_dt_s) &&
-        std::hypot(det.x - r.x, det.y - r.y) <= (et.has_associate ? et.associate_r_m : 0.0);
-      if (same_track || near) {
-        rec = &r;
-        break;
+    }
+    if (rec == nullptr && det.position_valid) {
+      const double radius = et.has_associate ? et.associate_r_m : 0.0;
+      double best = radius;
+      for (auto & [id, r] : events_) {
+        if (!candidate(r)) {
+          continue;
+        }
+        const bool other_track = det.track_id != 0 && r.track_id != 0 && r.track_id != det.track_id;
+        if (other_track && (!et.has_associate || now - r.last_t > et.associate_dt_s)) {
+          continue;
+        }
+        const double d = std::hypot(det.x - r.x, det.y - r.y);
+        if (d <= best) {
+          best = d;
+          rec = &r;
+        }
       }
     }
     if (rec == nullptr && det.position_valid) {

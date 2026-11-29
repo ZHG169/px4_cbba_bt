@@ -104,6 +104,12 @@ std::string forbiddenZone(const swarm_cbba::Site & site, const std::string & pla
 std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, const std::string & platform,
   double x, double y);
 
+// 站位（2026-11-28）：離目標 (tx, ty) 至少 standoff、這個平台可以進（禁入區外、離邊線 ≥ 0.5 m）的點。由近往遠（半徑每
+// 0.5 m、多找 15 m），同一個半徑先找「背離最近的禁入區」的方向；找不到 → nullopt。狗 BT 不看禁區，原本由它依自己過來的
+// 方向往後退 standoff，會退回禁區裡（itest demo：F_T2、F_M1 都走進高壓區）
+std::optional<std::array<double, 2>> standPoint(const swarm_cbba::Site & site, const std::string & platform,
+  double tx, double ty, double standoff);
+
 // 改版時要重新注入的角色：TaskSpec、位置（超過 retarget_m）或任務欄位不同的角色名稱（只動改了的角色，itest G6）。
 // 規則寫 retarget: false 的角色不看位置與 go_to 座標的變化（追蹤目標的 UAV 靠 track_id 跟著走）
 std::vector<std::string> changedRoles(const Plan & before, const Plan & after, double retarget_m = 3.0);

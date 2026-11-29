@@ -26,7 +26,9 @@
 // 符合條件就送 TASK_CLOSE reason 4（略過），不自動重開：
 //   O1 全隊沒有能做的載具（capableAgents 是空的；閘道不算）：membership_ready 之後連續 optional_no_capable_s（預設 10 s）
 //   O2 有人能做但沒有正式指派：釋放（建立或持有者交還）後 optional_unassigned_s（預設 15 s）
-//   O3 同一組的必要角色都結束了（完成、取消、過期）：馬上關，執行中的也關（閘道的正式關閉）
+//   O3 同一組的必要角色都結束了（完成、取消、過期）：沒有正式指派的馬上關；**有正式指派的（保留、執行中）等執行者自己
+//      做完回報**（2026-11-28 使用者：無人機盯火到狗處理完，結果應該是完成、不是略過；BT 從 teammates 看到必要角色都 DONE
+//      就結束這一步、回報成功），optional_finish_grace（30 s）還沒結束才略過
 //   O1、O2 只關沒有正式指派的。O4（組取消、過期）就是各任務自己的取消、過期，不用另外做
 // membership_ready：閘道知道「現在全隊有誰」才判斷 O1，避免剛啟動、剛從斷線恢復時還沒收到各台的 AGENT_STATE 就誤關。
 //   開機同步完成，而且從連上（第一次聽到任何鄰居，或斷線後恢復）起過了 lost_timeout ＋ status_period，期間每個還聽得到的
@@ -136,6 +138,8 @@ struct GatewayConfig
   // 單獨 P0 任務沒有得標者也沒有正式指派多久就告警／發 FallbackRequest（任務欄位補齊 07；和角色組的
   // group_commit_timeout、group_recovery_timeout 分開）；0 = 不用
   double p0_unassigned_timeout{10.0};
+  // O3 時已有正式指派的 optional 角色，等執行者自己結束多久才略過（2026-11-28）
+  double optional_finish_grace{30.0};
 };
 
 struct InjectResult
@@ -232,6 +236,7 @@ private:
   double next_check_{0.0};
   std::map<TaskId, double> no_capable_since_;   // O1 計時
   std::map<TaskId, double> unassigned_since_;   // O2 計時
+  std::map<TaskId, double> group_done_since_;   // O3 時有正式指派：等執行者結束的計時
 };
 
 }  // namespace cbba_core

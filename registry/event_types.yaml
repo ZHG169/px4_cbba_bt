@@ -11,7 +11,8 @@
 #   accumulate     時序累積（同一個關聯群組；2026-11-23 起照 2-1 原文用 log-odds）：每一筆偵測 s ← λ·s + log(p/(1−p))
 #                  （p 是偵測的 score，夾在 0.01～0.99）；沒有新偵測時每秒乘 λ 遺忘。s ≥ theta_on 而且持續 min_duration_s
 #                  才成立（往下驗證、派遣）；候選期間 s < theta_off 取消（遲滯）。融合信心 = sigmoid(s)（有 VLM 時用 VLM 的）
-#   associate      跨攝影機／機器人關聯：dt_s 秒內、r_m 公尺內（或同一個 track_id）算同一件事
+#   associate      跨攝影機／機器人關聯（2026-11-27 改）：同一個 track_id 的未結案事件優先；沒有 track_id 時 r_m 公尺內的未結案事件
+#                  就沿用（不看隔多久）。dt_s 只用在「偵測和事件都有 track_id 但不同」：dt_s 秒內才沿用（追蹤器換號）
 #   vlm            VLM 驗證：prompt_id、samples（取幾張）、timeout_s；沒寫 = 不用 VLM
 #   cost           漏報（miss）與誤報（false）的相對代價，決定派遣門檻 θ_low：事件機率 ≥ false / (miss + false) 才派
 #   dispatch       （我們加的，L5）theta_high：信心 ≥ 它派完整範本；θ_low ≤ 信心 < 它只派 1 隻確認（範本的 fallback_template）；
@@ -50,6 +51,9 @@ detectors:
   vms_line_crossing: {labels: [line_crossing], source_kinds: [vms_analytics], min_score: 0.5, status: planned}
   thermal_hotspot:   {labels: [hot_spot], source_kinds: [robot_camera, fixed_camera], min_score: 0.7, status: planned}
   left_object_yolo:  {labels: [bag], source_kinds: [fixed_camera, robot_camera], min_score: 0.5, status: planned}
+  # 值班、排程提出的巡檢需求（2026-11-28）：不是感測器，但走同一條事件流程（事件 → 規劃器展開 inspection_point → 閘道注入），
+  # 取代 itest 直接注入、steps 寫死的臨時任務
+  operator_request:  {labels: [inspection], source_kinds: [operator], min_score: 0.5, status: available}
 
 event_types:
   # ---- 原文的範例 ----
@@ -151,4 +155,21 @@ event_types:
     priority: P2
     object_class: bag
     expires_s: 3600
+    status: open
+
+  # ---- 2026-11-28：值班、排程的巡檢需求（itest demo 的臨時任務改走規劃器）----
+  inspection_request:
+    id: 7
+    category: template
+    detectors: [operator_request]
+    trigger: {zone_attr: any, time_rule: always}
+    accumulate: {lambda: 0.5, theta_on: 1.0, theta_off: 0.5, min_duration_s: 0.0}   # 一則需求就成立（不是要累積的偵測）
+    associate: {dt_s: 5, r_m: 1}
+    cost: {miss: 2, false: 1}
+    dispatch: {theta_high: 0.5, theta_low: 0.3, auto_promote: true}
+    resolution: {mode: auto}            # 做完就結案，不等值班看照片
+    locate: projection
+    default_rule: inspection_point
+    priority: P2
+    expires_s: 1800
     status: open

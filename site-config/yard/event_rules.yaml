@@ -89,7 +89,9 @@ rules:
         offset: [0, 2]
         steps:
           - {action: go_to}
-          - {action: inspect, object: fire, params: {duration_s: 10, stream: true}}
+          # 盯到地面角色做完（2026-11-28）：無人機 BT 從 teammates 看到必要角色都 DONE 就結束、回報完成；
+          # duration_s 是上限（registry inspect 最多 60 s），狗沒做完、時間到也照樣完成
+          - {action: inspect, object: fire, params: {duration_s: 60, stream: true}}
       - role: ground_fire_verify
         platform: quadruped
         required_capabilities: [mobility_ground, rgb_camera]
@@ -159,3 +161,17 @@ rules:
         steps:
           - {action: go_to}
           - {action: patrol, params: {area: "{incident.zone}", loops: 1}}
+
+  # 巡檢需求（2026-11-28，event_types 的 inspection_request）：值班、排程指定一個點去看一下；不限平台（無人機、狗都能接，
+  # CBBA 依距離、成本決定），到點拍 5 s
+  inspection_point:
+    priority: P2
+    roles:
+      - role: inspector
+        platform: any
+        required_capabilities: [rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}

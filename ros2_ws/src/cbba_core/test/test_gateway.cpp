@@ -639,6 +639,56 @@ TEST(Optional, O3GroupDoneDropsAtOnce)
   EXPECT_EQ(d.drops[0].reason, OptionalDrop::GROUP_DONE);
 }
 
+TEST(Optional, O3AssignedOptionalFinishesAsDone)
+{
+  // 2026-11-28：必要角色結束時，optional 角色已有正式指派（無人機盯火中）→ 閘道不馬上略過，等執行者自己回報成功 → 完成
+  Swarm swarm = makeSwarm();
+  Gateway gw(swarm.node(kGateway));
+  Dropper d{gw, {}};
+  swarm.onTick([&d](double now) {d.tick(now);});
+  swarm.run(1.0);
+  auto [ground, air] = groundPlusOptionalAir("o3a");
+  const InjectResult g = gw.inject(ground, swarm.now());
+  const InjectResult a = gw.inject(air, swarm.now());
+  swarm.run(3.0);
+  const std::uint64_t version = activate(swarm.node(1), a.task_id);
+  swarm.run(1.0);
+  ASSERT_EQ(assignAndReport(swarm.node(50), g.task_id, true, swarm.now()), ReportCheck::ACCEPTED);
+  swarm.run(5.0);
+  EXPECT_TRUE(swarm.node(1).taskOpen(a.task_id));   // 還在等執行者
+  EXPECT_TRUE(d.drops.empty());
+  ASSERT_EQ(swarm.node(1).reportResult(a.task_id, true, version, swarm.now()), ReportCheck::ACCEPTED);
+  swarm.run(3.0);
+  EXPECT_FALSE(swarm.node(kGateway).taskOpen(a.task_id));
+  EXPECT_NE(swarm.node(kGateway).closeReason(a.task_id), std::optional<std::uint8_t>(wire::kCloseOptionalDropped));
+  EXPECT_TRUE(d.drops.empty());
+}
+
+TEST(Optional, O3AssignedOptionalDroppedAfterGrace)
+{
+  // 執行者一直沒結束（例如舊的 BT 不看 teammates）：optional_finish_grace（測試給 5 s）後照樣略過
+  Swarm swarm = makeSwarm();
+  GatewayConfig cfg;
+  cfg.optional_finish_grace = 5.0;
+  Gateway gw(swarm.node(kGateway), cfg);
+  Dropper d{gw, {}};
+  swarm.onTick([&d](double now) {d.tick(now);});
+  swarm.run(1.0);
+  auto [ground, air] = groundPlusOptionalAir("o3g");
+  const InjectResult g = gw.inject(ground, swarm.now());
+  const InjectResult a = gw.inject(air, swarm.now());
+  swarm.run(3.0);
+  activate(swarm.node(1), a.task_id);
+  swarm.run(1.0);
+  ASSERT_EQ(assignAndReport(swarm.node(50), g.task_id, true, swarm.now()), ReportCheck::ACCEPTED);
+  swarm.run(3.0);
+  EXPECT_TRUE(d.drops.empty());
+  swarm.run(4.0);
+  ASSERT_EQ(d.drops.size(), 1u);
+  EXPECT_EQ(d.drops[0].reason, OptionalDrop::GROUP_DONE);
+  EXPECT_EQ(swarm.node(kGateway).closeReason(a.task_id), std::optional<std::uint8_t>(wire::kCloseOptionalDropped));
+}
+
 TEST(Optional, O3WithoutGatewayOnlyStopsLocalBidding)
 {
   // 閘道離線時必要角色做完：無人機本機不再對 optional 角色出價，但任務不關（沒有 TASK_CLOSE）；閘道回來後才正式略過

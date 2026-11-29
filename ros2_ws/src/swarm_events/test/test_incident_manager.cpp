@@ -157,6 +157,36 @@ TEST(Incident, RepeatedAlarmsMergeIntoOneEvent)
   EXPECT_DOUBLE_EQ(m.events().begin()->second.x, 20.0);   // 位置跟著最新的偵測
 }
 
+TEST(Incident, OpenEventKeepsSameSpotAfterLongGap)
+{
+  // 2026-11-27：沒有 track_id 的偵測，同一處（r_m 內）的未結案事件就沿用，不看隔多久——原本超過 dt_s（5 s）就開新事件，
+  // 同一個火處理完、還沒結案時被巡邏的無人機再看到，會再派一次範本
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  feedFire(m, 0.0, -25.0, 0.0);
+  ASSERT_EQ(m.events().size(), 1u);
+  const auto before = m.events().begin()->second.detections;
+  m.onDetection(fire(1.0, -25.0), 120.0);
+  EXPECT_EQ(m.events().size(), 1u);
+  EXPECT_EQ(m.events().begin()->second.detections, before + 1);
+  // r_m（3 m）外照樣是另一件
+  m.onDetection(fire(8.0, -25.0), 121.0);
+  EXPECT_EQ(m.events().size(), 2u);
+}
+
+TEST(Incident, DifferentTrackReusesOnlyWithinDt)
+{
+  // 偵測和事件都有 track_id 但不同：dt_s（5 s）內在 r_m 內才沿用（追蹤器換號），之後當成另一個目標
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  m.onDetection(fire(0.0, -25.0, 0.9, 7), 0.0);
+  m.onDetection(fire(0.5, -25.0, 0.9, 8), 2.0);
+  EXPECT_EQ(m.events().size(), 1u);
+  m.onDetection(fire(0.5, -25.0, 0.9, 9), 30.0);
+  EXPECT_EQ(m.events().size(), 2u);
+  // 沒有 track 的偵測：取 r_m 內最近的未結案事件
+  m.onDetection(fire(0.4, -25.0), 31.0);
+  EXPECT_EQ(m.events().size(), 2u);
+}
+
 TEST(Incident, TriggerFiltersZoneAndTime)
 {
   // 入侵：要在 restricted 區域、要在下班時段（trigger zone_attr restricted、time_rule off_hours）

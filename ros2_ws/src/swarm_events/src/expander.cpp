@@ -111,23 +111,51 @@ struct LookAt
   double x{0.0}, y{0.0}, z{0.0};
 };
 
+// 第一個沒寫 location 的 go_to 的 params.standoff_m（沒有 → 0）
+double firstGoToStandoff(const RoleRule & r)
+{
+  for (std::size_t i = 0; i < r.steps.size(); ++i) {
+    const YAML::Node s = r.steps[i];
+    if (s["action"] && s["action"].as<std::string>() == "go_to" && !s["location"]) {
+      const YAML::Node p = s["params"];
+      return p && p["standoff_m"] ? p["standoff_m"].as<double>() : 0.0;
+    }
+  }
+  return 0.0;
+}
+
 // 一個角色的 steps → JSON 陣列。wait_for 的角色名稱換成 role_index；fill = true 時沒寫 location 的 go_to 填觀察點、
-// 沒寫 location 的 inspect 填看的目標（2026-11-25：展開器給 go_to.location、standoff_m 與 inspect.location，
-// 最終站點由 BT 用載具的實際位置算，Nav2 再確認可達）
+// 沒寫 location 的 inspect 填看的目標（2026-11-25：展開器給 go_to.location、standoff_m 與 inspect.location）。
+// stand（2026-11-28）：展開器算好的站位：第一個沒寫 location 的 go_to 填它、params 拿掉 standoff_m（BT 照著站、不再自己退）
 std::string stepsJson(const RoleRule & r, const Rule & rule, const Subst & subst, bool fill, double x, double y,
-  double z, const LookAt & look, std::vector<std::string> * actions, std::set<int> * waits)
+  double z, const LookAt & look, std::vector<std::string> * actions, std::set<int> * waits,
+  const std::optional<std::array<double, 2>> & stand = std::nullopt)
 {
   std::string out = "[";
+  bool stand_used = false;
   for (std::size_t i = 0; i < r.steps.size(); ++i) {
     const YAML::Node step = r.steps[i];
     std::string s = "{";
     bool first = true;
     bool has_location = false;
     std::string action;
+    const bool at_stand = stand && !stand_used && step["action"] && step["action"].as<std::string>() == "go_to" &&
+      !step["location"];
     for (const auto & kv : step) {
       const std::string key = kv.first.as<std::string>();
       std::string value;
-      if (key == "wait_for") {
+      if (at_stand && key == "params" && kv.second.IsMap()) {   // standoff_m 已經算進站位
+        value = "{";
+        bool pf = true;
+        for (const auto & pk : kv.second) {
+          if (pk.first.as<std::string>() == "standoff_m") {
+            continue;
+          }
+          value += (pf ? "" : ",") + cbba_core::jsonString(pk.first.as<std::string>()) + ":" + toJson(pk.second, subst);
+          pf = false;
+        }
+        value += "}";
+      } else if (key == "wait_for") {
         value = "[";
         for (std::size_t k = 0; k < kv.second.size(); ++k) {
           const YAML::Node w = kv.second[k];
@@ -151,10 +179,14 @@ std::string stepsJson(const RoleRule & r, const Rule & rule, const Subst & subst
       s += (first ? "" : ",") + cbba_core::jsonString(key) + ":" + value;
       first = false;
     }
-    if (fill && action == "go_to" && !has_location) {
+    if (at_stand) {
+      s += ",\"location\":{\"x\":" + fmt2((*stand)[0]) + ",\"y\":" + fmt2((*stand)[1]) + ",\"z\":0.00}";
+      stand_used = true;
+    } else if (fill && action == "go_to" && !has_location) {
       s += ",\"location\":{\"x\":" + fmt2(x) + ",\"y\":" + fmt2(y) + ",\"z\":" + fmt2(z) + "}";
     }
-    if (fill && action == "inspect" && !has_location) {
+    // track 也填（2026-11-28）：目標最後出現的位置（uav_adapter 的 track 沒有目標位置來源就拒絕）
+    if (fill && (action == "inspect" || action == "track") && !has_location) {
       s += ",\"location\":{\"x\":" + fmt2(look.x) + ",\"y\":" + fmt2(look.y) + ",\"z\":" + fmt2(look.z) + "}";
     }
     s += "}";
@@ -283,6 +315,63 @@ std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, c
       const double oy = y + (r + kAnchorMargin) * std::sin(a);
       if (forbiddenZone(site, platform, cx, cy).empty() && forbiddenZone(site, platform, ox, oy).empty()) {
         return std::array<double, 2>{{std::round(ox * 100.0) / 100.0, std::round(oy * 100.0) / 100.0}};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::array<double, 2>> standPoint(const swarm_cbba::Site & site, const std::string & platform,
+  double tx, double ty, double standoff)
+{
+  constexpr double kPi = 3.14159265358979323846;
+  auto clear = [&](double x, double y) {
+      if (!forbiddenZone(site, platform, x, y).empty()) {
+        return false;
+      }
+      for (int k = 0; k < 8; ++k) {   // 離邊線至少 kAnchorMargin
+        const double a = kPi * k / 4.0;
+        if (!forbiddenZone(site, platform, x + kAnchorMargin * std::cos(a), y + kAnchorMargin * std::sin(a)).empty()) {
+          return false;
+        }
+      }
+      return true;
+    };
+  // 偏好的方向：背離最近的禁入區（區域頂點的平均當中心）；附近沒有禁入區 → 南邊（任意，固定才可重現）
+  double pref = -kPi / 2.0;
+  double best = 1e18;
+  for (const auto & z : site.zones) {
+    if (platform.empty() || platform == "any" ||
+      std::find(z.no_entry.begin(), z.no_entry.end(), platform) == z.no_entry.end() || z.polygon.empty())
+    {
+      continue;
+    }
+    double cx = 0.0, cy = 0.0;
+    const std::size_t n = z.polygon.size() > 1 ? z.polygon.size() - 1 : 1;
+    for (std::size_t k = 0; k < n; ++k) {
+      cx += z.polygon[k][0];
+      cy += z.polygon[k][1];
+    }
+    cx /= n;
+    cy /= n;
+    const double d = std::hypot(tx - cx, ty - cy);
+    if (d < best && d > 1e-6) {
+      best = d;
+      pref = std::atan2(ty - cy, tx - cx);
+    }
+  }
+  for (double r = std::max(standoff, kAnchorStep); r <= standoff + 15.0 + 1e-9; r += kAnchorStep) {
+    for (int k = 0; k <= 12; ++k) {   // 0、±15°、±30° … ±180°
+      for (const int sign : {1, -1}) {
+        if (k == 0 && sign < 0) {
+          continue;
+        }
+        const double a = pref + sign * k * kPi / 12.0;
+        const double x = tx + r * std::cos(a);
+        const double y = ty + r * std::sin(a);
+        if (clear(x, y)) {
+          return std::array<double, 2>{{std::round(x * 100.0) / 100.0, std::round(y * 100.0) / 100.0}};
+        }
       }
     }
   }
@@ -436,10 +525,23 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     p.y = y;
     p.z = z;
 
+    // ---- 2b 站位（2026-11-28）：限平台的角色、第一個 go_to 有 standoff_m → 在目標（看的點）周圍找禁入區外的站位，
+    //      寫進 go_to.location（BT 照著站，不再依自己過來的方向往後退）；任務位置（出價用）照舊是觀察點 ----
+    std::optional<std::array<double, 2>> stand;
+    const double standoff = firstGoToStandoff(r);
+    if (standoff > 0.0 && r.platform != "any" && !r.platform.empty()) {
+      stand = standPoint(site, r.platform, look.x, look.y, standoff);
+      if (!stand) {
+        return failed(plan, "BAD_LOCATION", "角色 " + r.role + " 在目標旁 " + fmt2(standoff) + "～" +
+          fmt2(standoff + 15.0) + " m 內找不到禁入區外的站位");
+      }
+      p.location_source += " -> stand (" + fmt2((*stand)[0]) + ", " + fmt2((*stand)[1]) + ")";
+    }
+
     // ---- 3 steps ----
     std::vector<std::string> actions;
     std::set<int> waits;
-    p.spec = roleSpec(*rule, r, stepsJson(r, *rule, subst, true, x, y, z, look, &actions, &waits));
+    p.spec = roleSpec(*rule, r, stepsJson(r, *rule, subst, true, x, y, z, look, &actions, &waits, stand));
     for (const auto & [a, b] : rule->precedence) {
       if (b == r.role) {
         waits.insert(rule->roleIndex(a));
