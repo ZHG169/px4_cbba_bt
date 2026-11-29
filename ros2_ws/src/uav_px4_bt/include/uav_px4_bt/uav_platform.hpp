@@ -130,6 +130,8 @@ public:
   virtual std::uint16_t agentId() const {return 0;}
   // 任務中懸停（BT 已經到任務點、正在停留／辨識／監控）：放進位置廣播的 flags bit 3，避碰時路權最高（2026-10-24）
   virtual void setTaskHover(bool /*hover*/) {}
+  // 打算的水平速度（避碰的 VO 結果）：放進位置廣播，鄰機用它預測（2026-11-29）
+  virtual void setIntentVelocity(const Vec3 & /*velocity*/) {}
 };
 
 }  // namespace uav_px4_bt

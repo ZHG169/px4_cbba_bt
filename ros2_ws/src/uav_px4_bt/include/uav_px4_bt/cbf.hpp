@@ -59,6 +59,8 @@ struct Neighbor
   double age{0.0};    // 資料的年齡（秒）：收到之後經過的時間
   bool busy{false};   // 正在執行任務（前往或停留）：待命的要讓路給它
   bool task_hover{false};   // 停住（位置廣播 flags bit 3；2026-11-07 起＝沒有移動意圖，路權用它；名稱沿用 10/24 的任務中懸停）
+  Vec3 intent{};      // 打算的水平速度（位置廣播版本 3，2026-11-29）：避碰預測用它，不用 velocity
+  bool has_intent{false};
 };
 
 struct CbfParams

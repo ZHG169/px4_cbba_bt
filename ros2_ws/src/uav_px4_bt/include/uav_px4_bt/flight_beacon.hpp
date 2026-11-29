@@ -4,10 +4,14 @@
 //   - AGENT_STATE 每 0.5 s 一次、沒有速度，5 m/s 時位置差到 2.5 m，不夠避碰用
 //   - 避碰只需要「直接聽得到」的鄰機（會撞到的一定很近），所以不轉送、不去重複、不確認
 //
-// 格式（大端序，版本 2：46 B；版本 1：42 B，沒有最後兩欄）：
+// 格式（大端序，版本 3：50 B；版本 2：46 B，沒有最後一欄；版本 1：42 B，再少巡邏預約）：
 //   magic 0x4346（'CF'）2 | version 1 | sender_id 2 | session_id 8 | sequence 4 | flags 1 |
 //   x、y、z 4×3 | vx、vy、vz 4×3（map ENU，float32）|
-//   patrol_goal 2 | patrol_hold 2（版本 2，2026-11-27：巡邏點預約）
+//   patrol_goal 2 | patrol_hold 2（版本 2，2026-11-27：巡邏點預約）|
+//   intent_vx、intent_vy 2×2（版本 3，2026-11-29：打算的水平速度，int16、cm/s）
+//   intent：避碰這一刻想飛的速度（VO 之後、加速度限制之前）。鄰機用它預測，不用當下的速度：從懸停加速中的那台
+//   當下速度偏低，預測太樂觀、衝突抓得太晚（2026-11-29 yard demo，起飛後交叉最近 1.00 m；test_avoidance 的
+//   DepartureCrossingFromAdjacentPads）。收到版本 1、2 時沒有 intent，照舊用 vx、vy
 //   patrol_goal：正在前往或停留的例行巡邏點（patrolPointId(點名)，0 = 沒有）；patrol_hold：預約還剩幾秒（0.1 s 為單位）。
 //   用剩下的時間、不用絕對時刻（各機不用對時）；收端用收到的時間 + 剩下的時間當到期。收端照樣接受版本 1（沒有預約）
 //   flags bit 0 在空中（armed 且沒有 landed）、bit 1 位置有效、bit 2 執行任務中（前往或停留；待命的會讓路）、
@@ -31,8 +35,9 @@ namespace uav_px4_bt
 {
 
 constexpr std::uint16_t kBeaconMagic = 0x4346;
-constexpr std::uint8_t kBeaconVersion = 2;
-constexpr std::size_t kBeaconSize = 46;
+constexpr std::uint8_t kBeaconVersion = 3;
+constexpr std::size_t kBeaconSize = 50;
+constexpr std::size_t kBeaconSizeV2 = 46;
 constexpr std::size_t kBeaconSizeV1 = 42;
 
 // 例行巡邏點的編號（點名的 FNV-1a 16 位元；0 保留給「沒有」）：各台的路線檔用同樣的點名就對得上
@@ -59,6 +64,8 @@ struct Beacon
   Vec3 velocity;
   std::uint16_t patrol_goal{0};   // 0 = 沒有預約
   double patrol_hold{0.0};        // 預約還剩幾秒
+  Vec3 intent;                    // 打算的水平速度（z 不用）
+  bool has_intent{false};         // 版本 3 才有
 };
 
 // 別台的巡邏點預約（還沒到期的）
@@ -70,7 +77,7 @@ struct PatrolReservation
 };
 
 std::vector<std::uint8_t> encodeBeacon(const Beacon & b);
-// 長度、magic、version 不對（版本 2 是 46 B、版本 1 是 42 B），或 sender = 0 時回傳空
+// 長度、magic、version 不對（版本 3 是 50 B、版本 2 是 46 B、版本 1 是 42 B），或 sender = 0 時回傳空
 std::optional<Beacon> decodeBeacon(const std::uint8_t * data, std::size_t size);
 
 // 每台鄰機最新的一筆

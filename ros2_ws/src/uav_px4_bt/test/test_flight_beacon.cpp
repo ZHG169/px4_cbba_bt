@@ -25,7 +25,7 @@ Beacon make(std::uint16_t sender, std::uint64_t session, std::uint32_t seq, doub
 
 TEST(FlightBeacon, RoundTrip)
 {
-  // 編碼後長度固定 46 B（版本 2）、大端序，解回來相同
+  // 編碼後長度固定 50 B（版本 3）、大端序，解回來相同
   Beacon b = make(3, 0x0123456789ABCDEFull, 77, 12.5);
   b.busy = true;
   const auto bytes = encodeBeacon(b);
@@ -80,7 +80,7 @@ TEST(FlightBeacon, RejectsMalformed)
   bad[2] = 9;                      // 不認得的版本
   EXPECT_FALSE(decodeBeacon(bad.data(), bad.size()));
   bad = bytes;
-  bad[2] = 1;                      // 版本 1 卻是 46 B
+  bad[2] = 1;                      // 版本 1 卻是 50 B
   EXPECT_FALSE(decodeBeacon(bad.data(), bad.size()));
   const auto zero = encodeBeacon(make(0, 1, 1, 0));
   EXPECT_FALSE(decodeBeacon(zero.data(), zero.size()));
@@ -161,4 +161,41 @@ TEST(FlightBeacon, AcceptsVersion1WithoutReservation)
   ASSERT_TRUE(d);
   EXPECT_DOUBLE_EQ(d->position.x, 5.0);
   EXPECT_EQ(d->patrol_goal, 0);
+}
+
+TEST(FlightBeacon, IntentVelocityRoundTrip)
+{
+  // 版本 3（2026-11-29）：打算的水平速度（cm/s）解回來相同、有旗標；鄰機表帶給避碰
+  Beacon b = make(3, 1, 1, 5.0);
+  b.intent = {2.57, -1.03, 0.0};
+  const auto bytes = encodeBeacon(b);
+  const auto d = decodeBeacon(bytes.data(), bytes.size());
+  ASSERT_TRUE(d);
+  EXPECT_TRUE(d->has_intent);
+  EXPECT_NEAR(d->intent.x, 2.57, 1e-9);
+  EXPECT_NEAR(d->intent.y, -1.03, 1e-9);
+  NeighborTable table(1);
+  ASSERT_TRUE(table.receive(bytes.data(), bytes.size(), 10.0));
+  const auto n = table.neighbors(10.05, 1.0);
+  ASSERT_EQ(n.size(), 1u);
+  EXPECT_TRUE(n[0].has_intent);
+  EXPECT_NEAR(n[0].intent.x, 2.57, 1e-9);
+}
+
+TEST(FlightBeacon, AcceptsVersion2WithoutIntent)
+{
+  // 版本 2（46 B，沒有打算的速度）照樣收：預約照用，has_intent = false（避碰改用當下的速度）
+  Beacon b = make(3, 1, 1, 5.0);
+  b.patrol_goal = patrolPointId("G1");
+  b.patrol_hold = 5.0;
+  b.intent = {3.0, 0.0, 0.0};
+  auto bytes = encodeBeacon(b);
+  bytes.resize(kBeaconSizeV2);
+  bytes[2] = 2;
+  const auto d = decodeBeacon(bytes.data(), bytes.size());
+  ASSERT_TRUE(d);
+  EXPECT_EQ(d->patrol_goal, patrolPointId("G1"));
+  EXPECT_FALSE(d->has_intent);
+  bytes[2] = 3;                    // 版本 3 卻是 46 B
+  EXPECT_FALSE(decodeBeacon(bytes.data(), bytes.size()));
 }

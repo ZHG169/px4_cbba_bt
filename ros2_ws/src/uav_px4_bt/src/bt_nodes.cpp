@@ -39,6 +39,7 @@ double UavContext::moveTo(const Vec3 & goal, bool yield_to_busy)
   const AvoidOutput out = avoider_.step({v.position, goal, {stopped, platform.agentId()}, v.velocity,
       motion_.referenceVelocity(now, v.velocity), motion_.sinceLast(now, 0.05)}, platform.neighbors(), config.cbf);
   logAvoidEvents(out.events);
+  platform.setIntentVelocity(out.intent);
   const Setpoint sp = motion_.step(platform.timeNow(), v.position, v.velocity, out.velocity, goal,
       out.active_neighbors > 0);
   platform.setSetpoint(sp.position, sp.velocity);

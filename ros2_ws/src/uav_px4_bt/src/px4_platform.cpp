@@ -363,6 +363,8 @@ void Px4Platform::sendBeacon()
   b.task_hover = task_hover_ || !v.offboard;
   b.position = v.position;
   b.velocity = v.velocity;
+  // 打算的速度：BT 沒在控制（offboard 掉了）時不知道 PX4 要怎麼飛，送當下的速度
+  b.intent = v.offboard ? intent_ : v.velocity;
   const double hold = patrol_until_ - steadyNow();
   if (patrol_goal_ != 0 && hold > 0.0) {
     b.patrol_goal = patrol_goal_;

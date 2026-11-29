@@ -15,6 +15,9 @@ using namespace uav_px4_bt;
 
 namespace
 {
+// 位置廣播帶打算的速度（版本 3，2026-11-29）；false = 舊版（只有當下的速度），對照用
+bool g_beacon_intent = true;
+
 CbfParams yamlParams()
 {
   CbfParams p;
@@ -60,6 +63,8 @@ struct Result
   std::vector<std::vector<AvoidEvent>> events;
   bool emergency{false};
   std::pair<double, double> first_emergency{0.0, 0.0};   // （機號, 秒）
+  std::vector<std::pair<int, double>> emergency_starts;   // 每次緊急退讓開始：（機號, 秒）
+  std::vector<double> emergency_dist;                     // 同一筆開始時離最近鄰機（水平，m）
   std::vector<Agent> final_state;   // 結束時每台的位置、速度、目標（診斷用）
   std::vector<std::string> trace;   // 每台角色開始／解除的時刻（診斷用）
 };
@@ -78,6 +83,7 @@ Result simulate(std::vector<Agent> agents, const CbfParams & params, double dura
   r.min_speed.assign(n, 1e9);
   r.events.resize(n);
   std::vector<double> still(n, 0.0);
+  std::vector<bool> in_emergency(n, false);
   std::vector<CollisionAvoider> av(n);
   std::vector<Vec3> vref(n);
   for (std::size_t i = 0; i < n; ++i) {
@@ -87,6 +93,7 @@ Result simulate(std::vector<Agent> agents, const CbfParams & params, double dura
       return std::hypot(a.goal.x - a.p.x, a.goal.y - a.p.y) < 0.5;
     };
   std::vector<Agent> beacon = agents;
+  std::vector<Vec3> intent(n), beacon_intent(n);   // 打算的速度（位置廣播版本 3）
   double beacon_time = 0.0;
   for (double t = 0.0; t < duration; t += dt) {
     if (script) {
@@ -94,6 +101,7 @@ Result simulate(std::vector<Agent> agents, const CbfParams & params, double dura
     }
     if (t - beacon_time >= 0.1 - 1e-9) {
       beacon = agents;
+      beacon_intent = intent;
       beacon_time = t;
     }
     std::vector<Vec3> cmd(n);
@@ -102,13 +110,14 @@ Result simulate(std::vector<Agent> agents, const CbfParams & params, double dura
       for (std::size_t j = 0; j < n; ++j) {
         if (j != i) {
           nb.push_back(Neighbor{static_cast<std::uint16_t>(j + 1), beacon[j].p, beacon[j].v, t - beacon_time,
-              beacon[j].busy, hover(beacon[j])});
+              beacon[j].busy, hover(beacon[j]), beacon_intent[j], g_beacon_intent});
         }
       }
       const AvoidSelf self{agents[i].p, agents[i].goal,
         {hover(agents[i]), static_cast<std::uint16_t>(i + 1)}, agents[i].v, vref[i], dt};
       const AvoidOutput out = av[i].step(self, nb, params);
       vref[i] = out.velocity;
+      intent[i] = out.intent;
       r.events[i].insert(r.events[i].end(), out.events.begin(), out.events.end());
       for (const AvoidEvent & e : out.events) {
         if (e.kind == AvoidEvent::Kind::START || e.kind == AvoidEvent::Kind::RELEASE) {
@@ -121,6 +130,17 @@ Result simulate(std::vector<Agent> agents, const CbfParams & params, double dura
       if (out.emergency && !r.emergency) {
         r.first_emergency = {static_cast<double>(i + 1), t};   // 第一次緊急退讓：哪一台（機號）、第幾秒（診斷用）
       }
+      if (out.emergency && !in_emergency[i]) {
+        r.emergency_starts.emplace_back(static_cast<int>(i + 1), t);
+        double dn = 1e9;
+        for (std::size_t j = 0; j < n; ++j) {
+          if (j != i) {
+            dn = std::min(dn, std::hypot(agents[i].p.x - agents[j].p.x, agents[i].p.y - agents[j].p.y));
+          }
+        }
+        r.emergency_dist.push_back(dn);
+      }
+      in_emergency[i] = out.emergency;
       r.emergency = r.emergency || out.emergency;
       cmd[i] = out.velocity;
     }
@@ -432,20 +452,139 @@ TEST(Avoidance, FastCrossingNoStall)
   EXPECT_LT(r.stall[1], 1.0);
 }
 
+TEST(Avoidance, DepartureCrossingFromAdjacentPads)
+{
+  // 2026-11-29 yard demo（20261129_154917_demo）：三台在起降板（相隔 5 m）起飛完，同時往各自的例行巡邏第一點出發（3 m/s）。
+  // uav1 (−40, −30) → G1 (−25, −7.5) 往東北，斜切過 uav2 的前方；uav2 (−40, −25) → G2 (5, −22) 往東。
+  // 路權：兩台都在動 → 機號大的 uav2 讓。SITL 裡 uav2 的 VO 往左（東北，也就是 uav1 正在飛的方向）繞，兩台並排飛約 2 s、
+  // 最近 1.00 m（剛好是 CBF 的 safe_radius）：VO 的目標 miss_clearance 沒做到，是 CBF 保底擋住的。
+  // 期望：讓的那台讓得開（最近距離接近 miss_clearance），不是靠 CBF 撐在 safe_radius
+  // SITL 的時序：uav1 先爬到高度、先出發；uav2、uav3 晚 delay 秒（之前目標是自己的位置＝懸停）。
+  // 原因（2026-11-29 實驗）：uav2 用 uav1「當下」的速度預測，uav1 正從懸停加速，當下速度偏低 → 預測太樂觀、衝突抓得晚
+  // （只剩 3.5 m 才判定要讓），VO 來不及錯開。舊版位置廣播（只有當下速度）晚 0.6～1.0 s 出發時最近 1.5～1.6 m；
+  // 位置廣播帶打算的速度（版本 3）後各種時序都要讓得開
+  const CbfParams p = fastParams();
+  for (double delay : {0.0, 0.3, 0.6, 1.0, 1.5}) {
+    const Result r = simulate({{{-40, -30, 8}, {}, {-25, -7.5, 8}},
+        {{-40, -25, 8}, {}, {-40, -25, 8}},
+        {{-40, -20, 8}, {}, {-40, -20, 8}}}, p, 60.0,
+        [delay](double t, std::vector<Agent> & ag) {
+          if (t >= delay) {
+            ag[1].goal = {5, -22, 8};
+            ag[2].goal = {-5, 25, 8};
+          }
+        });
+    EXPECT_TRUE(r.all_reached) << "delay " << delay << "\n" << dump(r);
+    EXPECT_GE(r.min_distance, 0.9 * p.miss_clearance) << "delay " << delay << "\n" << dump(r);
+    EXPECT_FALSE(r.emergency) << "delay " << delay;
+    EXPECT_LT(r.stall[1], 1.0) << "delay " << delay;
+  }
+}
+
+TEST(Avoidance, DepartureFromBesideHoveringNeighbor)
+{
+  // 2026-11-29 yard demo（20261129_162606_demo）的位置：uav3 懸停在 (−18.4, 14.6)，uav1 在它北邊 2.4 m 懸停，做完要回
+  // G1 (−25, −7.5)，方向幾乎正對 uav3。路權：uav1 在動、uav3 停住 → uav1 讓（VO 繞）。沒有之前的交會時讓得開
+  //（SITL 的 1.00 m 是之前鎖定的角色沒解除，見 docs 的紀錄，這裡只驗單純的出發）
+  const CbfParams p = fastParams();
+  const Result r = simulate({{{-18.8, 17.0, 8}, {}, {-25, -7.5, 8}},
+      {{-60, -60, 8}, {}, {-60, -60, 8}, false},
+      {{-18.4, 14.6, 8}, {}, {-18.4, 14.6, 8}}}, p, 40.0);
+  EXPECT_TRUE(r.all_reached) << dump(r);
+  EXPECT_GE(r.min_distance, 0.9 * p.miss_clearance) << dump(r);
+  EXPECT_FALSE(r.emergency) << dump(r);
+  const AvoidEvent * s1 = firstStart(r.events[0]);
+  ASSERT_NE(s1, nullptr);
+  EXPECT_TRUE(s1->self_yields);               // 在動的讓停住的
+}
+
+TEST(Avoidance, NoEmergencyWhileFarApart)
+{
+  // CBF 暫時找不到完全可行的加速度，不等於快撞上（2026-11-29）。緊急閃避只在已經進到 safe_radius（含反應延遲）內，
+  // 或照實際速度預測很快會低於 safe_radius 時才用；遠的時候照常 VO 側移、減速。
+  // [1] yard demo（20261129_162606_demo，1006.1 s）的相向：SITL 相距 14.7 m、只差 0.06 m/s² 就緊急退讓
+  // [2] uav1 往北穿過 uav3 的目標旁（0.4 m），uav3 往東過來：原本相距 7.95 m 時緊急退讓（最後最近也有 2.14 m）
+  const CbfParams p = fastParams();
+  const Result r1 = simulate({{{-25, -6.9, 8}, {}, {-19, 15, 8}},
+      {{-60, -60, 8}, {}, {-60, -60, 8}, false},
+      {{-8.7, 23.1, 8}, {}, {-19, 9, 8}}}, p, 60.0);
+  const Result r2 = simulate({{{-18.8, 5.0, 8}, {}, {-18.8, 17.0, 8}},
+      {{-60, -60, 8}, {}, {60, -60, 8}, false},
+      {{-27.0, 14.6, 8}, {}, {-18.4, 14.6, 8}}}, p, 12.0);
+  for (const Result * r : {&r1, &r2}) {
+    EXPECT_GE(r->min_distance, p.safe_radius) << dump(*r);
+    for (std::size_t k = 0; k < r->emergency_starts.size(); ++k) {
+      EXPECT_LT(r->emergency_dist[k], 2.0 * p.safe_radius) << "uav" << r->emergency_starts[k].first << " 在 " <<
+        r->emergency_starts[k].second << " s、相距 " << r->emergency_dist[k] << " m 就緊急閃避\n" << dump(*r);
+    }
+  }
+  EXPECT_TRUE(r1.all_reached) << dump(r1);
+}
+
 TEST(Avoidance, RolesLockedDuringEncounter)
 {
-  // 交會開始後，即使雙方的停住／移動改變，角色也不換
+  // 交會開始後，雙方的停住／在動沒變就不換角色；改變持續 0.5 s（到點停下、出發，不是目標邊緣的雜訊）才照現在的狀態
+  // 重新決定（2026-11-29：原本一律不換，停下之後再出發時用的是舊的決定）
   const CbfParams p = yamlParams();
   CollisionAvoider av;
   AvoidSelf self{{0, 0, 8}, {20, 0, 8}, {false, 3}, {}, {}, 0.05};
   std::vector<Neighbor> nb{Neighbor{2, {6, 0, 8}, {-0.5, 0, 0}, 0.0, true, false}};
-  av.step(self, nb, p);
+  for (int i = 0; i < 20; ++i) {
+    av.step(self, nb, p);
+  }
   ASSERT_EQ(av.encounters().count(2), 1u);
-  EXPECT_TRUE(av.encounters().at(2).self_yields);     // 兩台都在動、機號 3 > 2：讓
+  EXPECT_TRUE(av.encounters().at(2).self_yields);     // 兩台都在動、機號 3 > 2：讓（狀態沒變，一直鎖著）
   self.key.stopped = true;                             // 自己變成停住（照路權應該換成對方讓）
   av.step(self, nb, p);
   ASSERT_EQ(av.encounters().count(2), 1u);
-  EXPECT_TRUE(av.encounters().at(2).self_yields);     // 不換
+  EXPECT_TRUE(av.encounters().at(2).self_yields);     // 剛變：還不換（目標邊緣的雜訊不換人）
+  for (int i = 0; i < 10; ++i) {
+    av.step(self, nb, p);
+  }
+  ASSERT_EQ(av.encounters().count(2), 1u);
+  EXPECT_FALSE(av.encounters().at(2).self_yields);    // 停住持續 0.5 s：換成在動的對方讓
+}
+
+TEST(Avoidance, RolesFollowStopThenDepart)
+{
+  // 2026-11-29 yard demo（20261129_162606_demo，開始後約 142 s）的時序：uav1、uav3 都在動時交會（比機號：uav3 讓），
+  // 之後兩台都到點停下、隔約 2.4 m 懸停（< yield_exit，鎖不會因為距離解除），uav1 再出發回 G1，方向正對停著的 uav3。
+  // 照路權應該是在動的 uav1 繞開；原本沿用第一段的決定（uav1 直行、uav3 讓），兩台緊急退讓、最近 1.00 m
+  const CbfParams p = fastParams();
+  bool departed = false;
+  double depart_t = -1.0, min_after = 1e9;
+  // uav2 和這次無關，只是往遠處飛：模擬要在全部到達時才結束，不然兩台停下時就結束、等不到出發
+  const Result r = simulate({{{-18.8, 5.0, 8}, {}, {-18.8, 17.0, 8}},
+      {{-60, -60, 8}, {}, {60, -60, 8}, false},
+      {{-27.0, 14.6, 8}, {}, {-18.4, 14.6, 8}}}, p, 80.0,
+      [&](double t, std::vector<Agent> & a) {
+        const bool settled = std::hypot(a[0].goal.x - a[0].p.x, a[0].goal.y - a[0].p.y) < 0.2 &&
+          std::hypot(a[2].goal.x - a[2].p.x, a[2].goal.y - a[2].p.y) < 0.2;
+        if (!departed && t > 15.0 && settled) {
+          a[0].goal = {-25, -7.5, 8};
+          departed = true;
+          depart_t = t;
+        }
+        if (departed) {
+          min_after = std::min(min_after, std::hypot(a[0].p.x - a[2].p.x, a[0].p.y - a[2].p.y));
+        }
+      });
+  ASSERT_TRUE(departed) << dump(r);
+  EXPECT_TRUE(r.all_reached) << dump(r);
+  // 出發之後不能緊急退讓（前面布置情境的 3 m/s 交叉不在這裡驗）
+  for (const auto & [id, t] : r.emergency_starts) {
+    EXPECT_LT(t, depart_t) << "出發後 uav" << id << " 在 " << t << " s 緊急退讓\n" << dump(r);
+  }
+  EXPECT_GE(min_after, 0.9 * p.miss_clearance) << "出發後最近 " << min_after << "\n" << dump(r);
+  // 出發之後 uav1 是讓的那台（第一段是 uav3 讓）
+  bool uav1_yields_after = false;
+  for (const std::string & line : r.trace) {
+    const double t = std::stod(line.substr(2, line.find(' ') - 2));
+    if (t >= depart_t - 0.06 && line.find("uav1 START nb=3 yields=1") != std::string::npos) {
+      uav1_yields_after = true;
+    }
+  }
+  EXPECT_TRUE(uav1_yields_after) << "出發 " << depart_t << " s\n" << dump(r);
 }
 
 TEST(Avoidance, EmergencyWhenSqueezed)

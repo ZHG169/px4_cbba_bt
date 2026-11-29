@@ -969,8 +969,11 @@ yard 座標〔無人機在 PAD_1～3、狗在 DOCK_1～3〕、UAV 5／狗 3 m/s�
        （停住＝沒有移動意圖：已到目標或 BT 沒在控制，不看瞬間速度、busy、任務類型）
        → 讓的那台用 VO 找離 u_nom 最近的安全速度（先只轉方向；左右一樣時往右；鎖定那一側；找不到才降速）
        → 角色、方向鎖定到已經通過且距離變大，或預測不衝突且距離 > yield_exit
+       → 2026-11-29：任一方的停住／在動改變持續 0.5 s，照現在的狀態重新決定（都停住就解除）；沒變時照舊鎖住
 最後 CBF 保底（預設二階 cbf2Filter：讓的那台 ρ = 1；其他只在 < guard_radius 或剎車距離不夠時 ρ = 0.5）
-距離 < safe_radius 或 CBF 無解 → 緊急退讓（不用投影的結果）
+距離 < safe_radius，或 CBF 無解「而且」照實際速度預測快撞上 → 緊急退讓（不用投影的結果）
+（2026-11-29：快撞上＝已在 safe_radius＋反應延遲 × 接近速度內，或 CPA < safe_radius 且最近接觸時間 ≤ 反應延遲＋剎停時間＋0.5 s；
+ 只是 CBF 暫時無解、距離還遠時用投影的結果照常側移、減速。原本一無解就緊急，yard demo 相距 14.7 m 就抽一下）
 ```
 
 | 項目 | 做法 |
@@ -981,6 +984,7 @@ yard 座標〔無人機在 PAD_1～3、狗在 DOCK_1～3〕、UAV 5／狗 3 m/s�
 | 參數 | `cbf.safe_radius` 1.0（程式預設也改成 1.0，全專案統一）、`ttc_horizon` 5 s、`miss_clearance` 1.5、`guard_radius` 1.3、`yield_exit` 2.0、`second_order` true、`response_delay` 0.3 s、`emergency_speed` 0.3（一階用）；itest `--speed` 不是 0.5 時自動給 `cbf_speed_args`（3 m/s → miss 2.1、exit 2.6；二階時剎車距離由 CBF 自己處理，guard、γ 不用改） |
 | log | 「避碰：預測 t* s 後和 uavN 最近 d* m（現在 x m）→ 我讓行（VO 繞）｜對方讓行，我直行」、「避碰：和 uavN 解除（…往右繞，現在 x m）」、「避碰：保持速度繞不開，降到 …」、「警告：避碰緊急退讓 …」 |
 | 單元測試 | `test_avoidance`（15 項：路權鍵唯一、CPA、錯開 2 m 不減速、0.88 m 的重現（照 SITL 的順序：uav3 先懸停、uav2 繞開、uav3 再起步）、對飛、交叉、任務懸停優先、待命讓執行中、起降板不動、3 m/s 回起飛點對調（停機點 5 m）、3 m/s 交叉、角色鎖定、夾擊緊急、`Cbf2.BrakesInTimeAtSpeed`、`Cbf2.WidePassNotBraked`）；`test_flight_beacon` 加 bit 3 |
+| 預測用打算的速度（2026-11-29） | 位置廣播**版本 3（50 B）**多帶「打算的水平速度」（VO 之後、CBF 與加速度限制之前，int16 cm/s）；VO 預測鄰機用它（舊版 1、2 照收，用當下速度），CBF 照舊用實際速度。VO 評估候選速度時，把自己加速到候選速度的時間（accel_max）算進去。起因：yard demo 起飛後 uav1 先出發、從懸停加速中，uav2 用它當下偏低的速度預測 → 衝突抓得晚，只靠 CBF 撐在 1.00 m（`20261129_154917_demo`）。`test_avoidance` 的 `DepartureCrossingFromAdjacentPads`（晚 0～1.5 s 出發都要 ≥ 0.9 × miss_clearance）、`test_flight_beacon` 的版本 3／版本 2 |
 | 不影響狗 | 位置廣播（UDP 14601）、CBF 只有 `uav_px4_bt` 用；伯宇的狗 BT 沒有 UDP，cbba_node、協定、介面都不變 |
 | 停機點間隔 | yard 5 m（`worlds.yard.spawn_spacing`）：3 m/s 剎停約 3.9 m（含反應延遲），2 m 時讓的那台被夾住、CBF 無解。是場景的設定，不是避碰規則 |
 | 選做（使用者 10/24） | 回起飛點最後一段限速（例如離家 5 m 內 ≤ 1 m/s）：只改名目速度的上限，不加避碰規則。目標是合理、好解釋的結果，不是最佳解 |

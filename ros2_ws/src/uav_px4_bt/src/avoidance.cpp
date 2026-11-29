@@ -14,6 +14,7 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kStillSpeed = 0.05;          // 名目速度小於這個（m/s）當作自己沒在動
 constexpr double kMinRelSpeed2 = 1e-4;        // 相對速度平方小於這個（< 1 cm/s）：沒有相對運動，不算靠近
 constexpr double kStillMargin = 0.5;          // 自己沒在動時，要求的距離最多 safe_radius + 這個
+constexpr double kStateSwitchSec = 0.5;        // 停住／在動改變持續這麼久才重新決定角色（目標邊緣的雜訊不換人）
 constexpr int kSeparatingCycles = 3;          // 已經通過、距離連續變大這麼多個週期才解除（避免雜訊）
 constexpr double kVoStep = 3.0 * kPi / 180.0; // VO 搜尋方向的間隔（3°）
 constexpr int kVoSteps = 60;                  // 往左右各找到 180°
@@ -23,6 +24,7 @@ constexpr double kMinSidestep = 0.2;          // 懸停的讓路時，往旁邊�
 constexpr double kResidualSlack = 0.05;       // VO 的結果離要求的距離差這麼多以內（m）還算達成
 constexpr double kBrakeMargin = 0.5;          // 二階：剎車距離的餘裕小於這個（m）就加 CBF 約束
 constexpr double kStillNeighbor = 0.2;        // 二階：鄰機往自己的速度小於這個（m/s）就不靠它分擔剎車
+constexpr double kEmergencyLead = 0.5;        // 緊急：最近接觸時間 ≤ 反應延遲 + 剎停時間 + 這個（s）才算快撞上
 
 // 一台鄰機在這一步的資料（位置已經外推，水平）
 struct Other
@@ -83,8 +85,12 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
   const double goal_dist = std::hypot(self.goal.x - self.position.x, self.goal.y - self.position.y);
   const double t_goal = still ? p.ttc_horizon : goal_dist / sp;
   const double horizon = p.ttc_horizon;   // 一律看滿 ttc_horizon（到目標之後自己停住，用 predictCpaStop）
+  // 鄰機的預測速度：有打算的速度（位置廣播版本 3）就用它，不用當下的速度——從懸停加速中的鄰機當下速度偏低，
+  // 用它預測太樂觀、衝突抓得太晚（2026-11-29，DepartureCrossingFromAdjacentPads）。CBF 照舊用實際速度（物理）
+  auto pv = [](const Neighbor & n) {return n.has_intent ? Vec3{n.intent.x, n.intent.y, 0.0} : n.velocity;};
   auto cpa = [&](const Other & o, double vx, double vy) {
-      return predictCpaStop(o.rx, o.ry, vx, vy, o.n->velocity.x, o.n->velocity.y, t_goal, horizon);
+      const Vec3 v = pv(*o.n);
+      return predictCpaStop(o.rx, o.ry, vx, vy, v.x, v.y, t_goal, horizon);
     };
 
   // ---------- 鄰機（外推）與要求的最近距離 ----------
@@ -136,6 +142,29 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
     auto it = encounters_.find(n.id);
     if (it != encounters_.end()) {
       Encounter & e = it->second;
+      // 狀態轉換（2026-11-29）：角色是照決定當時的停住／在動定的。之後任一方真的停下或出發（持續 kStateSwitchSec），
+      // 舊的決定就不對了——照現在的狀態重新決定（兩台都停住：不建立讓路關係，解除）。
+      // 起因：yard demo 兩台都在動時交會（比機號：uav3 讓），之後都停下、隔 2.3 m 懸停（< yield_exit，鎖一直沒解除），
+      // uav1 出發時照舊「我直行」衝向停著的 uav3，兩台緊急退讓、最近 1.00 m（20261129_162606_demo）
+      if (self.key.stopped != e.self_stopped || n.task_hover != e.other_stopped) {
+        e.switch_pending += self.dt;
+      } else {
+        e.switch_pending = 0.0;
+      }
+      if (e.switch_pending >= kStateSwitchSec) {
+        out.events.push_back({AvoidEvent::Kind::RELEASE, n.id, e.self_yields, e.side, c.t, c.d, o.dist, 1.0});
+        if (both_stopped) {
+          encounters_.erase(it);
+          continue;
+        }
+        e.self_yields = !hasRightOfWay(self.key, {n.task_hover, n.id});
+        e.side = 0;
+        e.separating = 0;
+        e.self_stopped = self.key.stopped;
+        e.other_stopped = n.task_hover;
+        e.switch_pending = 0.0;
+        out.events.push_back({AvoidEvent::Kind::START, n.id, e.self_yields, 0, c.t, c.d, o.dist, 1.0});
+      }
       if (c.approaching) {
         e.separating = 0;
       } else if (e.last_distance >= 0.0 && o.dist > e.last_distance) {
@@ -152,6 +181,8 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
     } else if (conflict) {
       Encounter e;
       e.self_yields = !hasRightOfWay(self.key, {n.task_hover, n.id});
+      e.self_stopped = self.key.stopped;
+      e.other_stopped = n.task_hover;
       e.last_distance = o.dist;
       e.t_cpa = c.t;
       e.d_cpa = c.d;
@@ -173,11 +204,21 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
   }
 
   // ---------- AvoidancePlanner（VO）：只有讓的那台 ----------
-  // 候選速度 (cx, cy) 的餘裕：對每台鄰機，預測最近距離 − 要求的距離（required）；取最小
+  // 候選速度 (cx, cy) 的餘裕：對每台鄰機，預測最近距離 − 要求的距離（required）；取最小。
+  // 自己換到候選速度要時間（加速度上限 accel_max）：這段期間的平均速度是（現在 + 候選）/ 2，比「馬上就是候選速度」
+  // 少走（現在 − 候選）× T / 2 的差——當成自己的起點往那邊挪（2026-11-29：剛從懸停起步的讓路那台，假設馬上能飛
+  // 候選速度時錯開得比預測少，DepartureCrossingFromAdjacentPads 晚 0.6 s 出發時最近 1.79 m）
+  const double vnx = self.v_ref.x, vny = self.v_ref.y;
   auto margin = [&](double cx, double cy) {
+      const double dvx = vnx - cx, dvy = vny - cy;
+      const double t_acc = std::min(std::hypot(dvx, dvy) / std::max(p.accel_max, 1e-3), horizon);
+      const double lx = dvx * t_acc / 2.0, ly = dvy * t_acc / 2.0;
       double m = std::numeric_limits<double>::infinity();
       for (const Other & o : others) {
-        const Cpa c = cpa(o, cx, cy);
+        Other lagged = o;
+        lagged.rx += lx;
+        lagged.ry += ly;
+        const Cpa c = cpa(lagged, cx, cy);
         m = std::min(m, c.d - required(c, o, o.yields));
       }
       return m;
@@ -211,7 +252,7 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
       double escape = kStillYieldFrac * p.max_speed;
       for (const Other & o : others) {
         if (o.yields) {
-          escape = std::max(escape, std::hypot(o.n->velocity.x, o.n->velocity.y));
+          escape = std::max(escape, std::hypot(pv(*o.n).x, pv(*o.n).y));
         }
       }
       escape = std::min(p.max_speed, escape);
@@ -290,7 +331,7 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
         if (!o.yields) {
           continue;
         }
-        const Cpa c = predictCpa(o.rx, o.ry, -o.n->velocity.x, -o.n->velocity.y, horizon);
+        const Cpa c = predictCpa(o.rx, o.ry, -pv(*o.n).x, -pv(*o.n).y, horizon);
         if (c.d < worst) {
           worst = c.d;
           const double len = c.d > 1e-3 ? c.d : std::max(o.dist, 1e-3);
@@ -325,6 +366,8 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
       }
     }
   }
+
+  out.intent = {ux, uy, 0.0};   // 打算的速度（給位置廣播）：VO 的結果，CBF、加速度限制之前
 
   // ---------- CBF：只對需要的鄰機加約束 ----------
   // 讓的對象：VO 找不到安全速度、繞完預測還不夠遠、距離 < guard_radius → ρ = 1（全額負責）
@@ -374,6 +417,29 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
       }
       return len > 1e-9;
     };
+  // 緊急閃避的條件（2026-11-29）：已經進到 safe_radius 內，或 CBF 無解「而且」照現在的實際速度預測快撞上——
+  // 還在靠近、最近接觸時間短（≤ 反應延遲 + 沿連線的接近速度剎停的時間 + kEmergencyLead）、最近距離會低於 safe_radius。
+  // CBF 只是暫時找不到完全可行的加速度（距離還遠、只差一點）時，用投影的結果照常 VO 側移、減速，不用最大加速度
+  // （原本一無解就緊急：yard demo 相距 14.7 m、只差 0.06 m/s² 就緊急退讓，影片裡抽一下；test_avoidance 的
+  // NoEmergencyWhileFarApart 相距 7.95 m）
+  auto imminent = [&]() {
+      for (const Other & o : others) {
+        const double vx = self.velocity.x - o.n->velocity.x, vy = self.velocity.y - o.n->velocity.y;
+        const Cpa c = predictCpa(o.rx, o.ry, vx, vy, horizon);
+        const double closing = -(o.rx * vx + o.ry * vy) / std::max(o.dist, 1e-3);   // 沿連線的實際接近速度
+        if (o.dist <= p.safe_radius + p.response_delay * std::max(0.0, closing)) {
+          return true;   // 已經在 CBF 的安全距離（含反應延遲）內：CBF 不算這台的約束，照舊緊急
+        }
+        if (!c.approaching) {
+          continue;
+        }
+        const double t_lim = p.response_delay + closing / std::max(p.accel_max, 1e-3) + kEmergencyLead;
+        if (c.t <= t_lim && c.d < p.safe_radius) {
+          return true;
+        }
+      }
+      return false;
+    };
   const double vz = std::clamp(u_nom.z, -p.max_vertical_speed, p.max_vertical_speed);
   bool emergency = false;
   double worst = 0.0;
@@ -393,7 +459,7 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
     }
     const Cbf2Result f = cbf2Filter(self.position, self.velocity, {arx, ary, 0.0}, pairs, p);
     worst = f.worst;
-    emergency = nearest < p.safe_radius || !f.feasible;
+    emergency = nearest < p.safe_radius || (!f.feasible && imminent());
     double ax = f.accel.x, ay = f.accel.y;
     if (emergency) {
       // 不用投影的結果：最大加速度、對所有鄰機的約束違反最少的方向（不是只看最近那台：最近的是停著的鄰機時，
@@ -424,7 +490,7 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
     }
     const CbfFilterResult f = cbfFilter(self.position, {ux, uy, u_nom.z}, pairs, p);
     worst = f.worst;
-    emergency = nearest < p.safe_radius || !f.feasible;
+    emergency = nearest < p.safe_radius || (!f.feasible && imminent());
     if (emergency) {
       double ex = 0.0, ey = 0.0, closing = 0.0;
       for (const Other & o : others) {

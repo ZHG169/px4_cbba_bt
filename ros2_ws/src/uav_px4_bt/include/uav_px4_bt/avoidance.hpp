@@ -106,6 +106,7 @@ struct AvoidEvent
 struct AvoidOutput
 {
   Vec3 velocity;
+  Vec3 intent;                      // 打算的水平速度（VO 之後、CBF 與加速度限制之前）：放進位置廣播給鄰機預測（2026-11-29）
   double min_distance{-1.0};        // 離最近鄰機的距離（3D；沒有鄰機 −1），log 用
   int active_neighbors{0};          // 正在交會（有衝突）或有 CBF 約束的鄰機數；> 0 時運動平滑層不直接位置保持
   bool emergency{false};
@@ -125,6 +126,11 @@ public:
     int separating{0};              // 已經通過、距離連續變大的週期數
     double t_cpa{0.0};
     double d_cpa{0.0};
+    // 決定角色時雙方的停住狀態（2026-11-29）：任一方改變（到點停下、出發）持續 kStateSwitchSec 就照現在的狀態重新決定；
+    // 沒變時照舊鎖住（交會中途不換人）
+    bool self_stopped{false};
+    bool other_stopped{false};
+    double switch_pending{0.0};     // 狀態和決定時不同，已經持續多久（s）
   };
   const std::map<std::uint16_t, Encounter> & encounters() const {return encounters_;}
 

@@ -59,6 +59,7 @@ public:
 
   std::uint16_t agentId() const override {return agent_id_;}
   void setTaskHover(bool hover) override {task_hover_ = hover;}
+  void setIntentVelocity(const Vec3 & velocity) override {intent_ = velocity;}
   double altitude() const {return altitude_;}
   const std::string & ns() const {return ns_;}
   const std::string & fmu() const {return fmu_;}
@@ -149,6 +150,7 @@ private:
   bool offboard_{true};
   ExecStatus exec_;
   bool task_hover_{false};           // 位置廣播的 task_hover（UavContext::moveTo 每個週期設）
+  Vec3 intent_;                      // 位置廣播的打算速度（UavContext::moveTo 每個週期設）
 };
 
 }  // namespace uav_px4_bt
