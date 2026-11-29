@@ -11,6 +11,10 @@
   Gazebo                 橘色方塊（和 fake_dog.py 同一個），每 0.1 s set_pose
 
 只驗證流程與 BT（中斷、回報、平板接管、急停）；Nav2 的規劃、繞障礙、走路的時間不在這裡（見 docs/nav2_integration_plan.md）。
+
+--nav2（2026-11-29，B 模式，docs/dog_nav2_b_mode.md）：導航交給真的 Nav2（docker/dog/nav2_dog.launch.py，同一個 sim 容器），
+這裡只當身體——不提供 NavigateToPose，改訂 /<ns>/cmd_vel（Twist，base 座標：vx、vy、wz）積分成位置（速度上限 --speed、
+0.5 s 沒有指令就停），發 /<ns>/odom 與 TF map → <ns>/odom（恆等，沒有定位誤差）→ <ns>/base_link；雲台照舊是假的
 用法：python3 fake_nav_body.py --world demo_site --ns v60 --start -4 0 [--speed 1.5] [--ptz-sec 5]
 要 source ros2_ws/install 和 dog_ws/install（task_manager_interfaces 的 PtzInspect，docker/scripts/dog_bt.sh build 產生）。
 """
@@ -20,10 +24,12 @@ import threading
 import time
 
 import rclpy
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, Twist
+from nav_msgs.msg import Odometry
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from task_manager_interfaces.action import PtzInspect
@@ -65,20 +71,42 @@ class FakeNavBody(Node):
         self.frame = f"{args.ns}/base_link"
         cb = ReentrantCallbackGroup()
         ns = "/" + args.ns
-        self.nav = ActionServer(self, NavigateToPose, ns + "/navigate_to_pose", execute_callback=self.nav_execute,
-                                goal_callback=lambda _: GoalResponse.ACCEPT,
-                                cancel_callback=self.on_cancel, callback_group=cb)
+        self.odom_frame = f"{args.ns}/odom"
+        self.cmd = (0.0, 0.0, 0.0)   # --nav2：最後一個 cmd_vel（base 座標 vx、vy、wz）
+        self.cmd_t = 0.0
+        if args.nav2:
+            self.create_subscription(Twist, ns + "/cmd_vel", self.on_cmd, 10)
+            self.odom_pub = self.create_publisher(Odometry, ns + "/odom", 10)
+        else:
+            self.nav = ActionServer(self, NavigateToPose, ns + "/navigate_to_pose", execute_callback=self.nav_execute,
+                                    goal_callback=lambda _: GoalResponse.ACCEPT,
+                                    cancel_callback=self.on_cancel, callback_group=cb)
         self.ptz = ActionServer(self, PtzInspect, ns + "/ptz_inspect", execute_callback=self.ptz_execute,
                                 goal_callback=lambda _: GoalResponse.ACCEPT,
                                 cancel_callback=self.on_cancel, callback_group=cb)
         self.tf_pub = self.create_publisher(TFMessage, "/tf", 100)
-        self.create_timer(0.1, self.step)
-        self.create_timer(0.05, self.publish_tf)
+        # 發 TF 自己一個 callback group（2026-11-29）：和 step 同一組時，step 等 Gazebo 的 set_pose，TF 跟著停，
+        # Nav2 報「Transform data too old」、v60_1 的巡檢點全部 NAV_FAILED(102)（20261129_153000_demo）
+        self.create_timer(0.1, self.step, callback_group=MutuallyExclusiveCallbackGroup())
+        self.create_timer(0.05, self.publish_tf, callback_group=MutuallyExclusiveCallbackGroup())
+        if args.nav2:   # map → <ns>/odom 恆等、不會變 → /tf_static 發一次（不會變舊）
+            self.tf_static_pub = self.create_publisher(
+                TFMessage, "/tf_static", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            m = TransformStamped()
+            m.header.stamp = self.get_clock().now().to_msg()
+            m.header.frame_id = "map"
+            m.child_frame_id = self.odom_frame
+            m.transform.rotation.w = 1.0
+            self.tf_static_pub.publish(TFMessage(transforms=[m]))
+        # Gazebo 的方塊：自己的執行緒、5 Hz（set_pose 是同步呼叫，Gazebo 忙時會等；不要卡住積分與 TF）
+        self.model_dirty = threading.Event()
+        threading.Thread(target=self.model_loop, daemon=True).start()
         self.gz = None
         if GzNode is not None and args.world:
             self.gz = GzNode()
             self.spawn()
-        self.get_logger().info(f"狗的身體（方塊）：{ns}/navigate_to_pose、{ns}/ptz_inspect、TF map → {self.frame}，"
+        self.get_logger().info(f"狗的身體（方塊）：" + (f"{ns}/cmd_vel（Nav2 開車）、{ns}/odom" if args.nav2 else
+                                                     f"{ns}/navigate_to_pose") + f"、{ns}/ptz_inspect、TF map → {self.frame}，"
                                f"起點 ({self.x:.1f}, {self.y:.1f})，{args.speed:.1f} m/s，雲台 {args.ptz_sec:.0f} s" +
                                ("" if self.gz else "（沒有 Gazebo 替身）"))
 
@@ -100,11 +128,45 @@ class FakeNavBody(Node):
         req.name = self.args.model
         req.position.x, req.position.y, req.position.z = self.x, self.y, 0.25
         req.orientation.z, req.orientation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
-        self.gz.request(f"/world/{self.args.world}/set_pose", req, Pose, Boolean, 200)
+        self.model_req = req
+        self.model_dirty.set()
+
+    def model_loop(self):
+        """把最新的位置送給 Gazebo（5 Hz，只送最新的一筆）"""
+        while rclpy.ok():
+            if self.model_dirty.wait(1.0):
+                self.model_dirty.clear()
+                self.gz.request(f"/world/{self.args.world}/set_pose", self.model_req, Pose, Boolean, 200)
+            time.sleep(0.2)
 
     # ---------------------------------------------------------- 身體
+    def on_cmd(self, msg):
+        with self.lock:
+            self.cmd = (msg.linear.x, msg.linear.y, msg.angular.z)
+            self.cmd_t = time.time()
+
     def step(self):
         dt = 0.1
+        if self.args.nav2:   # Nav2 開車：積分 cmd_vel（base 座標），超過 --speed 等比例縮小；0.5 s 沒指令就停
+            with self.lock:
+                vx, vy, wz = self.cmd if time.time() - self.cmd_t < 0.5 else (0.0, 0.0, 0.0)
+                v = math.hypot(vx, vy)
+                if v > self.args.speed:
+                    vx, vy = vx * self.args.speed / v, vy * self.args.speed / v
+                c, sn = math.cos(self.yaw), math.sin(self.yaw)
+                self.x += (vx * c - vy * sn) * dt
+                self.y += (vx * sn + vy * c) * dt
+                self.yaw = math.atan2(math.sin(self.yaw + wz * dt), math.cos(self.yaw + wz * dt))
+                odom = Odometry()
+                odom.header.stamp = self.get_clock().now().to_msg()
+                odom.header.frame_id = self.odom_frame
+                odom.child_frame_id = self.frame
+                odom.pose.pose.position.x, odom.pose.pose.position.y = self.x, self.y
+                odom.pose.pose.orientation.z, odom.pose.pose.orientation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
+                odom.twist.twist.linear.x, odom.twist.twist.linear.y, odom.twist.twist.angular.z = vx, vy, wz
+            self.odom_pub.publish(odom)
+            self.move_model()
+            return
         with self.lock:
             if self.target is not None:
                 tx, ty, tyaw = self.target
@@ -124,14 +186,15 @@ class FakeNavBody(Node):
         self.move_model()
 
     def publish_tf(self):
+        stamp = self.get_clock().now().to_msg()
         t = TransformStamped()
-        t.header.stamp = self.get_clock().now().to_msg()
-        t.header.frame_id = "map"
+        t.header.stamp = stamp
+        t.header.frame_id = self.odom_frame if self.args.nav2 else "map"
         t.child_frame_id = self.frame
         with self.lock:
             t.transform.translation.x, t.transform.translation.y = self.x, self.y
             t.transform.rotation.z, t.transform.rotation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
-        self.tf_pub.publish(TFMessage(transforms=[t]))
+        self.tf_pub.publish(TFMessage(transforms=[t]))   # --nav2 的 map → <ns>/odom 在 /tf_static（建構時發一次）
 
     # ---------------------------------------------------------- action
     def on_cancel(self, _goal):
@@ -207,6 +270,7 @@ def main():
     ap.add_argument("--ptz-sec", type=float, default=5.0, help="雲台檢查（到點後的處置）要幾秒")
     ap.add_argument("--world", default="", help="Gazebo 世界名稱（空的 = 不放替身）")
     ap.add_argument("--model", default="v60_standin")
+    ap.add_argument("--nav2", action="store_true", help="B 模式：導航交給真的 Nav2，這裡只積分 cmd_vel（2026-11-29）")
     args, ros_args = ap.parse_known_args()
     rclpy.init(args=ros_args)
     node = FakeNavBody(args)

@@ -57,3 +57,13 @@ RUN apt-get update \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ros-jazzy-nav2-msgs \
  && rm -rf /var/lib/apt/lists/*
+
+# 真的 Nav2（2026-11-29，B 模式：docker/dog/nav2_dog.launch.py＋fake_nav_body.py --nav2，docs/dog_nav2_b_mode.md）：
+# 只裝要用的節點（地圖、禁區遮罩、規劃、RPP 控制、恢復動作、bt_navigator），不裝 navigation2 全套（rviz 等）
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ros-jazzy-nav2-map-server ros-jazzy-nav2-planner ros-jazzy-nav2-navfn-planner \
+      ros-jazzy-nav2-controller ros-jazzy-nav2-regulated-pure-pursuit-controller \
+      ros-jazzy-nav2-behaviors ros-jazzy-nav2-bt-navigator ros-jazzy-nav2-lifecycle-manager \
+      ros-jazzy-nav2-costmap-2d \
+ && rm -rf /var/lib/apt/lists/*

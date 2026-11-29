@@ -44,7 +44,9 @@ VALUE="${VALUE:-80}"
 DURATION="${DURATION:-10}"
 DEADLINE="${DEADLINE:-300}"
 SEQ_FILE="/tmp/cbba_scenario_seq_uav${CREATOR}"
-export GZ_CONFIG_PATH="/usr/share/gz${GZ_CONFIG_PATH:+:${GZ_CONFIG_PATH}}"
+# 用系統的 Gazebo（2026-11-29：ROS 內附的 gz 函式庫版本不同時 gz service 會壞，見 gz_system_env.sh）
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/gz_system_env.sh"
 
 usage() { sed -n '4,32p' "$0" | sed -E 's/^# ?//'; exit 1; }
 

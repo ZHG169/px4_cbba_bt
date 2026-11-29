@@ -35,9 +35,10 @@ NS="uav${N}"
 BIN="${PX4_DIR}/build/px4_sitl_default/bin"
 AIRFRAME_DIR="${PX4_DIR}/ROMFS/px4fmu_common/init.d-posix/airframes"
 
-# source ROS 之後，GZ_CONFIG_PATH 只指向 ROS 內建的 gz 工具（只有 topic/service…），
-# 找不到 PX4 安裝的 Gazebo（gz sim）。把系統的 /usr/share/gz 放到最前面。
-export GZ_CONFIG_PATH="/usr/share/gz${GZ_CONFIG_PATH:+:${GZ_CONFIG_PATH}}"
+# source ROS 之後，GZ_CONFIG_PATH 只指向 ROS 內建的 gz 工具，而且 ROS 內附的 gz 函式庫版本可以和系統不同
+# （2026-11-29：gz service 壞掉、PX4 等不到世界）→ 用系統的 Gazebo（gz_system_env.sh）
+# shellcheck disable=SC1091
+. "$(dirname "${BASH_SOURCE[0]}")/gz_system_env.sh"
 
 # 專案的模型（AprilTag、低解析度的 mono_cam）放在最前面：PX4 的 gz_env.sh 只會往後加自己的路徑，
 # 同名的模型（mono_cam）用專案的版本
@@ -129,10 +130,24 @@ if [ -n "${CBBA_WORLD:-}" ] && ! pgrep -f "gz[ ]sim" >/dev/null 2>&1; then
         sed "s|@CAMERA_POSE@|${CAMERA_POSE}|" "${CBBA_GZ_DIR}/gui/cbba_gui.config" > "${GUI_CONFIG}"
         gz sim -g --gui-config "${GUI_CONFIG}" > /tmp/gz_gui.log 2>&1 &
     fi
-    for _ in $(seq 1 60); do
-        gz topic -l 2>/dev/null | grep -q "^/world/${CBBA_WORLD}/clock" && break
+    # 等世界真的好了才開 PX4：用 PX4 自己檢查的同一個 service（scene/info；PX4 只等 30 s）。
+    # 2026-11-29：sim 映像重建後第一次開，60 s 內沒好、這裡又照樣往下走 → 三台 PX4 都「Timed out waiting for Gazebo world」。
+    # 改成最多等 GZ_WAIT（180 s），沒好就停下來，不讓 PX4 白等
+    GZ_READY=""
+    for i in $(seq 1 "${GZ_WAIT:-180}"); do
+        if gz service -i --service "/world/${CBBA_WORLD}/scene/info" 2>&1 | grep -q "Service providers"; then
+            GZ_READY=1
+            [ "${i}" -gt 20 ] && echo "[px4_sitl] Gazebo 世界 ${i} s 才好"
+            break
+        fi
+        [ $((i % 30)) -eq 0 ] && echo "[px4_sitl] 還在等 Gazebo 世界 ${CBBA_WORLD}（${i} s）…"
         sleep 1
     done
+    if [ -z "${GZ_READY}" ]; then
+        echo "[px4_sitl] Gazebo 世界 ${CBBA_WORLD} ${GZ_WAIT:-180} s 內沒好，不開 PX4。/tmp/gz_server.log 最後幾行："
+        grep -v "^$" /tmp/gz_server.log | tail -5 | sed 's/^/[px4_sitl]   /'
+        exit 1
+    fi
     GZ_ENV=()            # 世界已經在跑：PX4 走「gazebo already running world」，自己生成機體
     GZ_MSG="加入場景 ${CBBA_WORLD}"
 fi
