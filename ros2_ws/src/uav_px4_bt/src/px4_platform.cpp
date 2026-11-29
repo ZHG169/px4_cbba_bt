@@ -229,6 +229,14 @@ VehicleState Px4Platform::vehicle() const
 
 std::vector<Neighbor> Px4Platform::neighbors() const {return table_->neighbors(steadyNow(), neighbor_timeout_);}
 
+void Px4Platform::setPatrolGoal(std::uint16_t point, double hold)
+{
+  patrol_goal_ = point;
+  patrol_until_ = point != 0 ? steadyNow() + hold : 0.0;
+}
+
+std::vector<PatrolReservation> Px4Platform::patrolReservations() const {return table_->reservations(steadyNow());}
+
 std::vector<FireObservation> Px4Platform::fireObservations() const
 {
   std::vector<FireObservation> out;
@@ -355,6 +363,11 @@ void Px4Platform::sendBeacon()
   b.task_hover = task_hover_ || !v.offboard;
   b.position = v.position;
   b.velocity = v.velocity;
+  const double hold = patrol_until_ - steadyNow();
+  if (patrol_goal_ != 0 && hold > 0.0) {
+    b.patrol_goal = patrol_goal_;
+    b.patrol_hold = hold;
+  }
   link_->send(encodeBeacon(b));
 }
 

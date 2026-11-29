@@ -4,9 +4,12 @@
 //   - AGENT_STATE 每 0.5 s 一次、沒有速度，5 m/s 時位置差到 2.5 m，不夠避碰用
 //   - 避碰只需要「直接聽得到」的鄰機（會撞到的一定很近），所以不轉送、不去重複、不確認
 //
-// 格式（大端序，42 B）：
+// 格式（大端序，版本 2：46 B；版本 1：42 B，沒有最後兩欄）：
 //   magic 0x4346（'CF'）2 | version 1 | sender_id 2 | session_id 8 | sequence 4 | flags 1 |
-//   x、y、z 4×3 | vx、vy、vz 4×3（map ENU，float32）
+//   x、y、z 4×3 | vx、vy、vz 4×3（map ENU，float32）|
+//   patrol_goal 2 | patrol_hold 2（版本 2，2026-11-27：巡邏點預約）
+//   patrol_goal：正在前往或停留的例行巡邏點（patrolPointId(點名)，0 = 沒有）；patrol_hold：預約還剩幾秒（0.1 s 為單位）。
+//   用剩下的時間、不用絕對時刻（各機不用對時）；收端用收到的時間 + 剩下的時間當到期。收端照樣接受版本 1（沒有預約）
 //   flags bit 0 在空中（armed 且沒有 landed）、bit 1 位置有效、bit 2 執行任務中（前往或停留；待命的會讓路）、
 //         bit 3 停住（2026-11-07 起：沒有移動意圖——已到目標，或 BT 沒在控制；避碰時移動中的讓它。
 //         2026-10-24～11-06 是「任務中懸停」：執行中而且到了任務點；欄位名稱 task_hover 沿用）。
@@ -19,6 +22,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "uav_px4_bt/cbf.hpp"
@@ -27,8 +31,20 @@ namespace uav_px4_bt
 {
 
 constexpr std::uint16_t kBeaconMagic = 0x4346;
-constexpr std::uint8_t kBeaconVersion = 1;
-constexpr std::size_t kBeaconSize = 42;
+constexpr std::uint8_t kBeaconVersion = 2;
+constexpr std::size_t kBeaconSize = 46;
+constexpr std::size_t kBeaconSizeV1 = 42;
+
+// 例行巡邏點的編號（點名的 FNV-1a 16 位元；0 保留給「沒有」）：各台的路線檔用同樣的點名就對得上
+inline std::uint16_t patrolPointId(const std::string & name)
+{
+  std::uint32_t h = 2166136261u;
+  for (const unsigned char c : name) {
+    h = (h ^ c) * 16777619u;
+  }
+  const auto id = static_cast<std::uint16_t>((h >> 16) ^ (h & 0xFFFF));
+  return id == 0 ? 1 : id;
+}
 
 struct Beacon
 {
@@ -41,10 +57,20 @@ struct Beacon
   bool task_hover{false};
   Vec3 position;
   Vec3 velocity;
+  std::uint16_t patrol_goal{0};   // 0 = 沒有預約
+  double patrol_hold{0.0};        // 預約還剩幾秒
+};
+
+// 別台的巡邏點預約（還沒到期的）
+struct PatrolReservation
+{
+  std::uint16_t agent{0};
+  std::uint16_t point{0};
+  double remain{0.0};
 };
 
 std::vector<std::uint8_t> encodeBeacon(const Beacon & b);
-// 長度、magic、version 不對，或 sender = 0 時回傳空
+// 長度、magic、version 不對（版本 2 是 46 B、版本 1 是 42 B），或 sender = 0 時回傳空
 std::optional<Beacon> decodeBeacon(const std::uint8_t * data, std::size_t size);
 
 // 每台鄰機最新的一筆
@@ -58,6 +84,8 @@ public:
   bool receive(const std::uint8_t * data, std::size_t size, double now);
   // 在空中、位置有效、timeout 內有更新的鄰機（age = now − 收到的時間）
   std::vector<Neighbor> neighbors(double now, double timeout) const;
+  // 還沒到期的巡邏點預約（到期 = 收到的時間 + patrol_hold；地面上的也算：剛降落的那台可能馬上起飛回去）
+  std::vector<PatrolReservation> reservations(double now) const;
 
 private:
   struct Entry

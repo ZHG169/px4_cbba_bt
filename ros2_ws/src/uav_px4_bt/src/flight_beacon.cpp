@@ -1,5 +1,7 @@
 #include "uav_px4_bt/flight_beacon.hpp"
 
+#include <algorithm>
+
 #include "cbba_core/wire_io.hpp"
 
 namespace uav_px4_bt
@@ -23,16 +25,22 @@ std::vector<std::uint8_t> encodeBeacon(const Beacon & b)
   for (double v : {b.position.x, b.position.y, b.position.z, b.velocity.x, b.velocity.y, b.velocity.z}) {
     w.f32(static_cast<float>(v));
   }
+  w.u16(b.patrol_goal);
+  w.u16(static_cast<std::uint16_t>(std::clamp(b.patrol_hold * 10.0 + 0.5, 0.0, 65535.0)));
   return out;
 }
 
 std::optional<Beacon> decodeBeacon(const std::uint8_t * data, std::size_t size)
 {
-  if (size != kBeaconSize) {
+  if (size != kBeaconSize && size != kBeaconSizeV1) {
     return std::nullopt;
   }
   ByteReader r(data, size);
-  if (r.u16() != kBeaconMagic || r.u8() != kBeaconVersion) {
+  const std::uint16_t magic = r.u16();
+  const std::uint8_t version = r.u8();
+  if (magic != kBeaconMagic || (version == kBeaconVersion) != (size == kBeaconSize) ||
+    (version != kBeaconVersion && version != 1))
+  {
     return std::nullopt;
   }
   Beacon b;
@@ -50,6 +58,10 @@ std::optional<Beacon> decodeBeacon(const std::uint8_t * data, std::size_t size)
   b.velocity.x = r.f32();
   b.velocity.y = r.f32();
   b.velocity.z = r.f32();
+  if (version == kBeaconVersion) {
+    b.patrol_goal = r.u16();
+    b.patrol_hold = r.u16() / 10.0;
+  }
   if (!r.ok() || b.sender == 0) {
     return std::nullopt;
   }
@@ -81,6 +93,18 @@ std::vector<Neighbor> NeighborTable::neighbors(double now, double timeout) const
       continue;
     }
     out.push_back(Neighbor{id, e.beacon.position, e.beacon.velocity, age, e.beacon.busy, e.beacon.task_hover});
+  }
+  return out;
+}
+
+std::vector<PatrolReservation> NeighborTable::reservations(double now) const
+{
+  std::vector<PatrolReservation> out;
+  for (const auto & [id, e] : table_) {
+    const double remain = e.received + e.beacon.patrol_hold - now;
+    if (e.beacon.patrol_goal != 0 && remain > 0.0) {
+      out.push_back(PatrolReservation{id, e.beacon.patrol_goal, remain});
+    }
   }
   return out;
 }

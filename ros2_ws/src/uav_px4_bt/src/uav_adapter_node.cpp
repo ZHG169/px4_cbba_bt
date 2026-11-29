@@ -4,7 +4,11 @@
 // UavContext，和正式 BT 同一套）。對外只提供一個標準 Action：
 //   /<ns>/execute_step（swarm_interfaces/ExecuteStep）  BT 的 ExecuteSteps 依序呼叫；同時只執行一個 goal，新的 goal 取代舊的
 //                                                     （舊的結果 CANCELED、detail「被新的 goal 取代」）；可以取消
-//   /<ns>/detection（swarm_interfaces/Detection）      飛行途中、待命時看到的火（apriltag_fire），cbba_node 轉給閘道
+//   /<ns>/detection（swarm_interfaces/Detection）      飛行途中、待命時看到的火（apriltag_fire，看得到就每 detection_period
+//                                                     送一次，track_id 0：靠位置關聯），cbba_node 轉給閘道
+//   /<ns>/patrol_goal（std_msgs/String，JSON，BT → 這裡）巡邏點預約（2026-11-27）：{"point": 點名, "hold_s": 秒}，point 空 = 取消；
+//                                                     放進位置廣播（flight_beacon 版本 2）讓別台知道
+//   /<ns>/patrol_reservations（std_msgs/String，JSON）  別台還沒到期的預約 [{"agent", "point_id", "remain_s"}]，每 0.5 s
 //   /<ns>/platform_state（std_msgs/String，JSON）       平台狀態（2026-11-26，第二步）：BT 沒有 goal 時也要知道能不能出價
 //                                                     （LANDED、AIRBORNE → AUTO；EMERGENCY → MANUAL）、手上的任務要不要交還。
 //                                                     {"state", "failure_code", "detail", "phase", "busy"}；變化時立刻、
@@ -12,24 +16,34 @@
 // 和 uav_task_manager_node（舊的正式 BT）**不能同時跑**：兩個都會送 PX4 的 setpoint。
 // location_json 只收座標（{"x", "y"[, "z"]} 或 {"frame": "map", ...}）：閘道的展開器已經把觀察點、設備、區域換成座標；
 // return_to_dock 的 {"dock": id} 收下不用（回第一次起飛的位置）。
+// patrol（2026-11-27）：params.waypoints（[[x, y], …] 或 [{x, y}, …]）或 params.area（zones_file 裡區域的頂點，同假 adapter）；
+// track：object "agent:<機號>" 跟一台鄰機（/<ns>/agent_presence，本機 cbba_node 要開 publish_agent_presence），
+// 其他 object 跟 location（目標最後出現的位置）
 //
 // 參數：Px4Platform 的（agent_id、px4_ns、ns、altitude、spawn_enu…）、CBF／運動平滑（Px4Platform::declareConfig）、
 //   tick_period_ms（50）、min_battery（20）、return_home_delay（2；待命這麼久飛回起降點上空，負值 = 原地）、
 //   takeoff_on_start（true：開機就起飛到巡檢高度，和舊 BT 一樣；false：停在地上，第一個要飛的步驟才起飛）、
 //   inspect_duration（5）、wait_duration（5）、timeout_margin（30）、fire_tag（101；0 = 不看火）、feedback_period（0.5 s）、
-//   platform_state_period（1 s）
+//   zones_file（patrol 的 area 用；預設環境變數 CBBA_SITE_DIR/zones.geojson）、track_lost_s（5）、
+//   platform_state_period（1 s）、detection_period（0.5 s：看得到的火多久再送一次 Detection）
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
-#include <swarm_interfaces/action/execute_step.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <swarm_interfaces/action/execute_step.hpp>
+#include <swarm_interfaces/msg/agent_presences.hpp>
 #include <swarm_interfaces/msg/detection.hpp>
 #include <yaml-cpp/yaml.h>
 
@@ -66,6 +80,10 @@ public:
     sc.wait_duration = declare_parameter<double>("wait_duration", sc.wait_duration);
     sc.timeout_margin = declare_parameter<double>("timeout_margin", sc.timeout_margin);
     sc.fire_tag = static_cast<unsigned>(declare_parameter<int>("fire_tag", static_cast<int>(sc.fire_tag)));
+    sc.detection_period = declare_parameter<double>("detection_period", sc.detection_period);
+    sc.track_lost_s = declare_parameter<double>("track_lost_s", sc.track_lost_s);
+    const char * site = std::getenv("CBBA_SITE_DIR");
+    loadZones(declare_parameter<std::string>("zones_file", site && *site ? std::string(site) + "/zones.geojson" : ""));
     const UavContextConfig cfg = Px4Platform::declareConfig(*this);
     sc.fire_dedup_radius = cfg.fire_dedup_radius;
     platform_ = std::make_unique<Px4Platform>(*this);
@@ -73,11 +91,28 @@ public:
     flight_ = std::make_unique<UavFlight>(*ctx_, platform_->altitude(), min_battery, return_home_delay);
     flight_->setStayLanded(!takeoff_on_start);
     executor_ = std::make_unique<UavStepExecutor>(*ctx_, *flight_, sc);
+    executor_->setTargetProvider([this](std::uint16_t id) -> std::optional<Vec3> {
+        const auto it = presence_.find(id);
+        if (it == presence_.end() || now().seconds() - it->second.second > 2.0) {
+          return std::nullopt;
+        }
+        return it->second.first;
+      });
 
     const std::string ns = "/" + platform_->ns();
     detection_pub_ = create_publisher<swarm_interfaces::msg::Detection>(ns + "/detection", rclcpp::QoS(50).reliable());
     state_pub_ = create_publisher<std_msgs::msg::String>(ns + "/platform_state",
       rclcpp::QoS(1).reliable().transient_local());
+    presence_sub_ = create_subscription<swarm_interfaces::msg::AgentPresences>(ns + "/agent_presence",
+      rclcpp::QoS(5).reliable(), [this](swarm_interfaces::msg::AgentPresences::SharedPtr m) {
+        const double t = now().seconds();
+        for (const auto & a : m->agents) {
+          presence_[a.agent_id] = {Vec3{a.position.x, a.position.y, a.position.z}, t - a.age_s};
+        }
+      });
+    reservations_pub_ = create_publisher<std_msgs::msg::String>(ns + "/patrol_reservations", rclcpp::QoS(1).reliable());
+    patrol_goal_sub_ = create_subscription<std_msgs::msg::String>(ns + "/patrol_goal", rclcpp::QoS(10).reliable(),
+      [this](std_msgs::msg::String::SharedPtr m) {onPatrolGoal(m->data);});
     server_ = rclcpp_action::create_server<ExecuteStep>(this, ns + "/execute_step",
         [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const ExecuteStep::Goal>) {
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -91,6 +126,29 @@ public:
   }
 
 private:
+  // zones.geojson：區域 ID → 頂點（patrol 的 area）。讀不到只警告（用到 area 時才拒絕）
+  void loadZones(const std::string & file)
+  {
+    if (file.empty()) {
+      return;
+    }
+    try {
+      const YAML::Node doc = YAML::LoadFile(file);
+      for (const auto & f : doc["features"]) {
+        const std::string id = f["properties"]["id"].as<std::string>();
+        std::vector<Vec3> ring;
+        const YAML::Node pts = f["geometry"]["coordinates"][0];
+        for (std::size_t i = 0; i + 1 < pts.size(); ++i) {   // 最後一點和第一點相同
+          ring.push_back({pts[i][0].as<double>(), pts[i][1].as<double>(), 0.0});
+        }
+        zones_[id] = ring;
+      }
+      RCLCPP_INFO(get_logger(), "patrol 的區域：%zu 個（%s）", zones_.size(), file.c_str());
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(get_logger(), "讀不了 zones_file %s：%s（patrol 的 area 不能用）", file.c_str(), e.what());
+    }
+  }
+
   // ===== goal → StepGoal =====
   static bool parseLocation(const std::string & json, StepGoal & g, std::string & err)
   {
@@ -135,6 +193,18 @@ private:
           g.params[kv.first.as<std::string>()] = kv.second.as<std::string>();
         }
       }
+      if (const YAML::Node w = n["waypoints"]; w && w.IsSequence()) {   // patrol
+        for (const auto & p : w) {
+          if (p.IsSequence() && p.size() >= 2) {
+            g.waypoints.push_back({p[0].as<double>(), p[1].as<double>(), 0.0});
+          } else if (p.IsMap() && p["x"] && p["y"]) {
+            g.waypoints.push_back({p["x"].as<double>(), p["y"].as<double>(), 0.0});
+          } else {
+            err = "waypoints 的每一點要是 [x, y] 或 {x, y}";
+            return false;
+          }
+        }
+      }
       return true;
     } catch (const YAML::Exception & e) {
       err = std::string("params_json 讀不了：") + e.what();
@@ -154,9 +224,22 @@ private:
     if (deadline.nanoseconds() > 0) {
       g.timeout_s = std::max(0.1, (deadline - now()).seconds());
     }
+    if (g.object.rfind("agent:", 0) == 0) {   // track 跟一台鄰機
+      g.target_agent = static_cast<std::uint16_t>(std::strtoul(g.object.c_str() + 6, nullptr, 10));
+    }
     std::string err;
     std::optional<StepOutcome> rejected;
-    if (!parseLocation(goal->location_json, g, err) || !parseParams(goal->params_json, g, err)) {
+    bool ok = parseLocation(goal->location_json, g, err) && parseParams(goal->params_json, g, err);
+    if (ok && g.action == "patrol" && g.waypoints.empty() && g.params.count("area")) {
+      const auto z = zones_.find(g.params["area"]);
+      if (z == zones_.end()) {
+        ok = false;
+        err = "patrol 的 area「" + g.params["area"] + "」找不到（zones_file 沒給或沒有這個區域）";
+      } else {
+        g.waypoints = z->second;
+      }
+    }
+    if (!ok) {
       StepOutcome o;
       o.status = StepStatus::FAILED;
       o.failure_code = "E_PRECONDITION";
@@ -226,6 +309,38 @@ private:
     publishSightings();
     publishFeedback();
     publishPlatformState();
+    publishReservations();
+  }
+
+  void onPatrolGoal(const std::string & json)
+  {
+    try {
+      const YAML::Node n = YAML::Load(json);
+      const std::string point = n["point"] ? n["point"].as<std::string>() : "";
+      const double hold = n["hold_s"] ? n["hold_s"].as<double>() : 0.0;
+      platform_->setPatrolGoal(point.empty() ? 0 : patrolPointId(point), hold);
+    } catch (const YAML::Exception & e) {
+      RCLCPP_WARN(get_logger(), "patrol_goal 讀不了：%s", e.what());
+    }
+  }
+
+  void publishReservations()
+  {
+    const double t = now().seconds();
+    if (t - last_reservations_ < 0.5) {
+      return;
+    }
+    last_reservations_ = t;
+    std::string out = "[";
+    for (const PatrolReservation & r : platform_->patrolReservations()) {
+      char b[96];
+      std::snprintf(b, sizeof(b), "%s{\"agent\":%u,\"point_id\":%u,\"remain_s\":%.1f}", out.size() > 1 ? "," : "",
+        static_cast<unsigned>(r.agent), static_cast<unsigned>(r.point), r.remain);
+      out += b;
+    }
+    std_msgs::msg::String m;
+    m.data = out + "]";
+    reservations_pub_->publish(m);
   }
 
   void publishPlatformState()
@@ -291,7 +406,10 @@ private:
       d.source = platform_->ns() + "/down_cam";
       d.label = "fire";
       d.score = static_cast<float>(s.confidence);
-      d.track_id = s.tag;
+      // track_id 0（2026-11-27）：tag 101 是「火」這種標記，不是追蹤編號；用它當 track_id 時 event_manager 會把
+      // 不同位置的火（都是 101）併成同一個事件（itest demo：兩個相距 33 m 的火併成 ev_1、事件位置來回跳、改版不斷）。
+      // 靜止的火靠位置關聯（event_types 的 associate r_m）
+      d.track_id = 0;
       d.position_valid = true;
       d.position.x = s.position.x;
       d.position.y = s.position.y;
@@ -310,6 +428,12 @@ private:
   std::shared_ptr<GoalHandle> handle_;
   rclcpp::Publisher<swarm_interfaces::msg::Detection>::SharedPtr detection_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr reservations_pub_;
+  rclcpp::Subscription<swarm_interfaces::msg::AgentPresences>::SharedPtr presence_sub_;
+  std::map<std::uint16_t, std::pair<Vec3, double>> presence_;   // 鄰機 → (位置, 那則 AGENT_STATE 的時刻)
+  std::map<std::string, std::vector<Vec3>> zones_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr patrol_goal_sub_;
+  double last_reservations_{0.0};
   rclcpp::TimerBase::SharedPtr timer_;
   double feedback_period_{0.5};
   double last_feedback_{0.0};

@@ -19,6 +19,8 @@
 #
 #  能量模型對齊 PX4 的模擬電池（px4_sitl.sh 設 SIM_BAT_DRAIN）：模擬電池依時間耗電，cbba_node 用 endurance_s 換算
 #    懸停每秒 = 100 / SIM_BAT_DRAIN（%）、每公尺 = 懸停每秒 / CBBA_SPEED（2026-11-15 起換算搬進 cbba_node，這裡只傳續航）。
+#  PATROL_FILE=<yaml>：無人機的例行巡邏路線（2026-11-26；points: [[x, y], …] 或 [{name, x, y}, …]、dwell_s、altitude_m；
+#    起點依機號錯開）。沒給 = 沒任務時待命（飛回起降點上空）。
 #  CBBA_START_GATE=<檔案>：cbba_node 等這個檔案出現才啟動（其他節點照常，飛機照常起飛）；itest demo 用來讓全隊同時開始。
 #  CBBA_TAKEOFF_GATE=<檔案>：BT 等這個檔案出現才啟動（才解鎖起飛）；itest demo 用來讓全隊同時起飛。
 #  CBBA_SPEED（預設 0.5 m/s，2026-10-24 從 5 改）、CBBA_ALTITUDE（預設 5 m；yard 場景用 8 m）同時給 cbba_node 和執行者，
@@ -113,8 +115,11 @@ PIDS+=($!)
 if [ "${EXECUTOR}" = task_manager ]; then
     # 正式 BT 決定 mode（adapter 的平台狀態、人工指派、急停），bridge 照抄進 robot_state（2026-10-17）
     BRIDGE_ARGS=(-p bt_mode_topic:="/uav${UAV_ID}/bt_mode")
+    # PATROL_FILE=<yaml>：例行巡邏的路線（points、dwell_s；沒任務時照路線巡，有任務插隊、做完接著巡；2026-11-26）；
+    # 路徑裡的 {id} 換成機號（每台一條自己的路線，2026-11-28）
+    PATROL_FILE="${PATROL_FILE:+${PATROL_FILE//\{id\}/${UAV_ID}}}"
     ros2 run uav_px4_bt uav_task_manager_node --ros-args -r __node:="uav${UAV_ID}_task_manager" \
-        --params-file "${BT_PARAMS}" -p agent_id:="${UAV_ID}" 2>&1 | prefix bt &
+        --params-file "${BT_PARAMS}" -p agent_id:="${UAV_ID}" ${PATROL_FILE:+-p patrol_file:="${PATROL_FILE}"} 2>&1 | prefix bt &
     PIDS+=($!)
 fi
 ros2 run apriltag_fire_detector fire_detector_node --ros-args -r __node:="uav${UAV_ID}_fire_detector" \

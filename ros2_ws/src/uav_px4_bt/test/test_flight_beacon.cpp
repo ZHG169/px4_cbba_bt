@@ -25,7 +25,7 @@ Beacon make(std::uint16_t sender, std::uint64_t session, std::uint32_t seq, doub
 
 TEST(FlightBeacon, RoundTrip)
 {
-  // 編碼後長度固定 42 B、大端序，解回來相同
+  // 編碼後長度固定 46 B（版本 2）、大端序，解回來相同
   Beacon b = make(3, 0x0123456789ABCDEFull, 77, 12.5);
   b.busy = true;
   const auto bytes = encodeBeacon(b);
@@ -77,7 +77,10 @@ TEST(FlightBeacon, RejectsMalformed)
   bad[0] = 0x42;
   EXPECT_FALSE(decodeBeacon(bad.data(), bad.size()));
   bad = bytes;
-  bad[2] = 2;
+  bad[2] = 9;                      // 不認得的版本
+  EXPECT_FALSE(decodeBeacon(bad.data(), bad.size()));
+  bad = bytes;
+  bad[2] = 1;                      // 版本 1 卻是 46 B
   EXPECT_FALSE(decodeBeacon(bad.data(), bad.size()));
   const auto zero = encodeBeacon(make(0, 1, 1, 0));
   EXPECT_FALSE(decodeBeacon(zero.data(), zero.size()));
@@ -119,4 +122,43 @@ TEST(FlightBeacon, TableDropsStaleAndGrounded)
   }
   EXPECT_EQ(table.neighbors(0.5, 1.0).size(), 1u);
   EXPECT_TRUE(table.neighbors(1.5, 1.0).empty());
+}
+
+TEST(FlightBeacon, PatrolReservationRoundTripAndExpiry)
+{
+  // 版本 2（2026-11-27）：巡邏點預約（點的編號、還剩幾秒）；收端用收到的時間 + 剩下的時間當到期
+  Beacon b = make(2, 1, 1, 0.0);
+  b.patrol_goal = patrolPointId("G2");
+  b.patrol_hold = 4.0;
+  const auto bytes = encodeBeacon(b);
+  const auto d = decodeBeacon(bytes.data(), bytes.size());
+  ASSERT_TRUE(d);
+  EXPECT_EQ(d->patrol_goal, patrolPointId("G2"));
+  EXPECT_NEAR(d->patrol_hold, 4.0, 0.05);
+  NeighborTable t(1);
+  ASSERT_TRUE(t.receive(bytes.data(), bytes.size(), 10.0));
+  auto r = t.reservations(12.0);
+  ASSERT_EQ(r.size(), 1u);
+  EXPECT_EQ(r[0].agent, 2);
+  EXPECT_EQ(r[0].point, patrolPointId("G2"));
+  EXPECT_NEAR(r[0].remain, 2.0, 0.05);
+  EXPECT_TRUE(t.reservations(14.5).empty());   // 到期
+  // 點名不同 → 編號不同；編號不會是 0
+  EXPECT_NE(patrolPointId("G1"), patrolPointId("G2"));
+  EXPECT_NE(patrolPointId(""), 0);
+}
+
+TEST(FlightBeacon, AcceptsVersion1WithoutReservation)
+{
+  // 版本 1（42 B，沒有預約欄位）照樣收：位置、速度照用，沒有預約
+  Beacon b = make(3, 1, 1, 5.0);
+  b.patrol_goal = patrolPointId("G1");
+  b.patrol_hold = 5.0;
+  auto bytes = encodeBeacon(b);
+  bytes.resize(kBeaconSizeV1);
+  bytes[2] = 1;
+  const auto d = decodeBeacon(bytes.data(), bytes.size());
+  ASSERT_TRUE(d);
+  EXPECT_DOUBLE_EQ(d->position.x, 5.0);
+  EXPECT_EQ(d->patrol_goal, 0);
 }

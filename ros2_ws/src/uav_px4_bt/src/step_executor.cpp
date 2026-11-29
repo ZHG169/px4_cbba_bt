@@ -67,7 +67,47 @@ std::string UavStepExecutor::emergencyDetail() const
 
 bool UavStepExecutor::needsFlight() const
 {
-  return goal_.action == "go_to" || goal_.action == "inspect";
+  const std::string & a = goal_.action;
+  return a == "go_to" || a == "inspect" || a == "patrol" || a == "track";
+}
+
+void UavStepExecutor::enterWork(double now)
+{
+  const std::string & a = goal_.action;
+  if (a == "patrol") {
+    stage_ = Stage::PATROL;
+    patrol_i_ = 0;
+    patrol_loop_ = 0;
+    const VehicleState v = ctx_.platform.vehicle();
+    move_from_ = horizontal(v.position, goal_.waypoints.front());
+  } else if (a == "track") {
+    stage_ = Stage::TRACK;
+    lock_start_ = -1.0;
+    target_seen_ = now;
+    last_target_ = goal_.location;
+  } else {
+    stage_ = Stage::MOVE;
+    move_from_ = goal_.has_location ? horizontal(ctx_.platform.vehicle().position, goal_.location) : 0.0;
+  }
+  flight_.leaveHold();
+}
+
+std::optional<Vec3> UavStepExecutor::trackTarget(double now)
+{
+  if (!goal_.target_agent) {
+    return goal_.location;   // 目標最後出現的位置（閘道改版時 BT 重送這一步，位置跟著更新）
+  }
+  if (target_provider_) {
+    if (const auto p = target_provider_(*goal_.target_agent)) {
+      target_seen_ = now;
+      last_target_ = *p;
+      return p;
+    }
+  }
+  if (now - target_seen_ > config_.track_lost_s) {
+    return std::nullopt;
+  }
+  return last_target_;       // 短暫沒有更新：照最後的位置
 }
 
 double UavStepExecutor::param(const char * name, double fallback) const
@@ -93,13 +133,22 @@ std::optional<StepOutcome> UavStepExecutor::start(const StepGoal & goal)
       return std::optional<StepOutcome>(o);
     };
   const std::string & a = goal.action;
-  if (a != "go_to" && a != "inspect" && a != "wait" && a != "return_to_dock") {
-    return reject("E_PRECONDITION", "uav_adapter 還不支援 " + a + "（目前 go_to、inspect、wait、return_to_dock）");
+  if (a != "go_to" && a != "inspect" && a != "wait" && a != "return_to_dock" && a != "patrol" && a != "track") {
+    return reject("E_PRECONDITION", "uav_adapter 還不支援 " + a + "（目前 go_to、inspect、wait、return_to_dock、patrol、track）");
+  }
+  if (a == "patrol" && goal.waypoints.empty()) {
+    return reject("E_PRECONDITION", "patrol 要 waypoints 或 area（area 要給 adapter 的 zones_file）");
+  }
+  if (a == "track" && !goal.target_agent && !goal.has_location) {
+    return reject("E_PRECONDITION", "track 要目標：object \"agent:<機號>\"，或 location（目標最後出現的位置）");
+  }
+  if (a == "track" && goal.target_agent && !target_provider_) {
+    return reject("E_PRECONDITION", "track 的 object 是鄰機，但 adapter 沒有鄰機位置（agent_presence）");
   }
   if (a == "go_to" && !goal.has_location) {
     return reject("E_PRECONDITION", "go_to 要給 location（座標）");
   }
-  for (const char * k : {"altitude_m", "duration_s"}) {
+  for (const char * k : {"altitude_m", "duration_s", "distance_m", "loops"}) {
     const auto it = goal.params.find(k);
     if (it != goal.params.end()) {
       char * end = nullptr;
@@ -125,6 +174,8 @@ std::optional<StepOutcome> UavStepExecutor::start(const StepGoal & goal)
   goal_ = goal;
   active_ = true;   // outcome_ 不清：被取代的舊步驟剛記下 CANCELED，節點要拿去結束舊的 goal
   seen_in_step_.clear();
+  extra_findings_.clear();
+  patrol_loops_ = std::max(1, static_cast<int>(param("loops", 1.0)));
   const double now = ctx_.platform.timeNow();
   started_ = now;
   const VehicleState v = ctx_.platform.vehicle();
@@ -139,7 +190,7 @@ std::optional<StepOutcome> UavStepExecutor::start(const StepGoal & goal)
   } else if (a == "return_to_dock" && ps == PlatformState::LANDED) {
     stage_ = Stage::LAND;   // 已經在地上：下一個 tick 就成功
   } else {
-    stage_ = Stage::MOVE;
+    enterWork(now);
   }
   if (a == "return_to_dock") {
     move_from_ = horizontal(v.position, flight_.home());
@@ -147,9 +198,21 @@ std::optional<StepOutcome> UavStepExecutor::start(const StepGoal & goal)
   flight_.leaveHold();
   // 逾時：給了就照給的；沒給依距離、停留時間估
   const double duration = a == "inspect" ? param("duration_s", config_.inspect_duration) :
-    a == "wait" ? param("duration_s", config_.wait_duration) : 0.0;
+    a == "wait" ? param("duration_s", config_.wait_duration) :
+    a == "track" ? param("duration_s", config_.track_duration) + config_.track_lost_s : 0.0;
   const double speed = std::max(ctx_.config.cbf.max_speed, 0.1);
-  const double estimate = move_from_ / speed * 2.0 + duration + config_.timeout_margin +
+  double route = move_from_;
+  if (a == "patrol") {   // 整條路線 × 圈數
+    route = horizontal(v.position, goal_.waypoints.front());
+    double ring = 0.0;
+    for (std::size_t i = 0; i < goal_.waypoints.size(); ++i) {
+      ring += horizontal(goal_.waypoints[i], goal_.waypoints[(i + 1) % goal_.waypoints.size()]);
+    }
+    route += ring * patrol_loops_;
+  } else if (a == "track" && goal_.has_location) {
+    route = horizontal(v.position, goal_.location);
+  }
+  const double estimate = route / speed * 2.0 + duration + config_.timeout_margin +
     (ps == PlatformState::LANDED ? config_.timeout_margin : 0.0);
   deadline_ = now + (goal_.timeout_s > 0.0 ? goal_.timeout_s : estimate);
   char b[256];
@@ -187,9 +250,9 @@ void UavStepExecutor::finish(StepStatus status, const std::string & code, const 
   o.status = status;
   o.failure_code = code;
   o.detail = detail;
-  if (!seen_in_step_.empty()) {
+  if (!seen_in_step_.empty() || !extra_findings_.empty()) {
     std::ostringstream os;
-    os << "[";
+    os << "[" << extra_findings_ << (extra_findings_.empty() || seen_in_step_.empty() ? "" : ",");
     for (std::size_t i = 0; i < seen_in_step_.size(); ++i) {
       const FireSighting & f = seen_in_step_[i];
       os << (i ? "," : "") << "{\"kind\":\"fire\",\"tag\":" << f.tag << ",\"confidence\":" << num(f.confidence) <<
@@ -224,15 +287,20 @@ void UavStepExecutor::watchFire(double now)
     {
       seen_in_step_.push_back(f);
     }
-    if (std::any_of(reported_fires_.begin(), reported_fires_.end(),
-      [&](const Vec3 & p) {return horizontal(p, f.position) < config_.fire_dedup_radius;}))
-    {
+    const auto known = std::find_if(reported_fires_.begin(), reported_fires_.end(),
+        [&](const Reported & r) {return horizontal(r.position, f.position) < config_.fire_dedup_radius;});
+    if (known != reported_fires_.end()) {
+      if (now - known->last >= config_.detection_period) {   // 還看得到：串流照送（event_manager 要持續的偵測）
+        known->last = now;
+        sightings_.push_back(f);
+      }
       continue;
     }
-    reported_fires_.push_back(f.position);
+    reported_fires_.push_back({f.position, now});
     sightings_.push_back(f);
     ctx_.platform.log("看到火（tag " + std::to_string(f.tag) + "，confidence " + num(f.confidence) + "）在 (" +
-      num(f.position.x, 1) + ", " + num(f.position.y, 1) + ")：回報偵測給閘道（不轉向、不建任務）");
+      num(f.position.x, 1) + ", " + num(f.position.y, 1) + ")：回報偵測給閘道（看得到就每 " + num(config_.detection_period, 1) +
+        " s 一次；不轉向、不建任務）");
   }
 }
 
@@ -281,9 +349,7 @@ void UavStepExecutor::tick(FlightEvent event)
     case Stage::TAKEOFF:
       feedback_ = {"takeoff", 0.0};
       if (phase == FlightPhase::AIRBORNE) {
-        stage_ = Stage::MOVE;
-        move_from_ = goal_.has_location ? horizontal(ctx_.platform.vehicle().position, goal_.location) : 0.0;
-        flight_.leaveHold();
+        enterWork(now);
       } else if (event == FlightEvent::LANDED || (phase == FlightPhase::GROUND && flight_.stayLanded())) {
         flight_.setStayLanded(false);
       }
@@ -327,6 +393,62 @@ void UavStepExecutor::tick(FlightEvent event)
       if (now - hold_start_ >= duration) {
         finish(StepStatus::SUCCEEDED, "", a == "inspect" ? "看了 " + num(duration, 1) + " s，" +
           std::to_string(seen_in_step_.size()) + " 個火點" : "等了 " + num(duration, 1) + " s");
+      }
+      return;
+    }
+    case Stage::PATROL: {
+      const std::size_t n = goal_.waypoints.size();
+      const Vec3 & w = goal_.waypoints[patrol_i_];
+      const bool reached = flyTo({w.x, w.y, altitude()}, now);
+      feedback_.phase = "patrolling";
+      feedback_.progress = static_cast<double>(patrol_loop_ * n + patrol_i_) / static_cast<double>(patrol_loops_ * n);
+      if (!reached) {
+        return;
+      }
+      if (++patrol_i_ >= n) {
+        patrol_i_ = 0;
+        if (++patrol_loop_ >= patrol_loops_) {
+          feedback_.progress = 1.0;
+          finish(StepStatus::SUCCEEDED, "", "巡了 " + std::to_string(n) + " 點 × " + std::to_string(patrol_loops_) + " 圈");
+        }
+      }
+      return;
+    }
+    case Stage::TRACK: {
+      const auto target = trackTarget(now);
+      if (!target) {
+        finish(StepStatus::FAILED, "E_TARGET_LOST", "目標位置 " + num(config_.track_lost_s, 0) + " s 沒有更新");
+        return;
+      }
+      // 跟隨點：目標旁 distance_m，在「目標 → 自己」的方向上（從哪邊來就停在哪邊，不繞到另一邊）
+      const double dist = param("distance_m", config_.track_distance);
+      const Vec3 me = ctx_.platform.vehicle().position;
+      double dx = me.x - target->x;
+      double dy = me.y - target->y;
+      const double d = std::hypot(dx, dy);
+      if (d < 0.1) {
+        dx = 1.0;
+        dy = 0.0;
+      } else {
+        dx /= d;
+        dy /= d;
+      }
+      const Vec3 follow{target->x + dx * dist, target->y + dy * dist, altitude()};
+      ctx_.moveTo(follow);
+      ctx_.setExec(ExecMode::EXECUTING, -1.0, nullptr);
+      feedback_.phase = "tracking";
+      const double duration = param("duration_s", config_.track_duration);
+      if (lock_start_ < 0.0 && horizontal(me, follow) < config_.track_lock_radius) {
+        lock_start_ = now;
+        ctx_.platform.log("track：鎖定目標" + (goal_.target_agent ? " agent " + std::to_string(*goal_.target_agent) :
+          std::string(" ") + goal_.object) + "，跟 " + num(duration, 0) + " s");
+      }
+      feedback_.progress = lock_start_ < 0.0 ? 0.0 : std::clamp((now - lock_start_) / std::max(duration, 1e-6), 0.0, 1.0);
+      if (lock_start_ >= 0.0 && now - lock_start_ >= duration) {
+        extra_findings_ = "{\"kind\":\"track\",\"object\":\"" + goal_.object + "\",\"duration_s\":" + num(duration, 1) +
+          ",\"distance_m\":" + num(dist, 1) + ",\"x\":" + num(target->x) + ",\"y\":" + num(target->y) + "}";
+        feedback_.progress = 1.0;
+        finish(StepStatus::SUCCEEDED, "", "跟了 " + num(duration, 1) + " s");
       }
       return;
     }

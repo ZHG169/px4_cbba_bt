@@ -1,8 +1,9 @@
 // uav_adapter 的步驟執行（UavStepExecutor，2026-11-26）：假平台上測 go_to、inspect、wait、return_to_dock、取消、取代、
-// 自動起飛、降落後停在地上、EMERGENCY（低電量返航）、逾時、看到火只回報偵測
+// 自動起飛、降落後停在地上、EMERGENCY（低電量返航）、逾時、看到火只回報偵測；patrol、track（2026-11-27）
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
@@ -115,8 +116,8 @@ TEST_F(StepTest, GoToTakesOffAutomaticallyFromGround)
 
 TEST_F(StepTest, InspectHoversAndOnlyReportsFire)
 {
-  // inspect：飛到 location、懸停 duration_s；看到的火進 findings，也回報一次偵測（不建舊型任務、不轉向）；
-  // 同一個火之後再看到不重複回報
+  // inspect：飛到 location、懸停 duration_s；看到的火進 findings，也回報偵測（不建舊型任務、不轉向）；
+  // 看得到就每 detection_period（0.5 s）送一次（event_manager 要持續的串流），看不到就停
   airborne();
   FireObservation f;
   f.tag_id = 101;
@@ -135,10 +136,15 @@ TEST_F(StepTest, InspectHoversAndOnlyReportsFire)
   EXPECT_EQ(o->status, StepStatus::SUCCEEDED) << o->detail;
   EXPECT_NE(o->findings_json.find("\"kind\":\"fire\""), std::string::npos) << o->findings_json;
   const auto seen = exec->takeSightings();
-  ASSERT_EQ(seen.size(), 1u);
+  ASSERT_FALSE(seen.empty());
   EXPECT_EQ(seen[0].tag, 101u);
   EXPECT_TRUE(platform.created.empty());   // 不建舊型的地面任務
-  run(3.0);
+  run(3.0);                                // 還看得到：3 s 送 6 次左右（每 0.5 s）
+  const auto more = exec->takeSightings();
+  EXPECT_GE(more.size(), 5u);
+  EXPECT_LE(more.size(), 7u);
+  platform.fires.clear();                  // 看不到了：不再送
+  run(2.0);
   EXPECT_TRUE(exec->takeSightings().empty());
   // inspect 的 mode 只有 rgb
   g.params["mode"] = "thermal";
@@ -256,4 +262,75 @@ TEST_F(StepTest, TimeoutFails)
   ASSERT_TRUE(o.has_value());
   EXPECT_EQ(o->status, StepStatus::TIMEOUT);
   EXPECT_EQ(o->failure_code, "E_TIMEOUT");
+}
+
+TEST_F(StepTest, PatrolFliesWaypointsForLoops)
+{
+  // patrol：依序飛過 waypoints、走 loops 圈；每點到了就下一點；沒有 waypoints（area 沒換成座標）→ E_PRECONDITION
+  airborne();
+  StepGoal none;
+  none.action = "patrol";
+  ASSERT_TRUE(exec->start(none).has_value());
+  StepGoal g;
+  g.action = "patrol";
+  g.waypoints = {{6.0, 0.0, 0.0}, {6.0, 6.0, 0.0}};
+  g.params["loops"] = "2";
+  EXPECT_FALSE(exec->start(g).has_value());
+  bool far_corner = false;
+  std::optional<StepOutcome> o;
+  for (double s = 0.0; s < 120.0 && !o; s += 0.05) {
+    step();
+    far_corner = far_corner || (std::hypot(platform.v.position.x - 6.0, platform.v.position.y - 6.0) < 0.5);
+    if (!outcomes.empty()) {
+      o = outcomes.back();
+    }
+  }
+  ASSERT_TRUE(o.has_value());
+  EXPECT_EQ(o->status, StepStatus::SUCCEEDED) << o->detail;
+  EXPECT_TRUE(far_corner);
+  EXPECT_NEAR(platform.v.position.x, 6.0, 0.5);   // 第 2 圈的最後一點
+  EXPECT_NEAR(platform.v.position.y, 6.0, 0.5);
+}
+
+TEST_F(StepTest, TrackFollowsMovingAgentThenLosesIt)
+{
+  // track 跟一台鄰機（object agent:51）：停在目標旁 distance_m、目標移動就跟著；鎖定後 duration_s 成功、findings 有 track。
+  // 目標位置不再更新超過 track_lost_s → E_TARGET_LOST
+  airborne();
+  Vec3 dog{8.0, 0.0, 0.0};
+  bool fresh = true;
+  exec->setTargetProvider([&](std::uint16_t id) -> std::optional<Vec3> {
+      if (id != 51 || !fresh) {
+        return std::nullopt;
+      }
+      return dog;
+    });
+  StepGoal g;
+  g.action = "track";
+  g.object = "agent:51";
+  g.target_agent = 51;
+  g.params["duration_s"] = "6";
+  g.params["distance_m"] = "2";
+  EXPECT_FALSE(exec->start(g).has_value());
+  for (double s = 0.0; s < 30.0 && outcomes.empty(); s += 0.05) {
+    dog.y += 0.2 * 0.05;   // 狗以 0.2 m/s 往北走
+    step();
+  }
+  ASSERT_FALSE(outcomes.empty());
+  EXPECT_EQ(outcomes.back().status, StepStatus::SUCCEEDED) << outcomes.back().detail;
+  EXPECT_NE(outcomes.back().findings_json.find("\"kind\":\"track\""), std::string::npos);
+  EXPECT_NEAR(std::hypot(platform.v.position.x - dog.x, platform.v.position.y - dog.y), 2.0, 1.0);
+  // 目標不見了（duration_s 拉長：無人機已經在目標旁、一開始就鎖定，6 s 會比「2 s ＋ 遺失判定 5 s」先到而成功）
+  g.params["duration_s"] = "60";
+  EXPECT_FALSE(exec->start(g).has_value());
+  run(2.0);
+  fresh = false;
+  const auto lost = runUntilOutcome(10.0);
+  ASSERT_TRUE(lost.has_value());
+  EXPECT_EQ(lost->failure_code, "E_TARGET_LOST");
+  // 沒有目標來源 → 拒絕
+  StepGoal bad;
+  bad.action = "track";
+  bad.object = "person";
+  EXPECT_EQ(exec->start(bad)->failure_code, "E_PRECONDITION");
 }

@@ -91,12 +91,17 @@ public:
   {
     progresses.push_back({task_id, ph, step, m});
   }
+  void localize(std::uint64_t task_id, double x, double y) override
+  {
+    localized.push_back({task_id, x, y});
+  }
 
   // 目前最後送出、還沒結束的 goal 回結果
-  void reply(std::uint8_t status, const std::string & code = "", const std::string & detail = "")
+  void reply(std::uint8_t status, const std::string & code = "", const std::string & detail = "",
+    const std::string & findings = "[]")
   {
     ASSERT_FALSE(open_.empty());
-    replies_[open_.back()] = StepReply{status, code, detail, "[]"};
+    replies_[open_.back()] = StepReply{status, code, detail, findings};
     open_.pop_back();
   }
   bool idle() const {return open_.empty();}
@@ -105,6 +110,8 @@ public:
   std::vector<StepRequest> sent;
   std::vector<std::uint64_t> cancelled;
   std::vector<Progress> progresses;
+  struct Localized { std::uint64_t task_id; double x, y; };
+  std::vector<Localized> localized;
   std::map<std::uint32_t, GateState> gates;
   std::map<std::uint32_t, bool> sync_steps;
 
@@ -466,6 +473,118 @@ TEST_F(StepTreeTest, EmergencyHaltsTreeAndCancelsGoal)
   tick();
   EXPECT_FALSE(running);
   EXPECT_EQ(port.cancelled.size(), 1u);
+}
+
+TEST(SpecWaypoint, PatrolPointIsGoToThenInspect)
+{
+  // 例行巡邏的點：id 是點名（不是外部點）、go_to → inspect dwell 秒，task_id 0（不回報）、沒有 report_result
+  const Waypoint w = makePatrolWaypoint({"G1", -25.0, -7.5}, 4.0, 8.0);
+  EXPECT_EQ(w.id, "G1");
+  EXPECT_FALSE(task_manager::isExternal(w.id));
+  ASSERT_EQ(w.tasks.size(), 2u);
+  EXPECT_EQ(w.tasks[0].action, "go_to");
+  EXPECT_EQ(w.tasks[0].get("task_id"), "0");
+  EXPECT_NE(w.tasks[0].get("params_json").find("altitude_m"), std::string::npos);
+  EXPECT_EQ(w.tasks[1].action, "inspect");
+  EXPECT_NE(w.tasks[1].get("params_json").find("duration_s"), std::string::npos);
+}
+
+namespace
+{
+// node 層的 startPatrol：一輪巡邏的點放進佇列
+void loadRoute(std::deque<Waypoint> & q)
+{
+  for (const char * n : {"G1", "G2", "G3"}) {
+    q.push_back(makePatrolWaypoint({n, 1.0, 2.0}, 3.0, 0.0));
+  }
+}
+}  // namespace
+
+TEST_F(StepTreeTest, PatrolRunsQuietlyAndTaskInterruptsThenResumes)
+{
+  // 例行巡邏：巡邏點交給 adapter（task_id 0）、不回報、不發進度；巡到一半來了 CBBA 任務 → 取消巡邏點的 goal、先做任務、
+  // 回報一次 → 接著巡被打斷的那個點
+  loadRoute(*waypoints);
+  ticks(1);
+  ASSERT_EQ(port.sent.size(), 1u);
+  EXPECT_EQ(port.sent[0].task_id, 0u);
+  EXPECT_EQ(port.sent[0].action, "go_to");
+  port.reply(0);
+  ticks(2);
+  ASSERT_EQ(port.sent.size(), 2u);
+  EXPECT_EQ(port.sent[1].action, "inspect");   // G1 懸停中
+  dispatch(0x0001000C);
+  EXPECT_EQ(port.cancelled.size(), 1u);
+  ASSERT_EQ(port.sent.size(), 3u);
+  EXPECT_EQ(port.sent[2].task_id, 0x0001000Cu);
+  port.reply(0);
+  ticks(2);
+  port.reply(0);
+  ticks(4);
+  ASSERT_EQ(reported.size(), 1u);
+  EXPECT_TRUE(reported[0].success);
+  // 任務做完：回到 G1（被打斷的點從頭再做）
+  ASSERT_EQ(port.sent.size(), 5u);
+  EXPECT_EQ(port.sent.back().task_id, 0u);
+  EXPECT_EQ(port.sent.back().action, "go_to");
+  EXPECT_TRUE(running);
+  for (const auto & pr : port.progresses) {
+    EXPECT_EQ(pr.task_id, 0x0001000Cu);   // 進度只有 CBBA 任務的
+  }
+}
+
+TEST_F(StepTreeTest, PatrolPointFailureSkipsButPlatformStopAbortsRound)
+{
+  // 巡邏點逾時：跳過、走下一個點；adapter 回 E_LOW_BATTERY：這一輪中止（node 層等平台恢復再巡）
+  loadRoute(*waypoints);
+  ticks(1);
+  port.reply(3, "E_TIMEOUT", "超過");
+  ticks(2);
+  ASSERT_EQ(port.sent.size(), 2u);
+  EXPECT_EQ(port.sent[1].action, "go_to");   // G2
+  EXPECT_TRUE(running);
+  port.reply(1, "E_LOW_BATTERY", "低電量返航");
+  tick();   // 只 tick 一次：這個測試的 tick() 不像 node 的 finish() 會清空佇列，再 tick 會把剩下的 G3 當成新的一輪開跑
+  EXPECT_FALSE(running);
+  EXPECT_TRUE(g_ctx.aborted);   // MarkMissionAborted：node 層當成 POLICY_ABORT，等 patrol_backoff_s 再巡
+  EXPECT_TRUE(reported.empty());
+}
+
+TEST(PatrolReservation, PickSkipsPointsReservedByOthers)
+{
+  // 巡邏點預約（2026-11-27，D7）：從下一個點起依序，跳過別台預約的點；全部被預約 → 沒有（原地等）
+  const std::vector<std::uint16_t> ids{11, 22, 33};
+  EXPECT_EQ(pickPatrolPoint(ids, 1, {}), std::optional<std::size_t>(1));
+  EXPECT_EQ(pickPatrolPoint(ids, 1, {{2, 22}}), std::optional<std::size_t>(2));          // G2 被 uav2 預約 → G3
+  EXPECT_EQ(pickPatrolPoint(ids, 2, {{2, 33}, {3, 11}}), std::optional<std::size_t>(1));  // 繞回去找
+  EXPECT_FALSE(pickPatrolPoint(ids, 0, {{2, 11}, {3, 22}, {4, 33}}).has_value());
+}
+
+TEST(PatrolReservation, ConflictYieldsToSmallerId)
+{
+  // 兩台同時預約同一點：機號大的讓；別台預約別的點不算
+  EXPECT_TRUE(patrolConflict(22, 3, {{2, 22}}));
+  EXPECT_FALSE(patrolConflict(22, 2, {{3, 22}}));
+  EXPECT_FALSE(patrolConflict(22, 3, {{2, 33}}));
+}
+
+TEST_F(StepTreeTest, TrackDeclaresTargetLocalized)
+{
+  // 入侵範本的空中監看（2026-11-28）：track 成功 → target_locked、has_observation，並用 findings 的目標位置宣告已定位
+  // （incident_update，前後包夾的狗等 target_localized）
+  dispatch(0x0001000D, R"({"steps":[{"action":"track","object":"person","location":{"x":-10,"y":15}}]})");
+  ASSERT_EQ(port.sent.size(), 1u);
+  EXPECT_EQ(port.sent[0].action, "track");
+  port.reply(0, "", "跟了 5 s", R"([{"kind":"track","object":"person","x":-8.5,"y":15.2}])");
+  ticks(3);
+  ASSERT_EQ(port.localized.size(), 1u);
+  EXPECT_EQ(port.localized[0].task_id, 0x0001000Du);
+  EXPECT_DOUBLE_EQ(port.localized[0].x, -8.5);
+  bool locked = false;
+  for (const auto & p : port.progresses) {
+    locked = locked || p.milestone == "target_locked";
+  }
+  EXPECT_TRUE(locked);
 }
 
 TEST(FailureReason, UavStopReasons)

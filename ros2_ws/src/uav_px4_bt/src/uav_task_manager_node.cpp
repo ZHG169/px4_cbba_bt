@@ -15,11 +15,21 @@
 //     或沒收到平台狀態（platform_state_timeout）MANUAL；其他 AUTO——**停在地上（LANDED）也出價**，要飛的步驟 adapter 自動起飛
 //   - adapter 變成 EMERGENCY 時：步驟執行中由 adapter 的結果交還（失敗碼）；在 gate 等待中由這裡交還
 //     （低電量 E_LOW_BATTERY、被人接管 PREEMPTED_BY_MANUAL、PX4 失效保護 E_SAFETY_STOP）
+//   - optional 角色（例如 fire_response 的空中監看）：同組的必要角色都 DONE（teammates）就結束手上這一步、回報成功
+//     （2026-11-28：盯到狗處理完是「完成」；閘道的 O3 對有正式指派的 optional 角色等執行者自己結束）
 //   - 人工指派 /<ns>/manual_override（照伯宇的 onManualOverride）：手上的 CBBA 點以 PREEMPTED_BY_MANUAL 交還、mode MANUAL →
 //     go_to＋wait（duration_sec）→ 做完自動恢復 AUTO；clear 提早解除
 //   - 急停 /<ns>/emergency_stop（參數 emergency_topic，各台分開）：樹 halt（取消 adapter 的 goal）、對 adapter 下長時間的
 //     wait（原地懸停，不是降落）；解除時取消
-//   - 沒有巡檢 yaml、/start_mission、TF、markers、Nav2 reaper
+//   - 例行巡邏（2026-11-26，照狗的背景巡檢）：patrol_file（YAML：points、dwell_s、altitude_m）給了就在沒有任務時照路線巡，
+//     每個點 go_to → inspect dwell_s（交給 adapter，不回報、不發進度）；起點 patrol_start（預設依機號錯開）。
+//     **巡邏點預約**（2026-11-27，D7：三台共用路線，被任務打斷的回來接著巡，間隔就亂了，兩台同時停在 G2 上空 0.75 m）：
+//     一次只載入一個點；選點時從下一個點起依序找沒被別台預約的（/<ns>/patrol_reservations，adapter 從位置廣播整理），
+//     手上的點每 1 s 預約一次（/<ns>/patrol_goal，patrol_hold_s 後到期）；兩台同時預約同一點 → 機號大的讓、改選下一個；
+//     全部被預約 → 原地懸停 patrol_wait_s 再選（不去追同一個點）。任務插隊時被打斷的巡邏點丟掉，做完重新選
+//     CBBA 任務、人工指派照骨架插隊（被打斷的巡邏點放回後面），做完接著巡。和狗不同：急停解除、被接管後切回、adapter 恢復時
+//     **自動接著巡**（狗要 /start_mission）；低電量返航後平台鎖住，不再巡。一輪中止或整輪沒有一個點做得到時等 patrol_backoff_s 再巡
+//   - 沒有 /start_mission、TF、markers、Nav2 reaper
 //
 //   ROS  /<ns>/current_task、/<ns>/teammates（cbba_node → 這裡）；/<ns>/task_result、/<ns>/task_progress（→ cbba_node）
 //        /<ns>/execute_step（Action client → uav_adapter）、/<ns>/platform_state（adapter → 這裡）；/<ns>/bt_mode（→ bridge）
@@ -46,14 +56,17 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/u_int8.hpp>
 #include <swarm_interfaces/action/execute_step.hpp>
+#include <swarm_interfaces/msg/incident_update.hpp>
 #include <swarm_interfaces/msg/robot_state.hpp>
 #include <swarm_interfaces/msg/task.hpp>
 #include <swarm_interfaces/msg/task_progress.hpp>
 #include <swarm_interfaces/msg/task_result.hpp>
+#include <swarm_interfaces/msg/teammate.hpp>
 #include <swarm_interfaces/msg/teammates.hpp>
 #include <swarm_interfaces/srv/manual_override.hpp>
 #include <yaml-cpp/yaml.h>
 
+#include "uav_px4_bt/flight_beacon.hpp"
 #include "uav_px4_bt/skeleton/bt_nodes.hpp"
 #include "uav_px4_bt/skeleton/external_task.hpp"
 #include "uav_px4_bt/skeleton/step_leaves.hpp"
@@ -103,6 +116,8 @@ public:
     client_ = rclcpp_action::create_client<ExecuteStepAction>(&node, "/" + ns + "/execute_step");
     progress_pub_ = node.create_publisher<swarm_interfaces::msg::TaskProgress>("/" + ns + "/task_progress",
         rclcpp::QoS(10).reliable());
+    incident_pub_ = node.create_publisher<swarm_interfaces::msg::IncidentUpdate>("/" + ns + "/incident_update",
+        rclcpp::QoS(10).reliable());
     teammates_sub_ = node.create_subscription<swarm_interfaces::msg::Teammates>("/" + ns + "/teammates",
         rclcpp::QoS(1).reliable().transient_local(),
         [this](swarm_interfaces::msg::Teammates::SharedPtr m) {teammates_ = *m;});
@@ -120,6 +135,24 @@ public:
     group_id_ = group_id;
   }
   std::uint32_t stepInHand(std::uint64_t task_id) const {return task_id == task_id_ ? step_in_hand_ : 0;}
+  // 同組的必要角色（不是 optional 的）都 DONE 了（teammates）；不是角色組、還沒收到 teammates → false
+  bool mandatoryDone(std::uint64_t task_id) const
+  {
+    if (group_id_ == 0 || teammates_.task_id != task_id || teammates_.roles.empty()) {
+      return false;
+    }
+    bool any = false;
+    for (const auto & r : teammates_.roles) {
+      if (r.optional) {
+        continue;
+      }
+      any = true;
+      if (r.status != swarm_interfaces::msg::Teammate::STATUS_DONE) {
+        return false;
+      }
+    }
+    return any;
+  }
   bool busy() const {return !inflight_.empty();}
 
   std::uint64_t send(const StepRequest & req) override
@@ -226,6 +259,22 @@ public:
     return GateState::OPEN;   // 沒列 = 這一步不用等
   }
 
+  void localize(std::uint64_t task_id, double x, double y) override
+  {
+    if (task_id != task_id_ || group_id_ == 0) {
+      return;
+    }
+    swarm_interfaces::msg::IncidentUpdate m;
+    m.task_id = task_id;
+    m.position_valid = true;
+    m.position.x = x;
+    m.position.y = y;
+    m.radius = 2.0;
+    m.declares_localized = true;
+    m.detail = "track 鎖定";
+    incident_pub_->publish(m);
+  }
+
   void progress(std::uint64_t task_id, std::uint8_t phase, std::uint32_t step, const std::string & milestone) override
   {
     if (task_id != task_id_) {
@@ -250,6 +299,7 @@ public:
 private:
   rclcpp_action::Client<ExecuteStepAction>::SharedPtr client_;
   rclcpp::Publisher<swarm_interfaces::msg::TaskProgress>::SharedPtr progress_pub_;
+  rclcpp::Publisher<swarm_interfaces::msg::IncidentUpdate>::SharedPtr incident_pub_;
   rclcpp::Subscription<swarm_interfaces::msg::Teammates>::SharedPtr teammates_sub_;
   swarm_interfaces::msg::Teammates teammates_;
   std::uint64_t task_id_{0};
@@ -271,6 +321,7 @@ public:
   : Node("uav_task_manager")
   {
     const int agent_id = declare_parameter<int>("agent_id", std::stoi(envOr("UAV_ID", "1")));
+    agent_id_ = static_cast<std::uint16_t>(agent_id);
     ns_ = declare_parameter<std::string>("ns", envOr("UAV_NS", "uav" + std::to_string(agent_id)));
     tick_period_ = declare_parameter<int>("tick_period_ms", 50);   // 20 Hz：哨兵最壞延遲一個週期（spec §3.1）
     bt_file_ = declare_parameter<std::string>("bt_file",
@@ -285,6 +336,14 @@ public:
     if (mission_timeout > 0.0) {
       mission_timeout_ = mission_timeout;
     }
+    loadPatrol(agent_id, declare_parameter<std::string>("patrol_file", ""),
+      static_cast<int>(declare_parameter<int>("patrol_start", -1)));
+    patrol_backoff_ = declare_parameter<double>("patrol_backoff_s", 5.0);
+    patrol_hold_ = declare_parameter<double>("patrol_hold_s", 5.0);    // 預約多久到期（每 1 s 續約）
+    patrol_wait_ = declare_parameter<double>("patrol_wait_s", 3.0);    // 全部被預約時原地等多久再選
+    patrol_goal_pub_ = create_publisher<std_msgs::msg::String>("/" + ns_ + "/patrol_goal", rclcpp::QoS(10).reliable());
+    reservations_sub_ = create_subscription<std_msgs::msg::String>("/" + ns_ + "/patrol_reservations",
+        rclcpp::QoS(1).reliable(), [this](std_msgs::msg::String::SharedPtr m) {onReservations(m->data);});
 
     port_ = std::make_unique<RosStepPort>(*this, ns_);
     task_manager::registerAll(factory_);
@@ -338,6 +397,157 @@ public:
   }
 
 private:
+  // ── 例行巡邏 ───────────────────────────────────────────────────────────
+
+  // patrol_file：points（[[x, y], …] 或 [{name, x, y}, …]）、dwell_s（每點懸停，預設 3）、altitude_m（預設巡檢高度）、
+  // start（起點；沒給時依機號錯開，共用路線用）。
+  // 讀不了 → 拒絕啟動（設定錯了不要靜靜地不巡）
+  void loadPatrol(int agent_id, const std::string & file, int start)
+  {
+    if (file.empty()) {
+      return;
+    }
+    const YAML::Node n = YAML::LoadFile(file);
+    const double dwell = n["dwell_s"] ? n["dwell_s"].as<double>() : 3.0;
+    const double alt = n["altitude_m"] ? n["altitude_m"].as<double>() : 0.0;
+    if (start < 0 && n["start"]) {
+      start = n["start"].as<int>();   // 檔案指定起點（每台自己的路線：從第一點開始）；參數 patrol_start 優先
+    }
+    std::string names;
+    for (std::size_t i = 0; n["points"] && i < n["points"].size(); ++i) {
+      const YAML::Node q = n["points"][i];
+      PatrolPoint pt;
+      if (q.IsSequence() && q.size() >= 2) {
+        pt = {"P" + std::to_string(i + 1), q[0].as<double>(), q[1].as<double>()};
+      } else {
+        pt = {q["name"] ? q["name"].as<std::string>() : "P" + std::to_string(i + 1), q["x"].as<double>(), q["y"].as<double>()};
+      }
+      if (task_manager::isExternal(pt.name)) {
+        throw std::invalid_argument("patrol 點的名稱不能用 cbba_、manual_ 開頭：" + pt.name);
+      }
+      route_.push_back(makePatrolWaypoint(pt, dwell, alt));
+      route_ids_.push_back(patrolPointId(pt.name));
+      names += (names.empty() ? "" : " → ") + pt.name;
+    }
+    if (route_.empty()) {
+      throw std::invalid_argument("patrol_file 沒有 points：" + file);
+    }
+    const int nr = static_cast<int>(route_.size());
+    patrol_next_ = static_cast<std::size_t>((start >= 0 ? start : agent_id - 1) % nr);
+    RCLCPP_INFO(get_logger(), "例行巡邏：%s（每點 %.1f s），從 %s 開始", names.c_str(), dwell,
+      route_[patrol_next_].id.c_str());
+  }
+
+  std::optional<std::size_t> patrolIndex(const std::string & id) const
+  {
+    for (std::size_t i = 0; i < route_.size(); ++i) {
+      if (route_[i].id == id) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // 沒有任務時：從 patrol_next_ 起選一個沒被別台預約的點載入；全部被預約 → 原地等 patrol_wait_s
+  bool startPatrol()
+  {
+    if (route_.empty() || g_ctx.emergency || g_ctx.manual_active || now().seconds() < patrol_not_before_) {
+      return false;
+    }
+    const auto others = otherReservations();
+    const auto pick = pickPatrolPoint(route_ids_, patrol_next_, others);
+    if (!pick) {
+      if (!patrol_waiting_) {
+        RCLCPP_INFO(get_logger(), "例行巡邏：%zu 個點都被別台預約 → 原地懸停，每 %.0f s 再選", route_.size(), patrol_wait_);
+      }
+      patrol_waiting_ = true;
+      task_manager::Waypoint w;
+      w.id = kPatrolWait;
+      task_manager::Task wait;
+      wait.action = "wait";
+      wait.params = {{"task_id", "0"}, {"step_index", "0"},
+        {"params_json", "{\"duration_s\":" + std::to_string(patrol_wait_) + "}"}};
+      w.tasks.push_back(wait);
+      waypoints_->push_back(w);
+      reservePatrol(0);
+      return true;
+    }
+    if (*pick != patrol_next_ || patrol_waiting_) {
+      RCLCPP_INFO(get_logger(), "例行巡邏：%s 被預約，改去 %s", route_[patrol_next_].id.c_str(), route_[*pick].id.c_str());
+    }
+    patrol_waiting_ = false;
+    patrol_cursor_ = *pick;
+    waypoints_->push_back(route_[*pick]);
+    reservePatrol(route_ids_[*pick], route_[*pick].id);
+    return true;
+  }
+
+  // ── 巡邏點預約 ─────────────────────────────────────────────────────────
+
+  void onReservations(const std::string & json)
+  {
+    try {
+      const YAML::Node n = YAML::Load(json);
+      reservations_.clear();
+      for (std::size_t i = 0; n.IsSequence() && i < n.size(); ++i) {
+        reservations_.push_back({n[i]["agent"].as<std::uint16_t>(), n[i]["point_id"].as<std::uint16_t>()});
+      }
+      reservations_seen_ = now().seconds();
+    } catch (const YAML::Exception & e) {
+      RCLCPP_WARN(get_logger(), "patrol_reservations 讀不了：%s", e.what());
+    }
+  }
+
+  // adapter 每 0.5 s 送一次；2 s 沒收到當成沒有（adapter 不在時本來就不巡）
+  std::vector<OtherReservation> otherReservations()
+  {
+    return now().seconds() - reservations_seen_ <= 2.0 ? reservations_ : std::vector<OtherReservation>{};
+  }
+
+  // 預約手上的巡邏點（point 0 = 取消）：換點時立刻送，同一點每 1 s 續約
+  void reservePatrol(std::uint16_t point, const std::string & name = "")
+  {
+    const double t = now().seconds();
+    if (point == reserved_ && (point == 0 || t - reserved_sent_ < 1.0)) {
+      return;
+    }
+    reserved_ = point;
+    reserved_sent_ = t;
+    std_msgs::msg::String m;
+    m.data = point == 0 ? std::string("{\"point\":\"\"}") :
+      "{\"point\":\"" + name + "\",\"hold_s\":" + std::to_string(patrol_hold_) + "}";
+    patrol_goal_pub_->publish(m);
+  }
+
+  // 每一拍（tickMission 之後）：手上是巡邏點就續約；和機號小的別台搶到同一點 → 讓（halt、改選下一個）
+  void keepPatrolReservation()
+  {
+    const std::optional<std::size_t> i = in_hand_ ? patrolIndex(in_hand_->id) : std::nullopt;
+    if (!i) {
+      reservePatrol(0);   // 手上是任務或原地等待：不佔巡邏點
+      return;
+    }
+    if (patrolConflict(route_ids_[*i], agent_id_, otherReservations())) {
+      RCLCPP_INFO(get_logger(), "例行巡邏：%s 也被機號較小的別台預約 → 讓，改選下一個點", route_[*i].id.c_str());
+      g_ctx.preempt_t0.reset();
+      tree_->haltTree();     // 取消 adapter 的 goal
+      running_ = false;
+      waypoints_->clear();
+      in_hand_.reset();
+      patrol_next_ = (*i + 1) % route_.size();
+      reservePatrol(0);
+      return;
+    }
+    reservePatrol(route_ids_[*i], route_[*i].id);
+  }
+
+  // 任務插隊後：被打斷、放回佇列的巡邏點丟掉（做完任務重新選點，才看得到別台的預約）
+  void dropQueuedPatrol()
+  {
+    waypoints_->erase(std::remove_if(waypoints_->begin(), waypoints_->end(),
+      [this](const Waypoint & w) {return w.id == kPatrolWait || patrolIndex(w.id).has_value();}), waypoints_->end());
+  }
+
   // ── adapter 的平台狀態 ─────────────────────────────────────────────────
 
   void onPlatformState(const std::string & json)
@@ -439,10 +649,14 @@ private:
   void tickMission()
   {
     if (!running_) {
-      if (!tree_ || waypoints_->empty()) {
+      if (!tree_) {
         return;
       }
-      beginExternalRun();   // 待命中來了外部點：這個佇列就是這次的任務
+      const bool patrol = waypoints_->empty() && startPatrol();
+      if (waypoints_->empty()) {
+        return;
+      }
+      beginExternalRun(patrol);   // 待命中來了外部點（或開始一輪例行巡邏）：這個佇列就是這次的任務
     }
     ++g_ctx.tick;
     const auto st = task_manager::tickOrAbort(*tree_);
@@ -466,12 +680,47 @@ private:
       return;
     }
     in_hand_ = task_manager::waypointInHand(*tree_);
+    if (finishOptionalIfGroupDone()) {
+      return;
+    }
+    if (in_hand_) {
+      if (const auto i = patrolIndex(in_hand_->id)) {
+        patrol_cursor_ = *i;   // 中止時從這個點接著巡
+      }
+    }
+    if (!route_.empty()) {
+      keepPatrolReservation();
+      if (!running_) {
+        return;   // 讓給別台：這一拍結束，下一拍重新選點
+      }
+    }
     if (elapsed > g_ctx.mission_timeout) {
       abortNow("MISSION_TIMEOUT");
     }
   }
 
-  void beginExternalRun()
+  // 手上是 optional 角色、同組必要角色都做完：結束這一步（取消 adapter 的 goal）、回報成功
+  bool finishOptionalIfGroupDone()
+  {
+    auto bb = tree_->rootBlackboard();
+    const uint64_t cur = bb->get<uint64_t>("current_task_id");
+    if (!in_hand_ || cur == 0 || !last_task_.optional || last_task_.task_id != cur ||
+      in_hand_->id != "cbba_" + std::to_string(cur) || !port_->mandatoryDone(cur))
+    {
+      return false;
+    }
+    RCLCPP_INFO(get_logger(), "%s：同組的必要角色都完成 → 結束這個 optional 角色、回報成功", in_hand_->id.c_str());
+    g_ctx.preempt_t0.reset();
+    tree_->haltTree();
+    g_ctx.task_result_pub(cur, true, "");
+    bb->set("current_task_id", uint64_t{0});
+    bb->set("active_task_id", uint64_t{0});
+    g_ctx.end_reason = "COMPLETED";
+    finish();
+    return true;
+  }
+
+  void beginExternalRun(bool patrol = false)
   {
     g_ctx.reset();
     if (mission_timeout_) {
@@ -479,7 +728,11 @@ private:
     }
     mission_start_ = now();
     running_ = true;
-    RCLCPP_INFO(get_logger(), "▶ 外部任務插隊，閒置中開跑：%s", waypoints_->front().id.c_str());
+    if (patrol) {
+      RCLCPP_INFO(get_logger(), "▶ 例行巡邏：%s", waypoints_->front().id.c_str());
+    } else {
+      RCLCPP_INFO(get_logger(), "▶ 外部任務插隊，閒置中開跑：%s", waypoints_->front().id.c_str());
+    }
   }
 
   // ── CBBA（spec §3.4.3–3.4.5）───────────────────────────────────────────
@@ -567,6 +820,7 @@ private:
     }
     // 手上另一個 cbba 點直接換掉：CBBA 知道
     task_manager::insertExternal(*waypoints_, active, *wp, t.task_id, cur);
+    dropQueuedPatrol();
     bb->set("current_task_id", cur);
     last_task_ = t;
     port_->setTask(t.task_id, t.revision, t.group_id);
@@ -591,6 +845,7 @@ private:
     }
     auto bb = tree_->rootBlackboard();
     task_manager::insertExternal(*waypoints_, active, *wp, t.task_id, cur);
+    dropQueuedPatrol();
     bb->set("current_task_id", cur);
     bb->set("active_task_id", uint64_t{0});
     last_task_ = t;
@@ -652,6 +907,7 @@ private:
     const Waypoint wp = makeManualWaypoint(q.task.task_id, q.task.position.x, q.task.position.y,
         std::max(0.0f, q.task.duration_sec));
     task_manager::insertExternal(*waypoints_, active, wp, q.task.task_id, cur);
+    dropQueuedPatrol();
     bb->set("current_task_id", cur);
     RCLCPP_INFO(get_logger(), "地面站指派：%s → 去 (%.2f, %.2f)、停留 %.1f s，mode MANUAL（不參與 CBBA）", wp.id.c_str(),
       q.task.position.x, q.task.position.y, q.task.duration_sec);
@@ -700,8 +956,38 @@ private:
 
   void finish()
   {
-    task_manager::printReport();
-    RCLCPP_INFO(get_logger(), "■ 任務結束：%s（%d ticks）", g_ctx.end_reason.c_str(), g_ctx.tick);
+    // 這一輪有沒有外部點（只有巡邏時不印整份報告，每輪都印太吵）、巡邏點有沒有一個做得到
+    const bool had_external = std::any_of(g_ctx.results.begin(), g_ctx.results.end(),
+        [](const auto & r) {return task_manager::isExternal(r.waypoint);});
+    // 這一輪的巡邏點：有沒有試過、有沒有做完（每一步都 OK）
+    std::size_t tried = 0;
+    std::size_t ok_steps = 0;
+    for (const auto & r : g_ctx.results) {
+      if (!route_.empty() && r.waypoint == route_[patrol_cursor_].id) {
+        ++tried;
+        ok_steps += r.outcome == "OK" ? 1 : 0;
+      }
+    }
+    const bool patrol_done = !route_.empty() && ok_steps >= route_[patrol_cursor_].tasks.size();
+    if (had_external || route_.empty()) {
+      task_manager::printReport();
+    }
+    RCLCPP_INFO(get_logger(), "■ %s結束：%s（%d ticks）", had_external || route_.empty() ? "任務" : "例行巡邏點",
+      g_ctx.end_reason.c_str(), g_ctx.tick);
+    if (!route_.empty()) {
+      // 這個點做完 → 下一個點；沒做完（被打斷、中止）→ 從這個點重選（被別台預約就往後找）。中止 → 等 patrol_backoff_s
+      if (patrol_done) {
+        patrol_next_ = (patrol_cursor_ + 1) % route_.size();
+      } else if (g_ctx.end_reason != "COMPLETED" || had_external) {
+        patrol_next_ = patrol_cursor_;                          // 被打斷、中止：這個點重選
+      } else if (tried > 0) {
+        patrol_next_ = (patrol_cursor_ + 1) % route_.size();    // 這個點失敗、跳過：換下一個，不一直重試同一點
+      }                                                         // 原地等待的那一輪：不動
+      if (g_ctx.end_reason != "COMPLETED") {
+        patrol_not_before_ = now().seconds() + patrol_backoff_;
+      }
+      reservePatrol(0);
+    }
     running_ = false;
     releaseExternal(g_ctx.end_reason);
     waypoints_->clear();   // 中止後留下的點不能在下次開跑時執行；樹本身留著
@@ -725,6 +1011,24 @@ private:
   double plat_seen_{0.0};
   std::uint64_t estop_token_{0};
   SwarmTask last_task_;
+
+  std::vector<Waypoint> route_;          // 例行巡邏的點（patrol_file）；空 = 不巡
+  std::vector<std::uint16_t> route_ids_;   // 和 route_ 對應的 patrolPointId（預約用）
+  std::size_t patrol_next_{0};           // 下一個要選的點（從這裡起找沒被預約的）
+  std::size_t patrol_cursor_{0};         // 手上（最後一個）巡邏點
+  double patrol_backoff_{5.0};
+  double patrol_not_before_{0.0};
+  double patrol_hold_{5.0};
+  double patrol_wait_{3.0};
+  bool patrol_waiting_{false};
+  std::vector<OtherReservation> reservations_;
+  double reservations_seen_{-1e9};
+  std::uint16_t reserved_{0};
+  double reserved_sent_{0.0};
+  std::uint16_t agent_id_{1};
+  static constexpr const char * kPatrolWait = "patrol_wait";
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr patrol_goal_pub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr reservations_sub_;
 
   std::unique_ptr<RosStepPort> port_;
   rclcpp::Subscription<SwarmTask>::SharedPtr current_task_sub_;

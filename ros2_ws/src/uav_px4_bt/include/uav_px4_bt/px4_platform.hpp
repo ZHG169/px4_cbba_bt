@@ -85,6 +85,10 @@ public:
   std::vector<KnownGroundTask> groundTasks() const override {return ground_;}
   void log(const std::string & text) override;
 
+  // 巡邏點預約（2026-11-27）：放進位置廣播（hold 秒後到期；point 0 = 取消）；別台還沒到期的預約
+  void setPatrolGoal(std::uint16_t point, double hold);
+  std::vector<PatrolReservation> patrolReservations() const;
+
   // task_result（失敗分類用 reason，見 cpp）
   void publishResult(TaskId task_id, bool success, const std::string & detail, std::uint8_t reason);
 
@@ -109,6 +113,8 @@ private:
   std::uint32_t beacon_seq_{0};
   double beacon_period_{0.1};
   double last_beacon_{0.0};
+  std::uint16_t patrol_goal_{0};
+  double patrol_until_{0.0};     // 預約到期（steadyNow 的時間）
   std::uint32_t next_seq_{0x8000};
 
   rclcpp::Publisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;

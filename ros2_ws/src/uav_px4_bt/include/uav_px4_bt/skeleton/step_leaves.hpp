@@ -72,6 +72,9 @@ public:
   virtual GateState gate(std::uint64_t task_id, std::uint32_t step, bool & sync, std::string & waiting) = 0;
   // task_progress（milestone 空 = 只更新階段）
   virtual void progress(std::uint64_t task_id, std::uint8_t phase, std::uint32_t step, const std::string & milestone) = 0;
+  // 宣告「已定位目標」（incident_update，declares_localized）：track 鎖定後送目標位置；閘道驗證通過才在新的 incident
+  // revision 記 target_localized（入侵範本的前後包夾等它，2026-11-28）。預設不做事
+  virtual void localize(std::uint64_t /*task_id*/, double /*x*/, double /*y*/) {}
 };
 
 // ===== spec → 外部點 =====
@@ -87,6 +90,39 @@ inline std::optional<task_manager::Waypoint> makeSpecWaypoint(const char * prefi
 
 // 人工指派（平板）：go_to (x, y) → wait duration_sec（0 = 不等）→ report_result
 inline task_manager::Waypoint makeManualWaypoint(std::uint64_t id, double x, double y, double duration_sec);
+
+// 例行巡邏的點（2026-11-26）：go_to → inspect dwell_s 秒（task_id 0，不回報、不發進度）；id 是點的名稱（不是 cbba_／manual_）
+struct PatrolPoint
+{
+  std::string name;
+  double x{0.0};
+  double y{0.0};
+};
+inline task_manager::Waypoint makePatrolWaypoint(const PatrolPoint & p, double dwell_s, double altitude_m);
+
+// 巡邏點預約（2026-11-27，D7：兩台同時停在 G2）：別台的預約（機號, 點的編號 patrolPointId）
+struct OtherReservation
+{
+  std::uint16_t agent{0};
+  std::uint16_t point{0};
+};
+// 從 from 起依序找第一個沒被別台預約的點；全部被預約 → nullopt（在固定位置等，不去追同一個點）
+inline std::optional<std::size_t> pickPatrolPoint(const std::vector<std::uint16_t> & ids, std::size_t from,
+  const std::vector<OtherReservation> & others)
+{
+  for (std::size_t k = 0; k < ids.size(); ++k) {
+    const std::size_t i = (from + k) % ids.size();
+    if (std::none_of(others.begin(), others.end(), [&](const OtherReservation & o) {return o.point == ids[i];})) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+// 兩台同時預約了同一個點（幾乎同時選到）：機號大的讓
+inline bool patrolConflict(std::uint16_t id, std::uint16_t self, const std::vector<OtherReservation> & others)
+{
+  return std::any_of(others.begin(), others.end(), [&](const OtherReservation & o) {return o.point == id && o.agent < self;});
+}
 
 // task_result 的 detail 開頭是失敗碼（E_*）時拆出來；沒有時回傳空字串
 inline std::string failureCodeOf(const std::string & detail);
@@ -264,6 +300,32 @@ inline task_manager::Waypoint makeManualWaypoint(std::uint64_t id, double x, dou
   return w;
 }
 
+inline task_manager::Waypoint makePatrolWaypoint(const PatrolPoint & p, double dwell_s, double altitude_m)
+{
+  task_manager::Waypoint w;
+  w.id = p.name;
+  w.x = p.x;
+  w.y = p.y;
+  w.on_nav_fail = "skip_waypoint";
+  const std::string alt = altitude_m > 0.0 ? ",\"altitude_m\":" + std::to_string(altitude_m) : "";
+  task_manager::Task go;
+  go.action = "go_to";
+  go.params = {{"task_id", "0"}, {"step_index", "0"},
+    {"location_json", "{\"x\":" + std::to_string(p.x) + ",\"y\":" + std::to_string(p.y) + "}"}};
+  if (!alt.empty()) {
+    go.params["params_json"] = "{" + alt.substr(1) + "}";
+  }
+  w.tasks.push_back(go);
+  if (dwell_s > 0.0) {
+    task_manager::Task look;
+    look.action = "inspect";
+    look.params = {{"task_id", "0"}, {"step_index", "1"},
+      {"params_json", "{\"duration_s\":" + std::to_string(dwell_s) + alt + "}"}};
+    w.tasks.push_back(look);
+  }
+  return w;
+}
+
 inline std::string failureCodeOf(const std::string & detail)
 {
   if (detail.rfind("E_", 0) != 0) {
@@ -360,6 +422,19 @@ inline BT::NodeStatus ExecuteStep::onRunning()
       port_->progress(req_.task_id, phase::ARRIVED, req_.step_index, "arrived");
     } else if (cbba_ && req_.action == "inspect") {
       port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "has_observation");
+    } else if (cbba_ && req_.action == "track") {   // actions.yaml 的 effects：target_locked、has_observation
+      port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "target_locked");
+      port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "has_observation");
+      try {   // findings 的目標位置 → 宣告已定位（adapter 的 track 結果：{"kind":"track", …, "x", "y"}）
+        const YAML::Node f = YAML::Load(r->findings_json);
+        for (std::size_t i = 0; f.IsSequence() && i < f.size(); ++i) {
+          if (f[i]["kind"] && f[i]["kind"].as<std::string>() == "track" && f[i]["x"] && f[i]["y"]) {
+            port_->localize(req_.task_id, f[i]["x"].as<double>(), f[i]["y"].as<double>());
+            break;
+          }
+        }
+      } catch (const YAML::Exception &) {
+      }
     }
     task_manager::say("ExecuteStep", "✓ " + name + (r->detail.empty() ? "" : "：" + r->detail));
     return BT::NodeStatus::SUCCESS;
@@ -388,6 +463,21 @@ inline BT::NodeStatus HandleStepFailure::tick()
   }
   const std::string id = in.value().id;
   std::string why = g_ctx.last_error.empty() ? "INTERNAL_ERROR" : g_ctx.last_error;
+  if (!task_manager::isExternal(id)) {
+    // 例行巡邏的點（2026-11-26）：不回報。平台出事、adapter 不在 → 這一輪中止（node 層等平台恢復再接著巡）；
+    // 其他失敗（逾時等）跳過這個點、走下一個
+    g_ctx.last_error.clear();
+    for (const char * stop : {"E_LOW_BATTERY", "E_SAFETY_STOP", "E_COMM"}) {
+      if (why.rfind(stop, 0) == 0) {
+        g_ctx.abort_waypoint = id;
+        task_manager::say("HandleStepFail", "■ 巡邏點 " + id + " 中止這一輪：" + why);
+        return BT::NodeStatus::FAILURE;
+      }
+    }
+    g_ctx.results.push_back({id, "patrol", "FAILED", why});
+    task_manager::say("HandleStepFail", "⚠ 巡邏點 " + id + " 失敗、跳過：" + why);
+    return BT::NodeStatus::SUCCESS;
+  }
   // 被人用遙控器、地面站接管：照狗的 PREEMPTED_BY_MANUAL（5 s 不接、不算失敗），不用 E_SAFETY_STOP（STOPPED）
   if (why.find("PREEMPTED_BY_MANUAL") != std::string::npos) {
     why = "PREEMPTED_BY_MANUAL";
