@@ -1,0 +1,18 @@
+{
+  "_說明": "例行巡邏＋事件驅動（2026-11-28，取代 assign_random 的舊流程）。用法：python3 docker/itest/itest.py demo --world yard --scenario patrol_events --seed 7 --dog bt。1. 例行巡邏：三台無人機各巡自己的路線（worlds.yard.uav_patrol：uav1 西、uav2 南、uav3 北），三隻狗照伯宇的巡檢線巡；都不是 CBBA 任務。2. 巡檢需求 I1～I3（值班、排程提出）：位置照 placement 隨機，經 fixed_camera.py 送 operator_request → event_manager 的 inspection_request → 規劃器展開 inspection_point（不限平台）→ 閘道注入 → CBBA 決定無人機或狗（D8）。3. 火 F1：隨機、放在有人會經過的範圍（巡邏路線、狗的巡檢線、固定監視器），無人機、狗、監視器誰先看到都只送偵測 → fire_response（狗地面確認、無人機空中監看到狗做完，D2～D4）。4. 入侵者 P1：在高壓區 Z_HV_A 裡沿 y = 15 從 x −20 走到 0（cam_n 看得到）→ person 偵測（track 固定）→ perimeter_intrusion：無人機 track、兩隻狗前後包夾、觀察員（D9）。5. 人工指派 M1：照舊 ManualOverride（不經過閘道，使用者 11/27），挑一台巡邏中的無人機去隨機點停 8 s，影片看得到 Manual。時間、位置照 --seed 重現。",
+  "requests": [
+    {"name": "I1", "random": true, "at_range": [15, 30]},
+    {"name": "I2", "random": true, "at_range": [70, 100]},
+    {"name": "I3", "random": true, "at_range": [140, 180]}
+  ],
+  "fires": [
+    {"name": "F1", "random": true, "at_range": [40, 70]}
+  ],
+  "intruders": [
+    {"name": "P1", "path": [[-20.0, 15.0], [0.0, 15.0]], "speed": 0.5, "stay": 20, "at_range": [110, 130]}
+  ],
+  "manuals": [
+    {"name": "M1", "target": "busy", "random": true, "duration": 8, "at": 50, "delay_range": [0, 10]}
+  ],
+  "timeout": 900
+}

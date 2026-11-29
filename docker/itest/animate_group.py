@@ -92,6 +92,17 @@ WHY = {"in_bundle": "WINNER", "bid": "LOWER_BID", "locked": "LOCKED", "inactive"
        "infeasible": "INFEASIBLE", "unsupported_action": "UNSUPPORTED"}
 ZONES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "site-config", "yard", "zones.geojson")
 BOTTOM = 0.035        # 畫面最下面留白（播放器的進度列）；2026-11-20 使用者：0.12 太空，畫面擠
+# 影片設定（2026-11-27，itest demo 也用這個版面）：group_plan.json 的 "video" 有的話蓋掉場景、項目名稱、片頭、結果頁的文字
+#   {title, lines: [片頭的字…], scenes: [{id, title, note, codes}], names: {項目: 英文名}, codes: [結果頁的項目], limits: 結果頁下面的字}
+PROFILE = {}
+
+
+def apply_profile(video):
+    PROFILE.update(video)
+    SCENES[:] = [(sc["title"], sc.get("note", ""), [("", sc["id"])]) for sc in video.get("scenes", [])]
+    SCENE_CODES.clear()
+    SCENE_CODES.update({sc["id"]: sc.get("codes", []) for sc in video.get("scenes", [])})
+    NAMES.update(video.get("names", {}))
 
 
 def load(out):
@@ -200,6 +211,7 @@ class State:
     def __init__(self, plan):
         self.vehicles = {int(k): v for k, v in plan["vehicles"].items()}
         self.pos, self.trail, self.cur, self.gates, self.mode, self.closed = {}, {}, {}, {}, {}, {}
+        self.patrol = {}         # 例行巡邏中的點（itest demo，2026-11-28：無人機 patrol_goal、狗 BT 的「去 A2」）
         self.offline, self.arrived = set(), set()
         self.detections = {}     # 偵測編號 -> {t, vid, x, y, label, path, status, t_status}（2026-11-22：可移動、可標誤報）
         self.timer = None        # (開始時刻, 名稱, 期限)
@@ -227,12 +239,14 @@ class State:
             (self.offline.add if e["hold"] else self.offline.discard)(v)
         elif k == "body_mode":
             self.mode[v] = e["mode"]
+        elif k == "patrol" and v in self.vehicles:
+            self.patrol[v] = e.get("point", "")
         elif k == "note":
             if e.get("event") == "detection":
                 d = e.get("det") or f"{e.get('vehicle')}:{e['x']}:{e['y']}"
                 self.detections[d] = {"t": e["t"], "vid": e.get("vehicle"), "x": e["x"], "y": e["y"],
                                       "label": e.get("label", ""), "path": [(e["x"], e["y"])], "status": "",
-                                      "t_status": None}
+                                      "t_status": None, "by": e.get("by")}
             elif e.get("event") == "det_move" and e.get("det") in self.detections:
                 d = self.detections[e["det"]]
                 d["x"], d["y"] = e["x"], e["y"]
@@ -359,6 +373,13 @@ def draw_card(fig, plan, report, scene, info):
     ax.set_xlim(0, 1)     # 固定：圖例的圖示會把自動範圍拉走，文字跑到畫面外（2026-11-20）
     ax.set_ylim(0, 1)
     ax.set_autoscale_on(False)
+    if info["kind"] == "title" and PROFILE:
+        ax.text(0.5, 0.80, PROFILE.get("title", ""), ha="center", fontsize=26, fontweight="bold")
+        for i, line in enumerate(PROFILE.get("lines", [])):
+            ax.text(0.5, 0.68 - 0.08 * i, line, ha="center", fontsize=14 if i == 0 else 12,
+                    color="#111111" if i == 0 else "#555555")
+        legend(ax, 0.10, 0.28)
+        return
     if info["kind"] == "title":
         ax.text(0.5, 0.80, "Team CBBA integration test  (G0 - G21)", ha="center", fontsize=26, fontweight="bold")
         nu = sum(v["platform"] == "uav" for v in plan["vehicles"].values())
@@ -385,10 +406,12 @@ def draw_card(fig, plan, report, scene, info):
         ax.text(0.5, 0.46, "covers  " + "  ".join(dict.fromkeys(info["ids"])), ha="center", fontsize=14,
                 family="monospace")
         return
-    ax.text(0.5, 0.93, "Results  G0 - G21, events", ha="center", fontsize=24, fontweight="bold")
+    ax.text(0.5, 0.93, PROFILE.get("results_title", "Results  G0 - G21, events"), ha="center", fontsize=24,
+            fontweight="bold")
     res = {c: v[0] for c, v in report.items()} or plan.get("results", {})
-    codes = ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12", "G13", "G14", "G14D",
-             "G15", "G15R", "G16", "G17", "G18", "G19", "G20", "G21A", "G21B", "E3", "E5", "E6", "E9", "EP1", "EP2"]
+    codes = PROFILE.get("codes") or [
+        "G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9", "G10", "G11", "G12", "G13", "G14", "G14D",
+        "G15", "G15R", "G16", "G17", "G18", "G19", "G20", "G21A", "G21B", "E3", "E5", "E6", "E9", "EP1", "EP2"]
     for i, c in enumerate(codes):
         col, row = i // 11, i % 11
         st = res.get(c, "not run")
@@ -401,9 +424,9 @@ def draw_card(fig, plan, report, scene, info):
         if lat is not None:
             ax.text(x + 0.255, y, f"{lat:.1f} s", fontsize=9, color="#555555")
     n_pass = sum(v == "PASS" for v in res.values())
-    ax.text(0.5, 0.17, "Configured limits: takeover P0 10 s / P1 15 s / P2-P3 30 s,  group recovery 10 s,  "
-            "P0 watchdog 10 s,  group commit 30 s,  assign_hold 0.4 s,  lost 1.5 s", ha="center", fontsize=11,
-            color="#555555")
+    ax.text(0.5, 0.17, PROFILE.get("limits", "Configured limits: takeover P0 10 s / P1 15 s / P2-P3 30 s,  "
+            "group recovery 10 s,  P0 watchdog 10 s,  group commit 30 s,  assign_hold 0.4 s,  lost 1.5 s"),
+            ha="center", fontsize=11, color="#555555")
     ax.text(0.5, 0.10, f"{n_pass} / {len(res)} PASS   (items not run are not marked PASS; times = measured latency)",
             ha="center", fontsize=13)
 
@@ -584,6 +607,8 @@ def agent_view(st, tasks, vid, focus, group, latest, t):
         return "-", "Manual", "MANUAL", True
     if cur and cur in tasks:
         return "-", "Busy", f"on {tasks[cur]['label']}", False
+    if not cur and st.patrol.get(vid):       # 沒有 CBBA 任務、在例行巡邏（demo）
+        return "-", "Patrolling", st.patrol[vid], False
     if vid in latest:
         bid, why, winner = latest[vid]
         if why in BLOCKING:
@@ -758,7 +783,7 @@ def draw(fig, plan, report, bids, zones, st, tasks, scene, stage, seg, t, info, 
         labels.put(f["x"], f["y"], f"{f['label']} · P{f['priority']}" + (" (opt)" if f["optional"] else ""), size=9.5,
                    own=13, color="#9ca3af" if closed else "#111827", zorder=3, key=f"t{tid}")
     for key, d, color in dets:
-        who = st.vehicles.get(d["vid"], {}).get("name", "?")
+        who = st.vehicles.get(d["vid"], {}).get("name") or d.get("by") or "?"   # 固定監視器不是載具（demo，2026-11-27）
         if d["status"] == "rejected":
             text, color = "false alarm - rejected", FAIL_RED
         else:
@@ -942,6 +967,8 @@ def main():
     ap.add_argument("--slow", type=float, default=SLOW, help="全部時間的倍數（1 = 原速；越大越慢）")
     args = ap.parse_args()
     plan, events = load(args.out)
+    if plan.get("video"):
+        apply_profile(plan["video"])
     if not plan["segments"]:
         raise SystemExit("group_plan.json 沒有測試段落")
     for i, s in enumerate(plan["segments"]):

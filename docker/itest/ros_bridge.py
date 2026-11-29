@@ -45,6 +45,19 @@ def standoff_of(spec_json):
     return 0.0
 
 
+def goto_location_of(spec_json):
+    """current_task.spec 第一步 go_to 的 location（2026-11-28 起展開器把站位寫在這裡、拿掉 standoff_m）；沒有 → None"""
+    try:
+        steps = json.loads(spec_json).get("steps") or []
+        first = steps[0] if steps else {}
+        loc = first.get("location") if first.get("action") == "go_to" else None
+        if isinstance(loc, dict) and "x" in loc and "y" in loc:
+            return float(loc["x"]), float(loc["y"])
+    except (ValueError, TypeError, AttributeError, IndexError):
+        pass
+    return None
+
+
 def qos_of(spec, depth=20):
     return QoSProfile(
         depth=spec.get("depth", depth),
@@ -72,8 +85,11 @@ class Bridge(Node):
         # announced（task_announced：這台知道的任務）、path（cbba_path：這台的 bundle）給弱網測試算「每台該收到幾個任務」
         # （2026-10-27）；設定裡沒有就不訂（換成別人的 CBBA Node 時）
         # teammates（2026-11-16，itest group：CB-4 的同組角色與 gate）
+        # progress（task_progress）、demo（with_px4）時的 robot_state（mode）與 patrol_goal（2026-11-28：影片的 Agent 狀態
+        # 要 Executing、Manual、Patrolling）
         watch = ["assigned", "result", "new_task"] + \
-            [k for k in ("closed", "announced", "path", "tx", "teammates") if k in topics] + \
+            [k for k in ("closed", "announced", "path", "tx", "teammates", "progress") if k in topics] + \
+            ([k for k in ("robot_state", "patrol_goal") if k in topics] if with_px4 else []) + \
             (["px4_position", "px4_status"] if with_px4 else []) + \
             (["px4_battery"] if with_px4 and "px4_battery" in topics else [])
         self.subs = []
@@ -96,6 +112,10 @@ class Bridge(Node):
                 self.subs.append(self.create_subscription(
                     get_message(topics["robot_state"]["type"]), dog["state_topic"].format(ns=u["ns"], id=u["id"]),
                     lambda m, d=u["id"]: self.on_dog(d, m), qos_of(topics["robot_state"])))
+            if "progress" in topics:
+                self.subs.append(self.create_subscription(
+                    get_message(topics["progress"]["type"]), topics["progress"]["name"].format(ns=u["ns"], id=u["id"]),
+                    lambda m, d=u["id"]: self.on_msg("progress", d, m), qos_of(topics["progress"])))
             if dog.get("current_topic"):
                 self.subs.append(self.create_subscription(
                     get_message(topics["assigned"]["type"]), dog["current_topic"].format(ns=u["ns"], id=u["id"]),
@@ -145,6 +165,25 @@ class Bridge(Node):
         if kind == "px4_status":
             self.emit({"kind": "status", "uav": vid, "armed": msg.arming_state == 2, "nav": msg.nav_state})
             return
+        if kind == "progress":
+            self.emit({"kind": "progress", "uav": vid, "task_id": int(msg.task_id), "phase": int(msg.phase),
+                       "step": int(msg.step_index), "milestones": list(msg.milestones)})
+            return
+        if kind == "robot_state":      # 只記 mode 的變化（無人機：BT 的 bt_mode，bridge 照抄）
+            mode = int(msg.mode)
+            if self.last_pos.get(("mode", vid)) != mode:
+                self.last_pos[("mode", vid)] = mode
+                self.emit({"kind": "mode", "uav": vid, "mode": mode})
+            return
+        if kind == "patrol_goal":      # 無人機 BT 的例行巡邏點預約：{"point": 點名, "hold_s"}；point 空 = 沒在巡
+            try:
+                point = json.loads(msg.data).get("point", "")
+            except ValueError:
+                point = ""
+            if self.last_pos.get(("patrol", vid)) != point:
+                self.last_pos[("patrol", vid)] = point
+                self.emit({"kind": "patrol", "uav": vid, "point": point})
+            return
         if kind == "tx":
             # cbba_node 送出位元組的累計 [全部, 重傳, 轉送]（2026-11-09，第 5 週頻寬圖），每 0.2 s 一筆，只記數字
             self.emit({"kind": "tx", "uav": vid, "d": [int(x) for x in msg.data]})
@@ -159,13 +198,13 @@ class Bridge(Node):
                 if tid != b["task"] or goal != b.get("goal"):   # 新任務，或同一個任務改版換了位置
                     # 站開（2026-11-25，和狗 BT 同一套）：第一步 go_to 的 standoff_m → 停在目標前那麼遠，
                     # 方向是收到任務時自己的位置連到目標；已經比那更近就站在原地
-                    target = goal
+                    target = goto_location_of(msg.spec) or goal   # 展開器算好的站位（2026-11-28）
                     standoff = standoff_of(msg.spec)
                     dx, dy = goal[0] - b["x"], goal[1] - b["y"]
                     d = (dx * dx + dy * dy) ** 0.5
-                    if standoff > 0.0:
+                    if standoff > 0.0:   # 舊的 spec：go_to 帶 standoff_m、location 是目標
                         target = (b["x"], b["y"]) if d <= standoff else \
-                            (goal[0] - dx / d * standoff, goal[1] - dy / d * standoff)
+                            (target[0] - dx / d * standoff, target[1] - dy / d * standoff)
                     b.update(task=tid, goal=goal, target=target, arrived=False,
                              path=plan_path((b["x"], b["y"]), target, self.blocks.get(b["platform"], [])))
         self.emit({"kind": kind, "uav": vid, "msg": message_to_ordereddict(msg)})
