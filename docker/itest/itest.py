@@ -4851,8 +4851,10 @@ class DemoSuite(UavSuite):
             pass
         return 1.2
 
-    def check_cbf(self, t_from, t_to, plan):
-        """D7：任務開始到結束（含回起飛點）在空中的兩台之間的最近水平距離，和 BT 印的每次接近（「避碰：這次最接近鄰機」）"""
+    def check_cbf(self, t_from, t_to, plan, t_ref=None):
+        """D7：t_from 到 t_to 在空中的兩台之間的最近水平距離，和 BT 印的每次接近（「避碰：這次最接近鄰機」）。
+        2026-11-29 起 t_from 是整段紀錄的開頭（含起飛後同時出發那段；原本從 CBBA 開始，看不到起飛後的交叉）；
+        只算兩台都在巡檢高度附近的位置。時間標示以 t_ref（CBBA 開始）為 0，起飛那段是負的"""
         run, res = self.run, self.res
         safe = self.safe_radius(plan.get("exec_args"))
         alt = self.cfg["uav"]["altitude"]
@@ -4865,7 +4867,7 @@ class DemoSuite(UavSuite):
                 if o != e["uav"] and abs(t - e["t"]) < 0.3:
                     dd = math.hypot(x - e["x"], y - e["y"])
                     if best is None or dd < best[0]:
-                        best = (dd, e["t"] - t_from, min(o, e["uav"]), max(o, e["uav"]))
+                        best = (dd, e["t"] - (t_from if t_ref is None else t_ref), min(o, e["uav"]), max(o, e["uav"]))
         close = []
         for v in self.env.ids:
             try:
@@ -4879,7 +4881,9 @@ class DemoSuite(UavSuite):
             return
         ok = best[0] >= 0.9 * safe
         res.add("D7", "CBF 避碰：空中兩台的最近水平距離", "PASS" if ok else "FAIL",
-                f"最近 {best[0]:.2f} m（uav{best[2]}–uav{best[3]}，開始後 {best[1]:.1f} s；safe_radius {safe:g} m，"
+                f"最近 {best[0]:.2f} m（uav{best[2]}–uav{best[3]}，" +
+                (f"CBBA 開始後 {best[1]:.1f} s" if best[1] >= 0 else f"CBBA 開始前 {-best[1]:.1f} s（起飛後）") +
+                f"；從起飛開始算；safe_radius {safe:g} m，"
                 f"門檻 0.9 × safe_radius）；BT 記到的接近 {len(close)} 次" +
                 (f"：{'、'.join(f'uav{v} {x:.2f} m' for v, x in close)}" if close else
                  "（BT 只在鄰機進到 1.5 × safe_radius 內才記；CBF 在更遠處就繞開時這裡是 0，要看影片的路徑）"))
@@ -5290,7 +5294,7 @@ class DemoSuite(UavSuite):
         else:
             res.add("D5", "全部做完後回到起飛點上空", "PASS" if all(at_home(v) for v in ids) else "FAIL",
                     "；".join(home_rows))
-        self.check_cbf(t0, time.time(), plan)
+        self.check_cbf(0.0, time.time(), plan, t_ref=t0)   # 從起飛就算（2026-11-29）
         self.check_blackout(plan, t0)
         if plan.get("blackout"):
             # 斷網的時間軸圖（2026-11-09，plot_blackout.py）要 demo_plan.json：先寫一次（結尾會再寫完整的）
