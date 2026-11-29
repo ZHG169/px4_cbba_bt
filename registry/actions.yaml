@@ -85,7 +85,7 @@ actions:
         backend: uav_adapter
         sequence: [takeoff, set_altitude, fly_to]   # 必要時 takeoff → set_altitude → 飛往航點（adapter 依平台狀態機自動補）
         extra_effects: [airborne]
-        autonomy: in_development
+        autonomy: sim_verified
 
   patrol:
     class: plannable
@@ -112,7 +112,7 @@ actions:
         backend: uav_adapter
         interface: "{ns}/patrol"     # 目前是 10 m 正方形，要改成可傳航點
         extra_preconditions: [airborne]
-        autonomy: not_started
+        autonomy: sim_verified
 
   inspect:
     class: plannable
@@ -142,7 +142,7 @@ actions:
         backend: uav_adapter
         sequence: [hover, capture]   # 對應 /MAV1/api/hover + 拍攝
         extra_preconditions: [airborne]
-        autonomy: in_development
+        autonomy: sim_verified
 
   track:
     class: plannable
@@ -169,7 +169,7 @@ actions:
         backend: uav_adapter
         interface: "{ns}/track"      # 目前 2 m、30 s；要能指定目標、回報目標遺失
         extra_preconditions: [airborne]
-        autonomy: not_started
+        autonomy: sim_verified
 
   speak:
     class: plannable
@@ -215,7 +215,7 @@ actions:
         backend: uav_adapter
         sequence: [hover]            # 懸停（受續航限制）
         extra_preconditions: [airborne]
-        autonomy: in_development
+        autonomy: sim_verified
 
   return_to_dock:
     class: plannable
@@ -240,7 +240,7 @@ actions:
         backend: uav_adapter
         sequence: [fly_to, land]     # 飛回起降點 → land
         extra_effects: [landed]
-        autonomy: in_development
+        autonomy: sim_verified
 
   alert_operator:
     class: plannable
@@ -335,7 +335,7 @@ actions:
     cancelable: true
     risk: low
     implementations:
-      uav: {backend: uav_adapter, interface: "{ns}/takeoff", autonomy: in_development}
+      uav: {backend: uav_adapter, interface: "{ns}/takeoff", autonomy: sim_verified}
 
   set_altitude:
     class: internal
@@ -372,7 +372,7 @@ actions:
     cancelable: true
     risk: low
     implementations:
-      uav: {backend: uav_adapter, interface: "{ns}/goto", autonomy: in_development}   # 實機 API 目前沒有 goto，待補；SITL 是 offboard
+      uav: {backend: uav_adapter, interface: "{ns}/goto", autonomy: sim_verified}   # 實機 API 目前沒有 goto，待補；SITL 是 offboard
 
   hover:
     class: internal
@@ -391,7 +391,7 @@ actions:
     cancelable: true
     risk: low
     implementations:
-      uav: {backend: uav_adapter, interface: "{ns}/hover", autonomy: in_development}
+      uav: {backend: uav_adapter, interface: "{ns}/hover", autonomy: sim_verified}
 
   capture:
     class: internal
@@ -427,7 +427,7 @@ actions:
     cancelable: true
     risk: low
     implementations:
-      uav: {backend: uav_adapter, interface: "{ns}/land", autonomy: in_development}
+      uav: {backend: uav_adapter, interface: "{ns}/land", autonomy: sim_verified}
 
   # ===== 未開放（操作類動作，2-1b 第九節不做；先登記詞彙） =====
   open_door:

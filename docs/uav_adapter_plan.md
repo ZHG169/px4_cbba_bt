@@ -129,13 +129,84 @@ cbba_node ─current_task（spec 的 steps）→ 無人機 BT（ExecuteSteps）�
 | `comm`、`loss`、`group` | 不受影響（不跑真的無人機 BT） | — |
 | `cbba_uav.sh` | `EXECUTOR=task_manager` 要同時起 adapter | `task_manager` 改成「adapter ＋ BT」；`EXECUTOR=adapter` 保留給只測 adapter |
 
+### 3.4b itest 的改法（11/26 寫好、待測）
+
+| 項目 | 內容 |
+|---|---|
+| adapter 的偵測 | 看得到的火每 `detection_period`（0.5 s）送一次 Detection（track_id = tag），log 只印第一次：event_manager 要「持續 5 s」的串流才成立火警事件，只送一次會消退。`test_step_executor` 的 inspect 測試改成檢查串流 |
+| `GcsPipeline`（itest.py） | cbba_gcs 起閘道（`group.gateway_start`）＋event_manager（`pipeline.events_start`，不開 VLM）；`air_task` 注入巡檢點（go_to → inspect）、`cancel`、讀 `/gcs/detections`、`/gcs/incidents`、`/gcs/task_orphaned` |
+| `uav`（U0～U6） | U0 閘道＋event_manager 上線；任務全部由閘道注入；**U3 改成「看到火 → Detection → event_manager 派 fire_response」**（偵測筆數、位置誤差、事件狀態與角色；這組沒有狗，派出的角色測完取消）；U4 誘餌：沒有火的偵測、沒有火警事件 |
+| `demo` | G、T 由閘道注入；火不論誰看到都只送偵測：無人機（adapter）、狗（`dog_watch` 改成用狗的身分送偵測串流）、**固定監視器**（`fixed_camera.py` 在 cbba_gcs，`demo.fixed_cameras`，yard 預設 `cam_n` (−10, 22)、`cam_s` (20, −22)、半徑 15 m）；`pipeline_watch` 把 event_manager 派的地面角色轉寫成 events.jsonl 的 new_task（發現者 = 最早的偵測），D2、D3、動畫照舊；**D4 改成「fire_response 的空中監看角色由無人機完成（或 optional 被略過）」**；結束條件多等空中監看做完。舊的「發現的那台懸停監控到狗處理完」、side 模式的轉向檢查拿掉 |
+
+### 3.4c 無人機的例行巡邏（11/26 寫好、待測；使用者：G1～G3 改成三台固定巡邏，有任務時切換）
+
+| 項目 | 內容 |
+|---|---|
+| BT | 參數 `patrol_file`（YAML：`points` [[x, y]…] 或 [{name, x, y}…]、`dwell_s`、`altitude_m`）、`patrol_start`（預設依機號錯開）、`patrol_backoff_s`（5）。沒有任務時照路線巡，每點 go_to → inspect（交給 adapter，task_id 0，不回報、不發進度），走完一輪從頭；CBBA 任務、人工指派照骨架插隊（被打斷的點放回後面），做完接著巡。巡邏點一般失敗跳過；E_LOW_BATTERY／E_SAFETY_STOP／E_COMM 中止這一輪，等 backoff 後從中止的點接著巡。**急停解除、被接管後切回、adapter 恢復時自動接著巡**（狗要 /start_mission）；低電量返航後平台鎖住，不再巡。只有巡邏的一輪不印整份報告 |
+| 啟動 | `cbba_uav.sh` 的 `PATROL_FILE` → BT 的 `patrol_file` |
+| 單元 | `test_skeleton`：`PatrolPointIsGoToThenInspect`、`PatrolRunsQuietlyAndTaskInterruptsThenResumes`、`PatrolPointFailureSkipsButPlatformStopAbortsRound` |
+| itest demo | `demo.routine_patrol`（預設 true）：寫 `uav_patrol.yaml`（G1 → G2 → G3，三台共用、起點錯開）；G1～G3 不再建成 CBBA 任務（情境檔裡的也跳過）；人工指派的 busy 包含巡邏中的；**D5 改成「三台巡 G1～G3，有任務時切換、做完接著巡」**（不再等回起飛點）；M2 改成新流程的說明 |
+
+### 3.4d 巡邏點預約（11/27 完成：單元＋demo `20261127_163524_demo` D7 1.21 m、D5 PASS；D7 的修正，使用者的結論一）
+
+D7（`20261127_002554_demo`）：uav2、uav3 同時停在 G2 上空、0.75 m。原因是三台共用 G1 → G2 → G3，被任務打斷的回來從被打斷的點接著巡，
+起點錯開的間隔就消失了——是巡邏恢復的問題，不是 CBBA 分配錯誤。
+
+| 項目 | 內容 |
+|---|---|
+| 位置廣播 `flight_beacon` | 版本 2、46 B：最後加 `patrol_goal`（點名的 FNV-1a 16 位元 `patrolPointId`，0 = 沒有）、`patrol_hold`（預約還剩幾秒，0.1 s 單位；用剩下的時間，不用對時）；照樣收版本 1（42 B，沒有預約）。`NeighborTable::reservations` |
+| adapter | 收 `/uavN/patrol_goal`（BT，JSON `{point, hold_s}`）放進位置廣播；`/uavN/patrol_reservations`（別台還沒到期的預約，每 0.5 s） |
+| BT | 一次只載入一個巡邏點；`pickPatrolPoint`：從下一個點起找沒被別台預約的；手上的巡邏點每 1 s 續約（`patrol_hold_s` 5 s 後到期）；`patrolConflict`：同時預約同一點 → 機號大的讓、halt、改選下一個；全部被預約 → 原地 `wait` `patrol_wait_s`（3 s）再選；任務插隊時被打斷的巡邏點丟掉（`dropQueuedPatrol`），做完重新選；點失敗、跳過時換下一個點（不一直重試同一點） |
+| 單元 | `test_flight_beacon`（版本 2 往返、到期、版本 1 相容）、`test_skeleton`（`PatrolReservation` 2 項） |
+| 驗收（重跑 demo） | D7 最近距離 ≥ 0.9 m；D5 任務中斷後重新加入巡邏；不會長時間停住 |
+
+跨任務的空間排程（使用者的結論二：Planner 候選站位、TaskSpec `location`、Gateway 時空衝突、`spatial_mutex_group`、`TaskProgress.WAITING_FOR_SPACE`）列為下一階段，D7 通過後另外用「兩個不同類型、位置接近、時間重疊的正式任務」建測試。
+
+### 3.4e demo 的影片改用 group 的版面（11/27，使用者）
+
+`demo.mp4` 改由 `animate_group.py` 畫（左地圖卡、右任務卡＋相關 Agent、檢查點列、片頭、結果頁）。demo 結束時
+`DemoSuite.write_group_video` 把資料轉成 group 的格式放在 `group_video/`：狗的 `dog`／`dog_assigned` 改寫成 `pos`／`assigned`、
+mode 變化 → `body_mode`、每個火第一筆偵測 → 偵測標記（固定監視器標監視器 id）、任務（CBBA 任務 P1、fire_response 的地面／空中角色 P0、
+人工指派）、檢查點（D2、D3、D1 照實際時刻，其他在結尾）、`node_*.log`（出價表）。`animate_group.py` 讀 `group_plan.json` 的 `video`
+（片頭、場景、項目名稱、結果頁）；沒有時照舊是 group 的內容。舊的 `animate_demo.py` 不再呼叫（檔案留著）。
+
+### 3.4f demo 照新流程重整（11/28，使用者看 `20261127_213250_demo` 影片後的五點；寫好、待測）
+
+**定位（使用者 11/29）**：`scenarios/patrol_events.json` 是 **M1 的驗收 demo**。M1 的條件（adapter 的五個動作、可取消、有回饋）已由
+`uav_bt_sitl.sh`、`uav_m1_sitl.sh` 驗過；demo 會跟著改，是因為**任務行為改了**（例行巡邏、任務經規劃器、事件派角色、
+optional 角色由執行者結束、站位由規劃器算），驗收要看改完之後的整套行為在 Gazebo＋PX4＋狗 BT 上成立。舊的 `assign_random`
+留著（照舊流程設計，不再當驗收用）。
+
+| # | 問題 | 做法 |
+|---|---|---|
+| 1 | 無人機巡邏照狗：每台固定路線；G1～G3 被重複注入成 CBBA 任務（bug） | `worlds.yard.uav_patrol`：uav1 西 G1→W2→W3、uav2 南 G2→S2→S3、uav3 北 G3→N2→N3；itest 寫 `uav_patrol_<機號>.yaml`（`start: 0`），`cbba_uav.sh` 的 `PATROL_FILE` 把 `{id}` 換成機號；情境檔裡是巡邏點的任務照名稱跳過；D5 看每台自己的路線 |
+| 2 | 空中監看結束記成 skipped | 閘道 O3：有正式指派的 optional 角色等執行者自己做完（`optional_finish_grace_s` 30 s 後才略過）；無人機 BT 從 teammates 看到必要角色都 DONE 就結束、回報成功；fire_response 空中監看 inspect 10 → 60 s（盯到狗做完） |
+| 3 | 狗走進禁區（站位由狗 BT 退 standoff 算） | 展開器 `standPoint` 算站位寫進 `go_to.location`、拿掉 `standoff_m`（`l5_l6_plan.md` 4.9）；ros_bridge 的假身體照 go_to.location 走；Nav2 keepout 列為對接清單第 7 項 |
+| 4 | 影片右下角 Agent 狀態不變（沒有 Manual、Executing、Waiting） | ros_bridge 多記 `task_progress`（狗也記）、無人機的 `robot_state` mode、`patrol_goal`；轉換時補 teammates、進度 → 到場、mode → Manual、巡邏點 → 新狀態 Patrolling（狗的巡邏點讀狗 BT 的 log） |
+| 5 | 情境照舊流程（任務沒經過規劃器、只有火） | 新情境 `scenarios/patrol_events.json`：巡檢需求 I1～I3（新事件類型 `inspection_request`＋偵測器 `operator_request`〔source kind `operator`〕＋範本 `inspection_point`〔不限平台〕：`fixed_camera.py` 送需求 → event_manager → 規劃器 → 閘道）、火 F1、入侵者 P1（Z_HV_A 裡走，`cam_n` 看到 → `perimeter_intrusion`）、人工指派 M1（照舊 ManualOverride）。`fixed_camera.py` 改成讀現場狀態 `world_now.json`（火、人、需求）。新檢查 D8（巡檢需求經規劃器做完）、D9（入侵 → 狗到場、無人機追蹤）；D1 只在有直接注入的任務時檢查 |
+
+順帶補的：入侵範本前後包夾的狗要等無人機宣告 `target_localized`——無人機 BT 在 track 成功後用 findings 的目標位置送
+`incident_update`（`declares_localized`）；展開器也替 track 填 location（目標最後出現的位置，adapter 沒有目標來源會拒絕）。
+
 ### 3.5 測試計畫
 
 1. 單元：`ExecuteStep` 葉節點（假的 Action server）：依序執行、哨兵 halt 時取消、失敗碼傳到 task_result、gate 沒開停住、舊型任務轉 steps。
 2. SITL 手動：閘道注入新型任務（`inject_task` 帶 spec）→ 無人機 BT → adapter 執行 → `task_progress` → 完成。
 3. itest：照 3.4 改 `uav`、`demo`；新增「UAV＋閘道＋event_manager」的火警流程（UAV 發 Detection → 事件 → 地面角色給狗、空中角色給 UAV）。
 
-## 4. 第三步：patrol、track（之後）
+## 4. 第三步：patrol、track（11/27 完成：單元＋SITL `uav_m1_sitl.sh` P1～P3、T1～T3）
+
+| 動作 | 做法 |
+|---|---|
+| patrol | `params.waypoints`（[[x, y]…] 或 [{x, y}…]）或 `params.area`（adapter 的 `zones_file`，預設環境變數 `CBBA_SITE_DIR`/zones.geojson；區域的頂點當航點，同假 adapter）；`loops` 圈（預設 1）；每點到了就下一點、不停留；進度 = 已到的點數 / 全部 |
+| track | 目標：object `agent:<機號>`（鄰機在 CBBA 的位置：本機 cbba_node 的 `/uavN/agent_presence`，`cbba_uav.yaml` 打開 `publish_agent_presence`；SITL 跟一隻狗）或 location（目標最後出現的位置，位置更新靠閘道改版、BT 重送這一步）。停在目標旁 `distance_m`（預設 2）、巡檢高度；第一次到位（1.5 m 內）算鎖定，鎖定後 `duration_s`（預設 30）成功（findings `{"kind":"track",…}`）；目標位置 `track_lost_s`（5 s）沒有更新 → `E_TARGET_LOST` |
+| BT | track 成功回報 `target_locked`、`has_observation` |
+| 單元 | `test_step_executor`：`PatrolFliesWaypointsForLoops`、`TrackFollowsMovingAgentThenLosesIt` |
+| SITL | `uav_px4_bt/test/uav_m1_sitl.sh`（P1～P3、T1～T3；假狗機號 60，在 uav1 容器） |
+| 還沒做 | 註冊表 `actions.yaml` 的 patrol、track 的 uav 實作還是 `not_started`：SITL 通過後再改成 `in_development`（會讓 itest group 的無人機開始能接含 track 的角色，要一起重跑 group）；實機改跟 Detection 的 track_id；Node-RED 後端（M4） |
+
+### 原本的規劃
+
 
 - patrol：`waypoints` 依序飛、`loops` 圈；`area`（區域巡查）用區域的外框產生航點。
 - track：SITL 跟一隻狗（`object` = 狗的機號）；狗的位置從閘道或本機 cbba_node 的 `agent_presence`（無人機的 cbba_node 打開 `publish_agent_presence`）；實機改跟 Detection 的 track_id。

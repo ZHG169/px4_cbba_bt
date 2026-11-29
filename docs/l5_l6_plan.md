@@ -56,7 +56,7 @@ DISPATCHED／ON_SITE ──P0 逾時沒人得標、整組失效、值班升級�
 | 項目 | 做法（起始值照 `event_types.yaml`） |
 |---|---|
 | 偵測進來 | 依 label 找偵測器、事件類型；`score < min_score` 丟掉；`trigger` 不符的丟掉，包括 `zone_attr`（偵測位置所在區域要有這個屬性）和 `time_rule`（`off_hours` 等，時段用節點參數） |
-| L3 關聯 | 同一事件類型、`associate.dt_s` 內、`associate.r_m` 內（或同 `track_id`）、還沒結案的事件 → 併進去（加來源、更新位置）；否則開新的候選 |
+| L3 關聯 | 同一事件類型、還沒結案的事件：同 `track_id` 優先；沒有 track_id 時 `associate.r_m` 內最近的那個（**2026-11-27 起不看隔多久**：原本超過 `dt_s` 就開新事件，處理完還沒結案的火被巡邏的無人機再看到會再派一次）；`dt_s` 只用在雙方 track_id 不同時（dt_s 內才沿用）→ 併進去（加來源、更新位置）；否則開新的候選 |
 | L2 累積 | **照 2-1 原文用 log-odds**：`s ← λ·s + log(p/(1−p))`，`s ≥ θ_on` 持續 `min_duration_s` 成立，`s < θ_off` 取消候選（遲滯）。`event_types.yaml` 現在的說明寫「加 score」，要改成 log-odds（見第 6 節決定 3） |
 | 融合信心 | 沒有 VLM：`p = sigmoid(s)`；有 VLM：用 VLM 校準後的信心（介面先帶 `confidence`，校準之後做） |
 | L4 VLM 驗證 | 有 `vlm` 的事件類型：發 `/gcs/vlm_request`，等 `/gcs/vlm_result`（verdict confirmed／rejected／uncertain＋confidence）。`timeout_s` 到了照 2-1 退化：P0（火、煙）直接用 L2 的信心；P2（遺留物）延後再試一次。現在沒有 VLM，測試用假的 VLM 節點回結果 |
@@ -143,7 +143,7 @@ rules:
 
 **B1（2026-11-23 測過）**：`swarm_events/incident_manager.hpp/.cpp`（`IncidentManager`，不依賴 ROS、不注入）：
 - 偵測 → 偵測器、label、min_score → 事件類型 → 觸發條件（zone_attr、time_rule；上班時段 `on_hours` 8～18 時）
-- L3 關聯：同類型、沒結案、`associate.dt_s`、`r_m` 內或同一個 track_id → 併進去（位置跟著最新的偵測）
+- L3 關聯：同類型、沒結案、同一個 track_id 優先，否則 `r_m` 內最近的（不看時間；2026-11-27）→ 併進去（位置跟著最新的偵測）
 - L2 累積（log-odds）：`s ← λ·s + logit(score)`；沒有新偵測超過 1 s 每秒乘 λ 遺忘；`theta_on` 持續 `min_duration_s` → 驗證／決定；候選期間 `< theta_off` 取消
 - L4 介面：有 vlm 且 `vlm_enabled` → VLM_REQUEST；rejected → REJECTED、uncertain 最多派確認；逾時：P0、P1 用 L2 決定，P2、P3 再送一次
 - L5：信心 ≥ `dispatch.theta_high`（註冊表新欄位，預設 0.8）→ CONFIRMED → 派預設範本；≥ θ_low（cost）→ NEEDS_CHECK → 派範本的 fallback_template；
@@ -288,3 +288,14 @@ DISPATCHED、之後的偵測交給子事件；子事件完成也等值班判斷�
 | 2 | L2、L3 | **這次一起做，累積照 2-1 原文用 log-odds**：`s ← λ·s + log(p/(1−p))`，`event_types.yaml` 的說明跟著改、`theta_on`／`theta_off` 數值重新對 |
 | 3 | 誤報 | **確認任務回報 `E_TARGET_LOST` → FALSE_ALARM，值班也可以用 `/gcs/resolve_incident` 結案或標誤報** |
 | 4 | 順序 | **A 展開器 → B 狀態機＋L2、L3 → C 換掉 itest 的假 Planner、補 2-1 階段 1 案例** |
+
+### 4.9 站位由規劃器算（2026-11-28）
+
+itest demo（`20261127_213250_demo`）：F_T2 在中間的高壓區 Z_HV_B、F_M1 在 Z_HV_C 旁，狗兩次走進禁狗區。展開器已經把觀察點移到禁區外 0.5 m，
+但 `go_to` 帶 `standoff_m: 2.5`，狗 BT（伯宇的 `standoffPose`）依自己過來的方向往後退 2.5 m——不看禁區、退回禁區裡；
+假 Nav2 遇到目標點在禁區內就直接走進去（真的 Nav2 沒有 keepout，也一樣）。伯宇的 BT、Nav2 都不讀 `no_entry`（他的 8F
+`zones.geojson` 是入侵警戒的 `rule`）。改成：限平台的角色、第一個 go_to 有 `standoff_m` → 展開器 `standPoint` 在目標（inspect 看的點）
+周圍找離目標 ≥ standoff、禁入區外、離邊線 ≥ 0.5 m 的點（由近往遠，同半徑先找背離最近禁入區的方向），寫進 `go_to.location`、
+`params` 拿掉 `standoff_m`；任務位置（出價、可行性）照舊是禁區外的觀察點。`location_source` 記「-> stand (x, y)」。
+狗 BT 不用改（沒有 standoff 時照 location 站、面向任務位置）；路上不穿過禁區仍要 Nav2 keepout（對接清單第 7 項）。
+

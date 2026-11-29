@@ -17,6 +17,7 @@
 | 4 | 換成 `hetero-tasking` 最新版：協定 5、swarm_interfaces 2.15.0 | 你現在是 11/14 的協定 4、介面 2.0.0，兩邊互相拒收 | 照 `docs/bt_cbba/UPSTREAM.md` 覆蓋、重編；介面只加欄位，BT 不用改程式 |
 | 5 | 停用 `event_bridge`，改起 event_manager | 兩個同時跑，同一個事件會注入兩組任務 | `demo/8f/host_up.sh`：拿掉 event_bridge，改 `ros2 run swarm_events event_manager --ros-args -r __ns:=/gcs -p registry_dir:=… -p site_dir:=… [-p rules_file:=…/event_rules_boyu.yaml]` |
 | 6 | 平板接管、急停在你的模擬或真狗上一起驗一次 | 你的 BT 接管時回報 `PREEMPTED_BY_MANUAL`、mode MANUAL → 我們送「平板接管」的釋放原因，事件在狗 5 m 內、60 s 內維持 ON_SITE；急停（mode ESTOP）維持 ON_SITE 並告警值班。itest 的假身體不模擬這兩種，只有單元測試驗過 | 不用改程式，接上之後一起測 |
+| 7 | Nav2 掛 keepout（禁狗區不穿過），2026-11-28 從第 6 節的實機前提前 | 你的 BT、Nav2 都不看 `zones.geojson` 的 `no_entry`（你的 8F `zones.geojson` 是入侵警戒用的 `rule`，不是禁止進入）；狗的**站位**我們 11/28 起由規劃器算好放進 `go_to.location`（禁區外、離目標 standoff），`standoff_m` 不再給你的 BT，你照 location 站就好，但**路上**還是要 Nav2 繞開 | `swarm_events/scripts/zones_to_keepout.py` 產生遮罩＋Nav2 參數片段；8F 的 `zones.geojson` 要加 `no_entry` |
 
 **2026-11-26 更新**：第 1～3 項由勝翔直接改在你 11/20 的 `task_manager` 上，patch 是 `docker/dog/task_manager_1120.patch`
 （`docker/scripts/dog_bt.sh prepare` 從你的快照複製再套上；我們的模擬用這一版）。另外順手改一處：同一個任務改版時重讀
