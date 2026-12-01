@@ -19,6 +19,8 @@
 #                  沒寫 = 不需要（只要平台有實作）
 #   preconditions  開始前要成立的條件（下面 conditions 的名稱）；檢查器的「前置條件鏈」用前面各步的 effects 推
 #   effects        做完之後成立的條件
+#   clears         做完之後不再成立的條件（例如 patrol、track 離開原本的位置 → at_location）；airborne／landed 互斥由檢查器
+#                  自己處理，不用寫（2026-12-01，PLN-2 的前置條件鏈）                                          （我們加的）
 #   timeout_s      逾時（s）；0 = 依參數算（go_to、patrol：距離 ÷ 速度＋餘裕；wait、track：duration_s＋餘裕）
 #   cancelable     可以中途取消（2-1b：必須支援，對應 BT 的 halt() 與搶占）
 #   risk           low／medium／high（high 或 autonomy 未到 field_verified 的組合 → 檢查器標 requires_approval）
@@ -75,6 +77,7 @@ actions:
       any_of: [[mobility_ground], [mobility_air]]
     preconditions: []
     effects: [at_location]
+    clears: [docked]
     timeout_s: 0
     cancelable: true
     risk: low
@@ -102,6 +105,7 @@ actions:
       any_of: [[mobility_ground], [mobility_air]]
     preconditions: []
     effects: []
+    clears: [at_location, docked]
     timeout_s: 0
     cancelable: true
     risk: low
@@ -159,6 +163,7 @@ actions:
       any_of: [[rgb_camera]]
     preconditions: []
     effects: [target_locked, has_observation]
+    clears: [at_location, docked]
     timeout_s: 0
     cancelable: true
     risk: medium                # 移動目標（接近人員）
@@ -230,6 +235,7 @@ actions:
       any_of: [[mobility_ground], [mobility_air]]
     preconditions: []
     effects: [docked]
+    clears: [at_location]
     timeout_s: 0
     cancelable: true
     risk: low
@@ -368,6 +374,7 @@ actions:
       any_of: [[mobility_air]]
     preconditions: [airborne]
     effects: [at_location]
+    clears: [docked]
     timeout_s: 0
     cancelable: true
     risk: low

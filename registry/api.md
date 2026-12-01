@@ -103,7 +103,39 @@
 
 - `ok` = 沒有錯誤（警告不影響）；`requires_approval`、`use_fallback` 給規劃器決定下一步。
 - `path` 是 JSON Pointer 風格的點路徑，積木編輯器用來標在出錯的積木上。
-- M2 前先做前四層（2-1b 第九節的預案：uav_adapter 延誤時「續航」「機隊可行性」移到 M3）。
+
+### 2.1 實作（M2，2026-12-01：九層都做了）
+
+| 怎麼呼叫 | 說明 |
+|---|---|
+| ROS 服務 `/gcs/validate`（`swarm_interfaces/srv/ValidateTaskSpec`，2.16.0） | swarm_events 的 event_manager 提供；`request` 是上面的請求 JSON，回 `ok`＋`response`（上面的回應 JSON）。Node-RED 經 ROS 2 節點呼叫；HTTP 包裝要不要做、怎麼做和羅凡對 |
+| 指令 `ros2 run swarm_cbba validate_task_spec --registry <repo>/registry --site <repo>/site-config/yard [檔案]` | 不用起 ROS；沒給檔案讀 stdin；結束碼 0 通過、1 有錯、2 用法或註冊表錯誤。`--uav-must-land`：UAV 沒降落是錯誤 |
+| 程式 | `swarm_cbba/task_spec_validator.hpp`（整組：format、vocabulary、fleet、endurance、risk、scale）＋`spec_validator.hpp`（每個角色的 steps：format、vocabulary、params、preconditions、zones） |
+
+和上表的差異、補充：
+
+- 請求可以直接是一份 TaskSpec（沒有 `task_spec` 外層）。請求本身不對（不是 JSON、`fleet_state` 的機號不在 fleet.yaml 又沒給 `platform`、
+  不認得的層）→ `ok: false`、format 層的 `BAD_REQUEST`。`fleet_state` 有給就**只看給的**（沒列的載具 = 現在不能用）；
+  沒給的欄位用 fleet.yaml（能力、滿電、在起點）。另外可以給 `position: {x, y}`（續航從那裡算）。
+- `options.uav_must_land_at_end`（預設 false）：2-1b 規定 UAV 的任務要結束在 landed；模擬裡無人機做完接回例行巡邏、不降落，
+  所以預設只警告 `UAV_NOT_LANDED_AT_END`，室內實機（M4）再打開。
+- **形狀**：TaskSpec 照 `task_spec.schema.json`，但不認得的欄位只警告 `SCHEMA_UNKNOWN_KEY`（展開器 `plan_json` 多的 `event_id`、
+  角色的 `spec`、`position`… 照收；角色的 steps 可以寫在 `role.steps` 或 `role.spec.steps`）。`coupling.precedence` 的角色要在
+  roles → 否則 `BAD_COUPLING`。角色名稱重複是 `SCHEMA`。
+- **詞彙**：多了 `UNKNOWN_PLATFORM`（角色的 platform）、`UNKNOWN_CAPABILITY`（required_capabilities）。平台實作還沒做（not_started）
+  的動作**只警告** `PLATFORM_NOT_SUPPORTED`（和閘道同一個政策：能不能做由各台出價決定）。
+- **前置條件鏈**：照 actions.yaml 的 `preconditions`、`effects`、**`clears`**（我們加的：做完之後不再成立的，例如 patrol、track 會離開
+  原本的位置 → `at_location`）與平台實作的 `extra_*` 一步一步推。UAV 從 landed 開始，要 airborne 時 adapter 自動起飛（不算缺）；
+  airborne／landed 互斥。平台不限（any）時每個有實作的平台各推一次：全部不行才是錯誤，部分不行只警告。
+- **區域**：只看「要移動到的地方」：go_to 的 location、patrol 的 waypoints、area。inspect、track 的 location 是要看的目標（狗站在禁區外看
+  高壓區裡的設備），不檢查。`OVERFLY_PERSON`、`UNREACHABLE` 還沒做（要人員位置、路徑規劃；可達性由 Nav2 判斷，CBBA 不估路徑）。
+- **參數**的安全距離：inspect 的 `standoff_m`、track 的 `distance_m` 和物件的 `safety_distance_m`（設備用 devices.csv）比；
+  沒寫、用預設值時只警告（例如 UAV 追人預設 2 m、person 要 3 m）。高度：`altitude_m` 和區域的 `ceiling_m`、機隊 UAV 的 `max_altitude_m` 比。
+- **續航**：載具的起點是 `fleet_state.position`，沒有就用 fleet.yaml 的起降板、充電樁；需要 =（起點 → 角色位置 → 起降板）÷
+  `cruise_speed` ＋ steps 的 `duration_s` 加總；可用 = `endurance_s` × 電量。角色位置：`observe_pose`、`position`、第一個有 location 的 step
+  （區域用頂點平均）。optional 角色只警告。
+- 範本展開器（`/gcs/expand_incident`、事件自動派遣）的每個角色也打開了前置條件鏈、區域、安全距離、天花板（錯誤 → `SPEC_INVALID`）；
+  **閘道的 `inject_task` 照舊不做這幾層**（手動注入、測試腳本的單步 inspect 要照收）。
 
 ## 3. `POST /test_run`（BT-3，伯宇；提案）
 

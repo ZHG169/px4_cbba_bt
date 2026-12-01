@@ -451,6 +451,18 @@ CBBA 照現在各自分配（不動 TDR、17 條規則），協同在執行端�
 閘道 `incident_updates`、`fallback_request`。swarm_interfaces 2.3.0。測試：`test_group_progress`、`test_incident`、`test_wire_task_progress`、
 `test_wire_incident_update`、`test_spec_gates`；節點 `swarm_cbba/test/cb4_iface.sh`（P0～P7）、`cb4b_iface.sh`（S0～S4）、`cb4c_iface.sh`（I1、D1、D2、C1）。
 
+### 2-1b M2 的進度（2026-12-01～，里程碑 12/18）
+
+M2 = 展開器（PLN-1）、九層檢查器（PLN-2）、EVT-1 偵測器外掛、ExecuteSteps。使用者 12/01：先完成 M2。
+
+| 項目 | 狀態 |
+|---|---|
+| 展開器 PLN-1 | ✅ L6 的 `RuleExpander`（11/23） |
+| 九層檢查器 PLN-2 | ✅ **12/01 寫好、使用者跑過**（隔離編譯零警告、單元測試；第一次跑時修了 yaml-cpp 無效節點的例外與 optional 的 -Wmaybe-uninitialized）：`swarm_cbba/task_spec_validator.*`（整組：format、vocabulary〔平台、能力〕、fleet、endurance、risk、scale）＋`spec_validator` 加前置條件鏈（actions.yaml 新欄位 `clears`；UAV 自動起飛、airborne／landed 互斥）、zones（go_to、patrol 的目的地在禁入區）、安全距離、天花板，每個問題帶 `layer`；`/gcs/validate`（`ValidateTaskSpec.srv`，swarm_interfaces 2.16.0）、指令 `validate_task_spec`；展開器也打開新的層、機隊與續航改用共用函式；**閘道的 inject_task 不變**（新層預設關）。決定（我定的、可改）：UAV 沒降落預設只警告（模擬裡做完接回巡邏；`uav_must_land_at_end` 給 M4 室內實機）；not_started 只警告（同閘道）；用預設值的安全距離只警告（UAV 追人預設 2 m < person 3 m）。說明 `registry/api.md` 2.1。測試：`test_spec_validator`（+5 SpecValidatorPln2）、`test_task_spec_validator`（7）、`swarm_events/test/validate_iface.sh`（V1～V5） |
+| EVT-1 | ✅ Detection 介面、`event_types.yaml`、AprilTag、固定監視器、警戒台轉換器；12/01 在 `registry/README.md`「怎麼新增」補偵測器一列 |
+| ExecuteSteps | ✅ 無人機（M1）；狗是我們改在伯宇 11/20 版的 patch，等他採用（對接清單 4～6） |
+| 還要和人對的 | `/validate`、`/registry` 的格式與要不要 HTTP 包裝（羅凡）；`OVERFLY_PERSON`、`UNREACHABLE` 沒做（要人員位置、路徑規劃） |
+
 ### 任務欄位補齊（〈2-1〉第二節＋〈CBBA 任務欄位逐列實作規劃〉，2026-11-17 規劃；**第一～五批 11/18 完成、測過**；整理批〔06 時間、09 協同出價〕11/18 完成、測過）——**任務欄位補齊全部完成**
 
 全文 `docs/planner_task_definition_plan.md`（欄位總表＋欠缺項目、TaskCore 最終定義、13 列規劃）。三層：TaskCore＝A 層 TASK_ANNOUNCE、

@@ -113,6 +113,9 @@ struct ActionEntry
   std::vector<std::vector<std::string>> requires_any_of;   // 符合其中一組能力即可；空 = 不需要
   std::vector<std::string> preconditions;
   std::vector<std::string> effects;
+  // 做完之後不再成立的條件（2026-12-01，PLN-2 的前置條件鏈；我們加的，原文沒有）：例如 patrol、track 會離開原本的位置
+  // → at_location 不再成立。airborne／landed 互斥由檢查器自己處理，不用寫
+  std::vector<std::string> clears;
   double timeout_s{0.0};       // 0 = 依參數算
   bool cancelable{true};
   std::string risk;            // low、medium、high

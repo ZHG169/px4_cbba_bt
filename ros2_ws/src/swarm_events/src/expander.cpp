@@ -9,6 +9,7 @@
 
 #include "cbba_core/task_meta.hpp"
 #include "swarm_cbba/spec_validator.hpp"
+#include "swarm_cbba/task_spec_validator.hpp"
 
 namespace swarm_events
 {
@@ -212,20 +213,6 @@ Plan failed(Plan plan, const std::string & code, const std::string & reason)
   plan.code = code;
   plan.reason = reason;
   return plan;
-}
-
-std::array<double, 2> homeOf(const swarm_cbba::RobotEntry & robot, const swarm_cbba::Site & site, bool * known)
-{
-  for (const auto * list : {&robot.limits.landing_pads, &robot.limits.docks}) {
-    for (const auto & id : *list) {
-      if (const auto * d = site.dock(id)) {
-        *known = true;
-        return {{d->x, d->y}};
-      }
-    }
-  }
-  *known = false;
-  return {{0.0, 0.0}};
 }
 
 std::string planJson(const Plan & plan, const Incident & inc)
@@ -560,9 +547,11 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
       }
     }
 
-    // ---- 4 檢查：TaskSpec ----
+    // ---- 4 檢查：TaskSpec（PLN-2 的前置條件鏈、禁入區、安全距離、天花板也做，2026-12-01）----
     swarm_cbba::ValidateOptions vopt;
     vopt.platform_support_is_error = false;   // 和閘道一樣：平台還沒實作只警告
+    vopt.check_preconditions = true;
+    vopt.check_zones = true;
     const auto v = swarm_cbba::validateSpec(p.spec, registry, &site, p.platform_code, p.role_index, p.role_count, vopt);
     for (const auto & w : v.warnings) {
       plan.warnings.push_back(r.role + "：" + w.code + " " + w.message + (w.path.empty() ? "" : "（" + w.path + "）"));
@@ -572,30 +561,16 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
       return failed(plan, "SPEC_INVALID", "角色 " + r.role + "：" + v.summary());
     }
 
-    // ---- 4 檢查：機隊可行性、續航 ----
-    std::vector<const swarm_cbba::RobotEntry *> capable;
-    for (const auto & robot : registry.robots) {
-      if (!options.available.empty() &&
-        std::find(options.available.begin(), options.available.end(), robot.id) == options.available.end())
+    // ---- 4 檢查：機隊可行性、續航（swarm_cbba/task_spec_validator，和 /gcs/validate 同一套）----
+    std::vector<swarm_cbba::FleetMember> fleet;
+    for (auto & m : swarm_cbba::fleetFromRegistry(registry, &site)) {
+      if (options.available.empty() ||
+        std::find(options.available.begin(), options.available.end(), m.id) != options.available.end())
       {
-        continue;
+        fleet.push_back(std::move(m));
       }
-      if (r.platform != "any" && robot.platform != r.platform) {
-        continue;
-      }
-      const bool has_caps = std::all_of(r.required_capabilities.begin(), r.required_capabilities.end(),
-        [&robot](const std::string & c) {
-          return std::find(robot.capabilities.begin(), robot.capabilities.end(), c) != robot.capabilities.end();
-        });
-      if (!has_caps) {
-        continue;
-      }
-      const auto can = swarm_cbba::supportedActions(registry, robot.platform, robot.capabilities);
-      if (!std::all_of(actions.begin(), actions.end(), [&can](const std::string & a) {return can.count(a) > 0;})) {
-        continue;
-      }
-      capable.push_back(&robot);
     }
+    const auto capable = swarm_cbba::capableMembers(registry, fleet, r.platform, r.required_capabilities, actions);
     if (capable.empty()) {
       if (!r.optional) {
         plan.roles.push_back(p);
@@ -603,21 +578,8 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
       }
       plan.warnings.push_back(r.role + "：NO_CAPABLE optional 角色目前沒有能做的載具（閘道會略過）");
     }
-    bool any_known = false;
-    bool any_ok = false;
-    for (const auto * robot : capable) {
-      const auto * pe = registry.platform(robot->platform);
-      bool known = false;
-      const auto home = homeOf(*robot, site, &known);
-      if (pe == nullptr || pe->endurance_s <= 0.0 || pe->cruise_speed <= 0.0 || !known) {
-        any_ok = true;   // 不知道續航或起點：不判
-        continue;
-      }
-      any_known = true;
-      const double need = 2.0 * std::hypot(x - home[0], y - home[1]) / pe->cruise_speed + r.service_time_s;
-      any_ok = any_ok || need <= pe->endurance_s;
-    }
-    if (any_known && !any_ok) {
+    const auto endurance = swarm_cbba::enduranceCheck(registry, capable, x, y, r.service_time_s);
+    if (endurance.known && !endurance.ok) {
       plan.warnings.push_back(r.role + "：ENDURANCE 每台能做的載具從起點來回＋作業都超過續航");
     }
     plan.roles.push_back(std::move(p));

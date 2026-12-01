@@ -109,8 +109,10 @@ fleet.yaml 的 landing_pads、docks 都在 docks.csv。
 | 能力 | `tools.yaml` 加一筆（新的 bit）＋ `cbba_core/capabilities.hpp` 一起加 | bit 只增不改 |
 | 平台 | `platforms.yaml` 加一筆（新的 code） | CBBA 出價要另外對應（目前只認 uav、quadruped） |
 | 載具 | `fleet.yaml` 加一筆 | 機號 1～254 不重複；三處機號要一致（cbba_node、BT、這裡） |
+| 偵測器（EVT-1） | `event_types.yaml` 的 `detectors` 加一筆（labels、source_kinds、min_score），用到它的事件類型 `detectors` 列上；程式發 `swarm_interfaces/Detection`：機器人上發 `/<ns>/detection`（cbba_node 送閘道，斷線時暫存），固定攝影機、VMS 等地面來源直接發 `/gcs/detections` | `detector`、`label` 要和這裡一樣（≤ 64 B）；有位置就填 `position`（map ENU）。現有的例子：`apriltag_fire_detector`（無人機下視）、`docker/itest/fixed_camera.py`（固定監視器）、`swarm_events/scripts/watch_to_detection.py`（伯宇的警戒台） |
 
 加完跑檢查（隔離編譯後）：`/out/build/swarm_cbba/test_registry`；或直接用 `registry_dir` 開 cbba_node，有錯會印出哪一份、哪一筆。
+範本、規劃器產生的 TaskSpec 用九層檢查器檢查：`validate_task_spec`（`api.md` 2.1）。
 
 ## cbba_node 怎麼用
 

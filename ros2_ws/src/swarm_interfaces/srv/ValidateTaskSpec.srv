@@ -1,0 +1,7 @@
+# 九層檢查器（PLN-2，M2，2026-12-01）：/gcs/validate（swarm_events 的 event_manager）；格式見 registry/api.md 第 2 節
+# request 是 /validate 的請求 JSON（{"task_spec", "fleet_state", "options"}，或直接一份 TaskSpec）；
+# 沒給 fleet_state 時用 fleet.yaml（宣告的能力、滿電、在起點）。不依賴 ROS 的同一套：ros2 run swarm_cbba validate_task_spec
+string request
+---
+bool ok                            # 沒有錯誤（警告不影響）
+string response                    # 回應 JSON：ok、requires_approval、use_fallback、layers、errors、warnings

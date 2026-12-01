@@ -26,11 +26,16 @@ add_executable(fake_adapter src/fake_adapter_node.cpp src/fake_executor.cpp src/
 target_include_directories(fake_adapter PRIVATE include)
 target_link_libraries(fake_adapter cbba_core::cbba_core_core rclcpp::rclcpp rclcpp_action::rclcpp_action
   ${geometry_msgs_TARGETS} ${swarm_interfaces_TARGETS} yaml-cpp::yaml-cpp)
-install(TARGETS cbba_node fake_adapter DESTINATION lib/${PROJECT_NAME})
+# /validate 的指令版（PLN-2 九層檢查器，2026-12-01）：不依賴 ROS
+add_executable(validate_task_spec src/validate_task_spec.cpp src/task_spec_validator.cpp src/spec_validator.cpp
+  src/registry.cpp)
+target_include_directories(validate_task_spec PRIVATE include)
+target_link_libraries(validate_task_spec cbba_core::cbba_core_core yaml-cpp::yaml-cpp)
+install(TARGETS cbba_node fake_adapter validate_task_spec DESTINATION lib/${PROJECT_NAME})
 
 # 給其他套件用的函式庫（2026-11-23，swarm_events 的範本展開器）：註冊表、場域、TaskSpec 檢查（不依賴 ROS）。
 # 上面的執行檔照舊自己編這些原始檔，不受影響
-add_library(swarm_cbba_registry src/registry.cpp src/spec_validator.cpp)
+add_library(swarm_cbba_registry src/registry.cpp src/spec_validator.cpp src/task_spec_validator.cpp)
 set_target_properties(swarm_cbba_registry PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(swarm_cbba_registry PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -65,6 +70,14 @@ if(BUILD_TESTING)
   target_include_directories(test_spec_validator PRIVATE include)
   target_link_libraries(test_spec_validator cbba_core::cbba_core_core yaml-cpp::yaml-cpp)
   target_compile_definitions(test_spec_validator PRIVATE
+    REGISTRY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../registry"
+    SITE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../site-config/yard")
+  # 整組 TaskSpec 的九層檢查器（PLN-2，2026-12-01）：讀 repo 的 registry/、site-config/yard
+  ament_add_gtest(test_task_spec_validator test/test_task_spec_validator.cpp src/task_spec_validator.cpp
+    src/spec_validator.cpp src/registry.cpp)
+  target_include_directories(test_task_spec_validator PRIVATE include)
+  target_link_libraries(test_task_spec_validator cbba_core::cbba_core_core yaml-cpp::yaml-cpp)
+  target_compile_definitions(test_task_spec_validator PRIVATE
     REGISTRY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../registry"
     SITE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../site-config/yard")
   # 假 adapter 的模擬（ExecuteStep.action 草案，2026-11-19）：讀 repo 的 registry/、site-config/yard

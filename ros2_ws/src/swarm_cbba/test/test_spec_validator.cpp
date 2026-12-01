@@ -203,3 +203,112 @@ TEST(SpecValidator, PlatformSupportCanBeAWarning)
   EXPECT_TRUE(hasCode(validateSpec(R"({"steps": [{"action": "fly_away"}]})", reg(), &site(), kDog, 0, 0, gw).errors,
     "UNKNOWN_ACTION"));
 }
+
+// ============================================================
+// PLN-2 補的層（M2，2026-12-01）：前置條件鏈、禁入區、安全距離、天花板；ValidateOptions 打開才做
+// ============================================================
+
+namespace
+{
+ValidateOptions pln2()
+{
+  ValidateOptions o;
+  o.check_preconditions = true;
+  o.check_zones = true;
+  return o;
+}
+
+SpecValidation full(const std::string & spec, std::uint8_t platform, ValidateOptions o = pln2())
+{
+  return validateSpec(spec, reg(), &site(), platform, 0, 0, o);
+}
+
+// (0, 8) 在 Z_HV_A（y 12～18）和 Z_HV_B（y −3～3）之間，誰都能去；(−10, 0) 在 Z_HV_B 裡（狗的禁入區）
+const char * kGoSafe = R"({"action": "go_to", "location": {"x": 0.0, "y": 8.0}})";
+const char * kGoHvB = R"({"action": "go_to", "location": {"x": -10.0, "y": 0.0}})";
+}  // namespace
+
+TEST(SpecValidatorPln2, OffByDefaultForTheGateway)
+{
+  // 閘道照舊不做這些層：手動注入、測試腳本的單步 inspect 要照收；每個問題都帶層
+  EXPECT_TRUE(check(R"({"steps": [{"action": "inspect"}]})").ok());
+  EXPECT_EQ(issueLayer("PARAM_OUT_OF_RANGE"), "params");
+  EXPECT_EQ(issueLayer("PRECONDITION_UNMET"), "preconditions");
+  EXPECT_EQ(issueLayer("NO_FLY_ZONE"), "zones");
+  EXPECT_EQ(issueLayer("SCHEMA"), "format");
+  const auto v = check(R"({"steps": [{"action": "dance"}]})");
+  ASSERT_FALSE(v.errors.empty());
+  EXPECT_EQ(v.errors.front().layer, "vocabulary");
+}
+
+TEST(SpecValidatorPln2, InspectNeedsGoToFirst)
+{
+  // 前置條件鏈：inspect 要 at_location → 前面要有 go_to；patrol 會離開原本的位置（clears at_location）
+  const auto bare = full(R"({"steps": [{"action": "inspect"}]})", kDog);
+  EXPECT_TRUE(hasCode(bare.errors, "PRECONDITION_UNMET")) << first(bare);
+  EXPECT_EQ(bare.errors.front().path, "steps[0]");
+  const auto good = full(std::string("{\"steps\": [") + kGoSafe + R"(, {"action": "inspect"}]})", kDog);
+  EXPECT_TRUE(good.ok()) << first(good);
+  const auto moved = full(std::string("{\"steps\": [") + kGoSafe +
+      R"(, {"action": "patrol", "params": {"waypoints": [[0, 8], [5, 8]]}}, {"action": "inspect"}]})", kUav);
+  EXPECT_TRUE(hasCode(moved.errors, "PRECONDITION_UNMET")) << first(moved);
+}
+
+TEST(SpecValidatorPln2, UavTakesOffAutomaticallyAndShouldLandAtEnd)
+{
+  // UAV 從 landed 開始：要 airborne 的動作由 adapter 自動起飛（不算缺）；最後沒有 return_to_dock → 預設只警告
+  // UAV_NOT_LANDED_AT_END（模擬裡做完接回巡邏），uav_must_land_at_end 時是錯誤（2-1b 原文）
+  const std::string air = std::string("{\"steps\": [") + kGoSafe + R"(, {"action": "inspect"}]})";
+  const auto v = full(air, kUav);
+  EXPECT_TRUE(v.ok()) << first(v);
+  EXPECT_TRUE(hasCode(v.warnings, "UAV_NOT_LANDED_AT_END"));
+  ValidateOptions strict = pln2();
+  strict.uav_must_land_at_end = true;
+  EXPECT_TRUE(hasCode(full(air, kUav, strict).errors, "UAV_NOT_LANDED_AT_END"));
+  const auto landed = full(std::string("{\"steps\": [") + kGoSafe +
+      R"(, {"action": "inspect"}, {"action": "return_to_dock"}]})", kUav, strict);
+  EXPECT_TRUE(landed.ok()) << first(landed);
+  EXPECT_FALSE(hasCode(landed.warnings, "UAV_NOT_LANDED_AT_END"));
+  // 直接 patrol（要 airborne）：自動起飛，不算缺
+  EXPECT_TRUE(full(R"({"steps": [{"action": "patrol", "params": {"waypoints": [[0, 8], [5, 8]]}}]})", kUav).ok());
+}
+
+TEST(SpecValidatorPln2, MovingIntoForbiddenZones)
+{
+  // 狗 go_to 進高壓區 → NO_ENTRY_ZONE（錯誤）；UAV 可以；不限平台 → 只警告（無人機能接）；區域參照、patrol 航點一樣
+  const std::string into = std::string("{\"steps\": [") + kGoHvB + "]}";
+  EXPECT_TRUE(hasCode(full(into, kDog).errors, "NO_ENTRY_ZONE"));
+  EXPECT_TRUE(full(into, kUav).ok());
+  const auto any = full(into, kAny);
+  EXPECT_TRUE(any.ok()) << first(any);
+  EXPECT_TRUE(hasCode(any.warnings, "NO_ENTRY_ZONE"));
+  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "go_to", "location": {"zone": "Z_HV_B"}}]})", kDog).errors,
+    "NO_ENTRY_ZONE"));
+  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "patrol", "params": {"area": "Z_HV_C"}}]})", kDog).errors,
+    "NO_ENTRY_ZONE"));
+  // inspect 的 location 是要看的目標（站在禁區外看裡面的設備），不檢查
+  const auto look = full(std::string("{\"steps\": [") + kGoSafe +
+      R"(, {"action": "inspect", "location": {"x": -10.0, "y": 0.0}}]})", kDog);
+  EXPECT_TRUE(look.ok()) << first(look);
+}
+
+TEST(SpecValidatorPln2, SafetyDistanceAndCeiling)
+{
+  // 安全距離（objects.yaml）：狗看遺留物（bag）要 ≥ 3 m；寫了更近 → 錯誤；UAV 追人 track 預設 2 m < 3 m → 只警告
+  const auto near = full(R"({"steps": [{"action": "inspect", "object": "bag", "params": {"standoff_m": 2}}]})", kDog,
+      [] {ValidateOptions o; o.check_zones = true; return o;}());
+  EXPECT_TRUE(hasCode(near.errors, "BELOW_SAFETY_DISTANCE")) << first(near);
+  EXPECT_EQ(near.errors.front().path, "steps[0].params.standoff_m");
+  EXPECT_TRUE(full(R"({"steps": [{"action": "inspect", "object": "bag", "params": {"standoff_m": 3}}]})", kDog,
+    [] {ValidateOptions o; o.check_zones = true; return o;}()).ok());
+  const auto track = full(R"({"steps": [{"action": "track", "object": "person:trk_1"}]})", kUav);
+  EXPECT_TRUE(track.ok()) << first(track);
+  EXPECT_TRUE(hasCode(track.warnings, "BELOW_SAFETY_DISTANCE"));
+  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "track", "object": "person", "params": {"distance_m": 2}}]})",
+    kUav).errors, "BELOW_SAFETY_DISTANCE"));
+  // 高度：fleet.yaml 的 UAV max_altitude_m 10 m
+  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "go_to", "location": {"x": 0.0, "y": 8.0},
+    "params": {"altitude_m": 12}}]})", kUav).errors, "ABOVE_CEILING"));
+  EXPECT_TRUE(full(R"({"steps": [{"action": "go_to", "location": {"x": 0.0, "y": 8.0},
+    "params": {"altitude_m": 8}}]})", kUav).ok());
+}

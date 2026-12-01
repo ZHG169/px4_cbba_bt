@@ -9,7 +9,8 @@
 //   2 preflight（2-1 第三節「目標點不可達 → 移到最近的可達觀察點」）：限平台的角色的觀察點落在這個平台的禁入區
 //     → 移到最近的可達點；不限平台（any）的照原位置（能不能進由各台的出價決定，使用者 2026-11-22）
 //   3 steps：代換 {incident.*}、wait_for 的角色名稱 → role_index、沒寫 location 的 go_to 填觀察點座標
-//   4 檢查：TaskSpec（spec_validator：格式、詞彙、參數、位置、步數、平台、條件）；PLN-2 補的兩層：
+//   4 檢查：TaskSpec（spec_validator：格式、詞彙、參數、位置、步數、平台、條件；2026-12-01 起也做前置條件鏈、禁入區、
+//     安全距離、天花板）；機隊可行性、續航和 /gcs/validate 共用 swarm_cbba/task_spec_validator：
 //       機隊可行性：非 optional 角色要有載具（fleet.yaml，或呼叫的人給的可用清單）平台、能力、能做的動作都符合 → 否則 FLEET_INFEASIBLE
 //       續航：每個可行的載具從自己的起降板／充電樁到觀察點來回＋作業時間都超過平台的續航 → 只警告 ENDURANCE
 // 不依賴 ROS。

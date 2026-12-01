@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <optional>
 #include <set>
+#include <sstream>
+#include <utility>
 
 #include <yaml-cpp/yaml.h>
 
@@ -25,11 +29,32 @@ std::string SpecValidation::summary() const
   return out;
 }
 
+std::string issueLayer(const std::string & code)
+{
+  static const std::map<std::string, std::string> kLayer = {
+    {"UNKNOWN_ACTION", "vocabulary"}, {"ACTION_NOT_OPEN", "vocabulary"}, {"OBJECT_NOT_ALLOWED", "vocabulary"},
+    {"UNKNOWN_OBJECT", "vocabulary"}, {"UNKNOWN_LOCATION", "vocabulary"}, {"LOCATION_MISSING", "vocabulary"},
+    {"OBJECT_MISSING", "vocabulary"}, {"PLATFORM_NOT_SUPPORTED", "vocabulary"}, {"UNKNOWN_PLATFORM", "vocabulary"},
+    {"UNKNOWN_CAPABILITY", "vocabulary"},
+    {"PARAM_TYPE", "params"}, {"PARAM_OUT_OF_RANGE", "params"}, {"PARAM_MISSING", "params"},
+    {"PARAM_UNKNOWN", "params"}, {"BELOW_SAFETY_DISTANCE", "params"}, {"ABOVE_CEILING", "params"},
+    {"PRECONDITION_UNMET", "preconditions"}, {"UAV_NOT_LANDED_AT_END", "preconditions"},
+    {"NO_ENTRY_ZONE", "zones"}, {"NO_FLY_ZONE", "zones"}, {"OVERFLY_PERSON", "zones"}, {"UNREACHABLE", "zones"},
+    {"ROLE_NO_ROBOT", "fleet"}, {"OPTIONAL_ROLE_NO_ROBOT", "fleet"},
+    {"ENDURANCE_EXCEEDED", "endurance"},
+    {"HIGH_RISK", "risk"}, {"AUTONOMY_NOT_VERIFIED", "risk"},
+    {"TOO_MANY_STEPS", "scale"}, {"TOO_MANY_ROLES", "scale"},
+  };
+  const auto it = kLayer.find(code);
+  return it == kLayer.end() ? "format" : it->second;
+}
+
 namespace
 {
 bool number(const YAML::Node & n, double * out = nullptr)
 {
-  if (!n.IsScalar()) {
+  // 不存在的鍵（loc["x"]）是無效節點：在它上面呼叫 IsScalar() 會丟例外，先擋掉（2026-12-01）
+  if (!n || !n.IsScalar()) {
     return false;
   }
   try {
@@ -46,9 +71,18 @@ bool number(const YAML::Node & n, double * out = nullptr)
   }
 }
 
+std::string fmt1(double v)
+{
+  std::ostringstream os;
+  os.setf(std::ios::fixed);
+  os.precision(1);
+  os << v;
+  return os.str();
+}
+
 bool boolean(const YAML::Node & n)
 {
-  if (!n.IsScalar()) {
+  if (!n || !n.IsScalar()) {
     return false;
   }
   const std::string s = n.Scalar();
@@ -58,7 +92,7 @@ bool boolean(const YAML::Node & n)
 bool stringScalar(const YAML::Node & n)
 {
   // JSON 的字串、數字在 yaml-cpp 都是純量；數字、true/false 當成型別不對
-  return n.IsScalar() && !number(n) && !boolean(n);
+  return n && n.IsScalar() && !number(n) && !boolean(n);
 }
 
 class Checker
@@ -66,7 +100,8 @@ class Checker
 public:
   Checker(const Registry & reg, const Site * site, std::uint8_t platform, std::uint8_t role_index,
     std::uint8_t role_count, const ValidateOptions & options, SpecValidation & out)
-  : reg_(reg), site_(site), role_index_(role_index), role_count_(role_count), options_(options), out_(out)
+  : reg_(reg), site_(site), platform_code_(platform), role_index_(role_index), role_count_(role_count),
+    options_(options), out_(out)
   {
     for (const PlatformEntry & p : reg.platforms) {
       if (platform == 0 || p.code == platform) {
@@ -77,11 +112,11 @@ public:
 
   void error(const std::string & code, const std::string & path, const std::string & message)
   {
-    out_.errors.push_back(SpecIssue{code, path, message});
+    out_.errors.push_back(SpecIssue{issueLayer(code), code, path, message});
   }
   void warning(const std::string & code, const std::string & path, const std::string & message)
   {
-    out_.warnings.push_back(SpecIssue{code, path, message});
+    out_.warnings.push_back(SpecIssue{issueLayer(code), code, path, message});
   }
 
   void run(const YAML::Node & root)
@@ -96,6 +131,9 @@ public:
     }
     for (std::size_t i = 0; i < steps.size(); ++i) {
       step(steps[i], "steps[" + std::to_string(i) + "]");
+    }
+    if (options_.check_preconditions && chain_ok_) {
+      preconditionChain();
     }
     conditions(root);
     reportPolicy(root["report_policy"]);
@@ -126,19 +164,23 @@ private:
     const YAML::Node a = s["action"];
     if (!a || !stringScalar(a) || a.Scalar().empty()) {
       error("SCHEMA", at + ".action", "要有 action");
+      chain_ok_ = false;
       return;
     }
     const std::string name = a.Scalar();
     const ActionEntry * action = reg_.action(name);
     if (action == nullptr) {
       error("UNKNOWN_ACTION", at + ".action", "不認得的動作 " + name + "（不在 actions.yaml）");
+      chain_ok_ = false;
       return;
     }
     if (action->cls != "plannable" || action->status != "open") {
       error("ACTION_NOT_OPEN", at + ".action", name + " 不是可規劃且開放的動作（class " + action->cls + "、status " +
         action->status + "）");
+      chain_ok_ = false;
       return;
     }
+    chain_.push_back({at, action});
     effects_.insert(action->effects.begin(), action->effects.end());
     platform(*action, at);
     location(*action, s["location"], at + ".location");
@@ -153,6 +195,339 @@ private:
     if (action->risk == "high") {
       out_.high_risk_actions.push_back(name);
     }
+    if (options_.check_zones && site_ != nullptr) {
+      zones(*action, s, at);
+      safetyDistance(*action, s, at);
+      ceiling(*action, s, at);
+    }
+  }
+
+  // ---- PLN-2 補的層（2026-12-01）----
+
+  // 這個動作在哪些候選平台有實作（not_started 不算）
+  std::vector<std::string> candidates(const ActionEntry & action) const
+  {
+    std::vector<std::string> out;
+    for (const std::string & p : platforms_) {
+      const ActionImpl * impl = action.implementation(p);
+      if (impl != nullptr && impl->autonomy != "not_started") {
+        out.push_back(p);
+      }
+    }
+    return out;
+  }
+
+  // 依平台的檢查結果：平台指定了（或全部候選都不行）→ 錯誤；只有部分候選不行 → 警告（由各台出價決定）
+  void perPlatform(const std::string & code, const std::string & path,
+    const std::map<std::string, std::string> & failures, std::size_t candidate_count, bool force_warning = false)
+  {
+    if (failures.empty()) {
+      return;
+    }
+    std::string msg;
+    for (const auto & [p, m] : failures) {
+      msg += (msg.empty() ? "" : "；") + p + "：" + m;
+    }
+    if (!force_warning && (platform_code_ != 0 || failures.size() >= candidate_count)) {
+      error(code, path, msg);
+    } else {
+      warning(code, path, msg + (force_warning ? "" : "（其他平台可以，由各台出價決定）"));
+    }
+  }
+
+  struct Place
+  {
+    bool point{false};
+    double x{0.0}, y{0.0};
+    const Zone * zone{nullptr};   // {zone: id} 的參照
+  };
+
+  std::optional<Place> resolve(const YAML::Node & loc) const
+  {
+    if (!loc || !loc.IsMap()) {
+      return std::nullopt;
+    }
+    Place p;
+    const auto str = [&](const char * key) -> std::string {
+        return loc[key] && loc[key].IsScalar() ? loc[key].Scalar() : std::string();
+      };
+    if (number(loc["x"], &p.x) && number(loc["y"], &p.y)) {
+      p.point = true;
+    } else if (!str("poi").empty()) {
+      const auto it = std::find_if(site_->pois.begin(), site_->pois.end(),
+          [&](const Poi & q) {return q.id == str("poi");});
+      if (it == site_->pois.end()) {
+        return std::nullopt;
+      }
+      p = Place{true, it->x, it->y, nullptr};
+    } else if (!str("asset").empty()) {
+      const Device * d = site_->device(str("asset"));
+      if (d == nullptr) {
+        return std::nullopt;
+      }
+      p = Place{true, d->x, d->y, nullptr};
+    } else if (!str("dock").empty()) {
+      const Dock * d = site_->dock(str("dock"));
+      if (d == nullptr) {
+        return std::nullopt;
+      }
+      p = Place{true, d->x, d->y, nullptr};
+    } else if (!str("zone").empty()) {
+      p.zone = site_->zone(str("zone"));
+      if (p.zone == nullptr) {
+        return std::nullopt;
+      }
+    } else {
+      return std::nullopt;
+    }
+    return p;
+  }
+
+  // 這個平台不能進的區域（點在裡面，或參照的就是它）；沒有 → 空字串
+  std::string forbidden(const Place & place, const std::string & platform) const
+  {
+    const auto banned = [&](const Zone & z) {
+        return std::find(z.no_entry.begin(), z.no_entry.end(), platform) != z.no_entry.end();
+      };
+    if (place.zone != nullptr) {
+      return banned(*place.zone) ? place.zone->id : std::string();
+    }
+    for (const Zone & z : site_->zones) {
+      if (banned(z) && z.contains(place.x, place.y)) {
+        return z.id;
+      }
+    }
+    return {};
+  }
+
+  void zones(const ActionEntry & action, const YAML::Node & s, const std::string & at)
+  {
+    // 只看「要移動到的地方」：go_to 的 location、patrol 的航點與區域。inspect、track 的 location 是要看的目標
+    // （例如狗站在禁區外看高壓區裡的設備），不檢查
+    std::vector<std::pair<std::string, Place>> places;
+    if (action.name == "go_to") {
+      if (const auto p = resolve(s["location"])) {
+        places.push_back({at + ".location", *p});
+      }
+    } else if (action.name == "patrol") {
+      const YAML::Node ps = s["params"];
+      const YAML::Node wps = ps && ps.IsMap() ? ps["waypoints"] : YAML::Node();
+      for (std::size_t i = 0; wps && wps.IsSequence() && i < wps.size(); ++i) {
+        const YAML::Node w = wps[i];
+        Place p;
+        p.point = (w.IsSequence() && w.size() >= 2 && number(w[0], &p.x) && number(w[1], &p.y)) ||
+          (w.IsMap() && number(w["x"], &p.x) && number(w["y"], &p.y));
+        if (p.point) {
+          places.push_back({at + ".params.waypoints[" + std::to_string(i) + "]", p});
+        }
+      }
+      const YAML::Node area = ps && ps.IsMap() ? ps["area"] : YAML::Node();
+      if (area && area.IsScalar()) {
+        if (const Zone * z = site_->zone(area.Scalar())) {
+          places.push_back({at + ".params.area", Place{false, 0.0, 0.0, z}});
+        }
+      }
+    } else {
+      return;
+    }
+    // 平台指定了：禁區看的是平台本身（實作還沒做的另外報 PLATFORM_NOT_SUPPORTED）；不限平台：只看有實作、能出價的
+    const auto cands = platform_code_ != 0 ? platforms_ : candidates(action);
+    for (const auto & [path, place] : places) {
+      std::map<std::string, std::string> failures;
+      for (const std::string & p : cands) {
+        const std::string z = forbidden(place, p);
+        if (!z.empty()) {
+          failures[p] = "在 " + z + " 裡（這個平台的禁入區）";
+        }
+      }
+      // 錯誤碼：只有 UAV 不行 → 禁飛；其他 → 禁入
+      const bool uav_only = failures.size() == 1 && failures.count("uav") == 1;
+      perPlatform(uav_only ? "NO_FLY_ZONE" : "NO_ENTRY_ZONE", path, failures, cands.size());
+    }
+  }
+
+  void safetyDistance(const ActionEntry & action, const YAML::Node & s, const std::string & at)
+  {
+    const YAML::Node obj = s["object"];
+    if (!obj || !stringScalar(obj)) {
+      return;
+    }
+    const ActionParam * param = action.param("standoff_m");
+    if (param == nullptr) {
+      param = action.param("distance_m");
+    }
+    if (param == nullptr) {
+      return;
+    }
+    const YAML::Node ps = s["params"];
+    double value = 0.0;
+    bool explicit_value = false;
+    if (ps && ps.IsMap() && ps[param->name]) {
+      if (!number(ps[param->name], &value)) {
+        return;   // 型別錯誤 params 層已經報過
+      }
+      explicit_value = true;
+    } else if (param->has_default) {
+      try {
+        value = std::stod(param->default_value);
+      } catch (const std::exception &) {
+        return;
+      }
+    } else {
+      return;   // 沒寫、也沒有預設：由執行端決定
+    }
+    const std::string text = obj.Scalar();
+    const std::string cls = text.substr(0, text.find(':'));
+    const ObjectClass * oc = reg_.objectClass(cls);
+    if (oc == nullptr) {
+      return;
+    }
+    const Device * dev = oc->safety_per_instance ? site_->device(text) : nullptr;
+    const auto cands = candidates(action);
+    std::map<std::string, std::string> failures;
+    for (const std::string & p : cands) {
+      std::optional<double> need;
+      if (oc->safety_per_instance) {
+        if (dev != nullptr) {
+          need = p == "uav" ? dev->safety_uav_m : (p == "quadruped" ? dev->safety_quadruped_m : std::nullopt);
+        }
+      } else if (const auto it = oc->safety_distance_m.find(p); it != oc->safety_distance_m.end()) {
+        need = it->second;
+      }
+      if (need && value < *need) {
+        failures[p] = param->name + " " + fmt1(value) + " m 小於 " + text + " 的安全距離 " + fmt1(*need) + " m" +
+          (explicit_value ? "" : "（沒寫，用預設值）");
+      }
+    }
+    perPlatform("BELOW_SAFETY_DISTANCE", at + ".params." + param->name, failures, cands.size(), !explicit_value);
+  }
+
+  void ceiling(const ActionEntry & action, const YAML::Node & s, const std::string & at)
+  {
+    const YAML::Node ps = s["params"];
+    double alt = 0.0;
+    if (!ps || !ps.IsMap() || !ps["altitude_m"] || !number(ps["altitude_m"], &alt)) {
+      return;
+    }
+    const auto cands = candidates(action);
+    if (std::find(cands.begin(), cands.end(), "uav") == cands.end()) {
+      return;
+    }
+    // 機隊的上限：所有 UAV 都有 max_altitude_m 時取最大的（有一台沒寫 = 不限）。用 double＋旗標，不用 optional
+    // （GCC 對 lambda 裡的 optional 誤報 -Wmaybe-uninitialized）
+    bool any_uav = false;
+    bool unlimited = false;
+    double fleet_max = 0.0;
+    for (const RobotEntry & r : reg_.robots) {
+      if (r.platform != "uav") {
+        continue;
+      }
+      any_uav = true;
+      if (!r.limits.max_altitude_m) {
+        unlimited = true;
+      } else {
+        fleet_max = std::max(fleet_max, *r.limits.max_altitude_m);
+      }
+    }
+    bool has_limit = any_uav && !unlimited;
+    double limit = fleet_max;
+    std::string why = "機隊的 max_altitude_m";
+    if (const auto place = resolve(s["location"])) {
+      const auto lower = [&](const Zone & z) {
+          if (z.ceiling_m && (!has_limit || *z.ceiling_m < limit)) {
+            has_limit = true;
+            limit = *z.ceiling_m;
+            why = "區域 " + z.id + " 的天花板";
+          }
+        };
+      if (place->zone != nullptr) {
+        lower(*place->zone);
+      } else {
+        for (const Zone & z : site_->zones) {
+          if (z.contains(place->x, place->y)) {
+            lower(z);
+          }
+        }
+      }
+    }
+    if (has_limit && alt > limit) {
+      std::map<std::string, std::string> failures{
+        {"uav", "altitude_m " + fmt1(alt) + " m 高於" + why + " " + fmt1(limit) + " m"}};
+      perPlatform("ABOVE_CEILING", at + ".params.altitude_m", failures, cands.size());
+    }
+  }
+
+  // 前置條件鏈：每個候選平台從起始狀態一步一步推（平台內部動作由 adapter 自動補的只有 takeoff）
+  void preconditionChain()
+  {
+    std::vector<std::string> cands;
+    for (const std::string & p : platforms_) {
+      const bool all = std::all_of(chain_.begin(), chain_.end(), [&](const auto & st) {
+            const ActionImpl * impl = st.second->implementation(p);
+            return impl != nullptr && impl->autonomy != "not_started";
+          });
+      if (all) {
+        cands.push_back(p);
+      }
+    }
+    std::map<std::string, std::string> unmet;      // 平台 → 第一個缺的
+    std::string unmet_path;
+    std::map<std::string, std::string> not_landed;
+    for (const std::string & p : cands) {
+      std::set<std::string> state;
+      if (p == "uav") {
+        state.insert("landed");
+      }
+      const ActionEntry * takeoff = reg_.action("takeoff");
+      const bool auto_takeoff = takeoff != nullptr && takeoff->implementation(p) != nullptr;
+      const auto add = [&state](const std::string & c) {
+          state.insert(c);
+          if (c == "airborne") {
+            state.erase("landed");
+          } else if (c == "landed") {
+            state.erase("airborne");
+          }
+        };
+      bool failed = false;
+      for (const auto & [at, action] : chain_) {
+        const ActionImpl * impl = action->implementation(p);
+        std::vector<std::string> need = action->preconditions;
+        need.insert(need.end(), impl->extra_preconditions.begin(), impl->extra_preconditions.end());
+        for (const std::string & c : need) {
+          if (state.count(c) > 0) {
+            continue;
+          }
+          if (c == "airborne" && state.count("landed") > 0 && auto_takeoff) {
+            add("airborne");   // adapter 依平台狀態機自動起飛
+            continue;
+          }
+          unmet[p] = action->name + " 要先有 " + c + (c == "at_location" ? "（前面加一步 go_to）" : "") +
+            "，前面沒有一步會產生";
+          if (unmet_path.empty()) {
+            unmet_path = at;
+          }
+          failed = true;
+          break;
+        }
+        if (failed) {
+          break;
+        }
+        for (const std::string & c : action->clears) {
+          state.erase(c);
+        }
+        for (const std::string & c : action->effects) {
+          add(c);
+        }
+        for (const std::string & c : impl->extra_effects) {
+          add(c);
+        }
+      }
+      if (!failed && p == "uav" && state.count("landed") == 0) {
+        not_landed[p] = "最後一步之後還在空中（2-1b：UAV 的任務要結束在 landed，最後加 return_to_dock）";
+      }
+    }
+    perPlatform("PRECONDITION_UNMET", unmet_path, unmet, cands.size());
+    perPlatform("UAV_NOT_LANDED_AT_END", "steps", not_landed, cands.size(), !options_.uav_must_land_at_end);
   }
 
   void platform(const ActionEntry & action, const std::string & at)
@@ -499,12 +874,15 @@ private:
 
   const Registry & reg_;
   const Site * site_;
+  std::uint8_t platform_code_;
   std::uint8_t role_index_;
   std::uint8_t role_count_;
   ValidateOptions options_;
   SpecValidation & out_;
   std::vector<std::string> platforms_;
   std::set<std::string> effects_;   // 這些步驟會產生的效果（success_criteria 要有人產生）
+  std::vector<std::pair<std::string, const ActionEntry *>> chain_;   // 前置條件鏈：每一步的路徑與動作
+  bool chain_ok_{true};             // 有不認得、不開放的動作時不推（錯誤已經報過）
 };
 }  // namespace
 
@@ -519,11 +897,11 @@ SpecValidation validateSpec(const std::string & spec, const Registry & registry,
   try {
     root = YAML::Load(spec);
   } catch (const YAML::Exception & e) {
-    out.errors.push_back(SpecIssue{"SCHEMA", "", std::string("不是合法的 JSON：") + e.what()});
+    out.errors.push_back(SpecIssue{"format", "SCHEMA", "", std::string("不是合法的 JSON：") + e.what()});
     return out;
   }
   if (!root.IsMap()) {
-    out.errors.push_back(SpecIssue{"SCHEMA", "", "spec 要是 JSON 物件"});
+    out.errors.push_back(SpecIssue{"format", "SCHEMA", "", "spec 要是 JSON 物件"});
     return out;
   }
   Checker(registry, site, platform, role_index, role_count, options, out).run(root);

@@ -40,6 +40,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/ApproveTask.srv"
   "srv/ExpandIncident.srv"
   "srv/ResolveIncident.srv"
+  "srv/ValidateTaskSpec.srv"
   "action/ExecuteStep.action"
   DEPENDENCIES builtin_interfaces std_msgs geometry_msgs
 )

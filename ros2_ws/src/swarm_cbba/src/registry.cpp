@@ -211,6 +211,7 @@ ActionEntry loadAction(const std::string & name, const YAML::Node & n, const Whe
   }
   a.preconditions = optionalField<Strings>(n, "preconditions", {}, w);
   a.effects = optionalField<Strings>(n, "effects", {}, w);
+  a.clears = optionalField<Strings>(n, "clears", {}, w);
   a.timeout_s = need<double>(n, "timeout_s", w);
   a.cancelable = need<bool>(n, "cancelable", w);
   a.risk = need<std::string>(n, "risk", w);
@@ -774,6 +775,7 @@ std::vector<std::string> checkRegistry(const Registry & reg)
       };
     checkConditions(a.preconditions, "precondition");
     checkConditions(a.effects, "effect");
+    checkConditions(a.clears, "clear");
     for (const std::string & code : a.failure_codes) {
       if (!cbba_core::failureCodeInfo(code)) {
         errors.push_back(at + " 的失敗碼 " + code + " 不是 8 個失敗碼之一");

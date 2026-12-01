@@ -29,6 +29,8 @@
 //   證據：偵測的 attrs（JSON）帶 snapshot_uri、clip_uri、evidence_uri → 注入時帶給閘道（evidence_uri、camera_ids…）
 //   告警風暴（2-1 案例 9）：storm_max_per_zone（3；0 = 不合併）、storm_rule（zone_patrol）
 //   approval_event_types：這些事件類型的派遣一律要值班核准（場域政策；例如 itest 的 fire；注入時才讀，可以 ros2 param set）
+// 2026-12-01（M2，PLN-2）：服務 validate（GCS 是 /gcs/validate）＝ registry/api.md 第 2 節的九層檢查器
+//   （swarm_cbba/task_spec_validator）；展開器也打開了前置條件鏈、禁入區、安全距離、天花板的檢查
 // 參數：registry_dir、site_dir（必填，和閘道同一份）、rules_file（預設 <site_dir>/event_rules.yaml）；
 //   auto_dispatch（true；false = 只判斷、不注入，派遣交給值班）、vlm_enabled（false：沒有 VLM 時直接用 L2 的信心）、
 //   on_hours_start／on_hours_end（8／18，time_rule 的上班時段）、retarget_m（3.0）、zone_clearance_m（0.8，站位離禁區邊線）、
@@ -54,6 +56,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "swarm_cbba/registry.hpp"
+#include "swarm_cbba/task_spec_validator.hpp"
 #include "swarm_events/event_rules.hpp"
 #include "swarm_events/expander.hpp"
 #include "swarm_events/incident_manager.hpp"
@@ -74,6 +77,7 @@
 #include "swarm_interfaces/srv/expand_incident.hpp"
 #include "swarm_interfaces/srv/inject_task.hpp"
 #include "swarm_interfaces/srv/resolve_incident.hpp"
+#include "swarm_interfaces/srv/validate_task_spec.hpp"
 
 namespace
 {
@@ -81,6 +85,7 @@ namespace
 using ExpandIncident = swarm_interfaces::srv::ExpandIncident;
 using InjectTask = swarm_interfaces::srv::InjectTask;
 using ResolveIncident = swarm_interfaces::srv::ResolveIncident;
+using ValidateTaskSpec = swarm_interfaces::srv::ValidateTaskSpec;
 using swarm_events::Action;
 using swarm_events::EventState;
 using swarm_events::RoleState;
@@ -186,6 +191,13 @@ public:
     expand_srv_ = create_service<ExpandIncident>("expand_incident",
         [this](const std::shared_ptr<ExpandIncident::Request> req, std::shared_ptr<ExpandIncident::Response> res) {
           onExpand(*req, *res);
+        });
+    // PLN-2 九層檢查器（M2，2026-12-01；registry/api.md 第 2 節的 /validate）：規劃器、積木編輯器注入前先問
+    validate_srv_ = create_service<ValidateTaskSpec>("validate",
+        [this](const std::shared_ptr<ValidateTaskSpec::Request> req, std::shared_ptr<ValidateTaskSpec::Response> res) {
+          res->response = swarm_cbba::handleValidateRequest(req->request, registry_, &site_);
+          res->ok = res->response.rfind("{\"schema_version\":\"1.0\",\"ok\":true", 0) == 0;
+          RCLCPP_INFO(get_logger(), "validate：%s", res->ok ? "通過" : "有錯誤");
         });
 
     // ---------- B 批：事件狀態機 ----------
@@ -973,6 +985,7 @@ private:
   std::map<std::string, std::string> published_;
 
   rclcpp::Service<ExpandIncident>::SharedPtr expand_srv_;
+  rclcpp::Service<ValidateTaskSpec>::SharedPtr validate_srv_;
   rclcpp::Service<ResolveIncident>::SharedPtr resolve_srv_;
   rclcpp::Client<InjectTask>::SharedPtr inject_client_;
   rclcpp::Publisher<swarm_interfaces::msg::EventIncident>::SharedPtr incidents_pub_;
