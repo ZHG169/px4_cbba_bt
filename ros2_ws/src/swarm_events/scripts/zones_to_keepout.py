@@ -57,10 +57,32 @@ def edge_distance(x, y, ring):
     return best
 
 
-def rasterize(zones, bounds, res, margin, pad):
-    """回傳 (寬, 高, 原點 x, 原點 y, rows)：rows[0] 是最上面（y 最大）那一列，True = 禁入"""
-    x0, x1, y0, y1 = bounds[0] - pad, bounds[1] + pad, bounds[2] - pad, bounds[3] + pad
-    w, h = int(math.ceil((x1 - x0) / res)), int(math.ceil((y1 - y0) / res))
+def grid_of(map_yaml):
+    """map_server 的地圖 yaml＋pgm 的格網：(解析度, 原點 x, 原點 y, 寬, 高)"""
+    meta = {}
+    for line in open(map_yaml, encoding="utf-8"):
+        if ":" in line and not line.lstrip().startswith("#"):
+            k, v = line.split(":", 1)
+            meta[k.strip()] = v.strip()
+    origin = [float(t) for t in meta["origin"].strip("[]").split(",")[:2]]
+    image = os.path.join(os.path.dirname(map_yaml), meta["image"])
+    with open(image, "rb") as f:
+        tokens = []
+        while len(tokens) < 3:          # P5、寬、高（略過註解）
+            line = f.readline().decode("ascii", "replace")
+            if not line.startswith("#"):
+                tokens += line.split()
+    return float(meta["resolution"]), origin[0], origin[1], int(tokens[1]), int(tokens[2])
+
+
+def rasterize(zones, bounds, res, margin, pad, like=None):
+    """回傳 (寬, 高, 原點 x, 原點 y, rows)：rows[0] 是最上面（y 最大）那一列，True = 禁入。
+    like = (解析度, 原點 x, 原點 y, 寬, 高)：照這個格網（和 Nav2 的地圖同一個格網，禁區當 costmap 的一層時要一樣大）"""
+    if like:
+        res, x0, y0, w, h = like
+    else:
+        x0, x1, y0, y1 = bounds[0] - pad, bounds[1] + pad, bounds[2] - pad, bounds[3] + pad
+        w, h = int(math.ceil((x1 - x0) / res)), int(math.ceil((y1 - y0) / res))
     grid = [[False] * w for _ in range(h)]
     for _, ring in zones:
         zx0 = min(p[0] for p in ring) - margin
@@ -85,10 +107,15 @@ def main():
     # 要小於規劃器移開觀察點時留的 0.5 m（safeAnchor），不然區域邊上的任務點會落在遮罩裡、狗走不到
     ap.add_argument("--margin", type=float, default=0.3, help="區域往外多擋幾公尺（< 0.5）")
     ap.add_argument("--pad", type=float, default=2.0, help="整張圖比所有區域的範圍多留幾公尺")
+    ap.add_argument("--like", help="照這張 map_server 地圖（yaml）的格網產生（解析度、原點、大小一樣；--resolution、--pad 不用）。"
+                                    "禁區當 Nav2 costmap 的一層（排在膨脹層前）時要和靜態地圖同一個格網（2026-11-30）")
     a = ap.parse_args()
 
     zones, bounds = load_zones(a.zones, a.platform)
-    w, h, ox, oy, grid = rasterize(zones, bounds, a.resolution, a.margin, a.pad)
+    like = grid_of(a.like) if a.like else None
+    w, h, ox, oy, grid = rasterize(zones, bounds, a.resolution, a.margin, a.pad, like)
+    if like:
+        a.resolution = like[0]
     base = os.path.basename(a.out)
     with open(a.out + ".pgm", "wb") as f:
         f.write(f"P5\n{w} {h}\n255\n".encode())

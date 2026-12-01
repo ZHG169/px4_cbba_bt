@@ -1,0 +1,12 @@
+{
+  "_說明": "M1 展示情境二：火警，空地協同＋狗用 Nav2（2026-11-30）。python3 docker/itest/itest.py demo --world yard --scenario m1_s2_fire --seed 7 --dog nav2。火 F1 放在 (10, −23)：南監視器 cam_s 看得到（10 m）、在高壓區 Z_HV_C（y −18～−12）的南側，從 y = −7.5 巡檢線過來的狗要繞過高壓區東端（Nav2 的 KeepoutFilter），直線過不去。偵測（監視器或巡邏到附近的 uav2 看到）→ event_manager → fire_response：空中監看（無人機，optional）＋地面確認（狗，站位由規劃器算、在禁區外）→ 狗確認完、無人機的監看自己結束記 DONE → 事件結案。機隊（3 台無人機＋3 隻狗）固定全員上場；情境檔只放今天發生什麼，規劃器照當下狀況決定範本與角色，報告照實際的事件檢查（E1 偵測、E2 處置）",
+  "fires": [
+    {
+      "name": "F1",
+      "x": 10.0,
+      "y": -23.0,
+      "at": 30
+    }
+  ],
+  "timeout": 600
+}

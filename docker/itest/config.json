@@ -165,7 +165,7 @@
   },
   "dog": {
     "container": "cbba_uav1",
-    "start": "exec ros2 run swarm_cbba cbba_node --ros-args -r __ns:=/{ns} -r __node:={ns}_cbba_node --params-file $(ros2 pkg prefix swarm_cbba)/share/swarm_cbba/config/cbba_v60.yaml -p agent_id:={id} -p cruise_speed:={speed}",
+    "start": "exec ros2 run swarm_cbba cbba_node --ros-args -r __ns:=/{ns} -r __node:={ns}_cbba_node --params-file $(ros2 pkg prefix swarm_cbba)/share/swarm_cbba/config/cbba_v60.yaml -p agent_id:={id} -p cruise_speed:={speed} -p registry_dir:={repo}/registry -p site_dir:={repo}/site-config/{world}",
     "stop_pattern": "__node:=v60[a-z0-9_]*_cbba_node( |$)",
     "sim_start": "exec python3 {repo}/docker/scripts/fake_dog.py --world {world} --ns {ns} --id {id} --model {ns}_standin --start {x} {y} --speed {speed}",
     "sim_stop_pattern": "fake_dog.py",

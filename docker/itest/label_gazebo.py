@@ -35,7 +35,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 # 顏色：任務同 Gazebo 的地面標記；載具一律黑白（2026-11-05）
-TASK_COLORS = {"G": "#1ab233", "M": "#2666e6", "T": "#f2bf0d", "F": "#d91a14", "P": "#8e44ad"}   # P：狗的巡檢點
+TASK_COLORS = {"G": "#1ab233", "M": "#2666e6", "T": "#f2bf0d", "F": "#d91a14", "P": "#8e44ad",   # P：狗的巡檢點
+               "I": "#7a0000"}   # I：入侵者（Gazebo 的紅色直立方塊，2026-11-30）
+ZONE_COLOR = "#e06666"           # 禁狗區（Gazebo 的半透明紅色地面，zone_overlay.py）
 INK, PAPER = "#111111", "#ffffff"
 FONT_FILES = ["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
               "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"]
@@ -143,10 +145,33 @@ def build(plan, events, out_dir):
         for q in pts:
             tasks.append(dict(label=q["name"], kind="P", x=q["x"], y=q["y"], z=0.0, t=float("-inf"), done=None, where="",
                               done_ivs=ivs.get(q["name"], [])))
+    # 無人機的例行巡邏點（2026-11-30，照狗）：一開始就在；無人機離開它、前往下一點時拿掉，再前往它時出現
+    # （和 itest 刪掉、重新生成 Gazebo 綠色標記同一套：ros_bridge 記的 patrol 事件）
+    routine = {q["name"]: q for q in plan.get("routine") or []}
+    hide = {n: [] for n in routine}
+    last = {}
+    for e in events:
+        if e["kind"] != "patrol" or not isinstance(e.get("uav"), int) or e["uav"] >= 50:
+            continue
+        pt, prev = e.get("point") or "", last.get(e["uav"], "")
+        if not pt or pt == prev:
+            continue
+        if prev in hide:
+            hide[prev].append([e["t"], None])
+        if pt in hide and hide[pt] and hide[pt][-1][1] is None:
+            hide[pt][-1][1] = e["t"]
+        last[e["uav"]] = pt
+    for name, q in routine.items():
+        tasks.append(dict(label=name, kind="G", x=q["x"], y=q["y"], z=0.0, t=float("-inf"), done=None, where="",
+                          done_ivs=hide[name]))
+    # 值班的巡檢需求（2026-11-30）：提出時出現、事件結案後消失
+    for r in plan.get("requests") or []:
+        tasks.append(dict(label=r["name"], kind="T", x=r["x"], y=r["y"], z=0.0, t=r["t"], done=r.get("resolved_t"),
+                          where=r.get("where", ""), request=True))
     fires = sorted((f for f in plan.get("fires", []) if "x" in f and f.get("spawned")), key=lambda f: f["spawned"])
     for i, f in enumerate(fires):
         t = dict(label=f"F{i + 1}", kind="F", x=f["x"], y=f["y"], z=f.get("z", 0.0) or 0.0, t=f["spawned"],
-                 done=closed.get(f.get("ground_task")), where=f.get("where", ""), fire=f)
+                 done=f.get("handled_t") or closed.get(f.get("ground_task")), where=f.get("where", ""), fire=f)
         tasks.append(t)
         if f.get("ground_task"):
             by_id[f["ground_task"]] = t
@@ -175,7 +200,10 @@ def build(plan, events, out_dir):
         if task["kind"] == "M":
             subs.append((task["t"], f"人工指派 {task['label']} → {task.get('uav', '')}{where}", "M"))
         elif task["kind"] == "T":
-            subs.append((task["t"], f"插入任務 {task['label']}{where}", "T"))
+            subs.append((task["t"], (f"巡檢需求 {task['label']}" if task.get("request") else f"插入任務 {task['label']}") +
+                         where, "T"))
+            if task.get("request") and task["done"]:
+                subs.append((task["done"], f"巡檢需求 {task['label']} 完成", "T"))
         elif task["kind"] == "F":
             subs.append((task["t"], f"起火 {task['label']}{where}", "F"))
             f = task["fire"]
@@ -184,7 +212,10 @@ def build(plan, events, out_dir):
                 who = who if isinstance(who, str) else f"uav{who}"     # 狗的模擬偵測（2026-11-05）是 "dogN"
                 subs.append((f["reported_t"], f"{who} 發現 {task['label']} → 地面任務", "F"))
             if task["done"]:
-                subs.append((task["done"], f"{task['label']} 處理完（地面任務結束）", "F"))
+                subs.append((task["done"], f"{task['label']} 處理完", "F"))
+    for q in plan.get("intruders") or []:      # 入侵者（2026-11-30）
+        if q.get("log"):
+            subs.append((q["log"][0][0], f"入侵者 {q['name']} 出現", "I"))
     subs.sort(key=lambda s: s[0])
     return uavs, dogs, dog_name, clock, tasks, doing, subs
 
@@ -290,11 +321,11 @@ def main():
         # 任務（出現之後才畫）
         for task in tasks:
             if t < task["t"] or (task["done"] is not None and t >= task["done"]) or \
-                    (task["kind"] == "P" and dog_patrol.is_done(task["done_ivs"], t)):
+                    (task.get("done_ivs") is not None and dog_patrol.is_done(task["done_ivs"], t)):
                 continue                    # 還沒出現、已經做完（Gazebo 的標記也刪掉了）都不畫
             color = TASK_COLORS[task["kind"]]
             u, v = px(task["x"], task["y"], task["z"])
-            r = 16 if task["kind"] == "F" else 9 if task["kind"] == "P" else 13      # 巡檢點的圓盤小一號（直徑 2 m）
+            r = 16 if task["kind"] == "F" else 9 if task["kind"] in "PG" else 13      # 巡邏點的圓盤小一號（直徑 2 m）
             d.ellipse([u - r, v - r, u + r, v + r], outline=color, width=3)
             # 火的名字放在圓圈上方、任務放下方：任務點同時起火（T2 + F2）時不會疊在一起
             if task["kind"] == "F":
@@ -332,12 +363,31 @@ def main():
             d.ellipse([u - r, v - r, u + r, v + r], outline=INK, width=2)
             draw_tag(d, (u, v - r - 2), who, PAPER, f_small, fg=INK, border=INK)
 
+        # 入侵者（2026-11-30）：照 itest 記的位置（每 1 s 一筆）內插，標在 Gazebo 的紅色方塊上方
+        for q in plan.get("intruders") or []:
+            log = q.get("log") or []
+            if not log or not (log[0][0] <= t <= log[-1][0] + 1.0):
+                continue
+            j = max(i for i, row in enumerate(log) if row[0] <= t)
+            if j + 1 < len(log):
+                (ta, xa, ya), (tb, xb, yb) = log[j], log[j + 1]
+                k_ = (t - ta) / (tb - ta) if tb > ta else 0.0
+                x_, y_ = xa + (xb - xa) * k_, ya + (yb - ya) * k_
+            else:
+                x_, y_ = log[j][1], log[j][2]
+            u, v = px(x_, y_, 1.7)
+            d.rectangle([u - 7, v - 7, u + 7, v + 7], outline=PAPER, width=3)
+            d.rectangle([u - 7, v - 7, u + 7, v + 7], outline=TASK_COLORS["I"], width=2)
+            draw_tag(d, (u, v - 9), f"入侵者 {q['name']}", TASK_COLORS["I"], f_small, fg=PAPER)
+
         # 左上：影片時間（影片照模擬時間錄，播放的快慢和這個時間一致）；右上：圖例
         sec = k / fps
         draw_tag(d, (60, 8), f"{int(sec // 60):02d}:{int(sec % 60):02d}", INK + "c0", f_hud, anchor="mt")
-        legend = [("G 固定巡檢", TASK_COLORS["G"]), ("M 人工指派", TASK_COLORS["M"]), ("T 插入任務", TASK_COLORS["T"]),
-                  ("F 火警", TASK_COLORS["F"])] + ([("狗巡檢點", TASK_COLORS["P"])] if any(x["kind"] == "P" for x in tasks) else [])
-        lx, ly = W - 132, 8
+        # 圖例（2026-11-30 照新的任務形式）：無人機巡邏點、狗巡邏點、巡檢需求、人工指派、火警、入侵者、禁狗區
+        legend = [("無人機巡邏點", TASK_COLORS["G"]), ("狗巡邏點", TASK_COLORS["P"]), ("巡檢需求", TASK_COLORS["T"]),
+                  ("人工指派", TASK_COLORS["M"]), ("火警", TASK_COLORS["F"]), ("入侵者", TASK_COLORS["I"]),
+                  ("禁狗區", ZONE_COLOR)]
+        lx, ly = W - 140, 8
         d.rounded_rectangle([lx - 8, ly - 4, W - 6, ly + 22 * len(legend) + 2], radius=4, fill=PAPER + "d8")
         for j, (text, c) in enumerate(legend):
             yy = ly + 22 * j

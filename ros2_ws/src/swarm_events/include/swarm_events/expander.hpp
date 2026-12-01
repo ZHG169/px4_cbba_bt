@@ -84,8 +84,13 @@ struct Plan
   std::string json;               // 整組（registry/api.md 第 4 節的格式，給日誌、控制中心）
 };
 
+// 站位、安全錨點離禁入區邊線的距離預設（m，2026-11-30）：機身半徑 0.45 + 裕度約 0.3（Nav2 的禁區層經過膨脹，
+// 0.5 m 時站位落在膨脹的高代價區，狗到不了）。event_manager 參數 zone_clearance_m 可以改
+constexpr double kZoneClearance = 0.8;
+
 struct ExpandOptions
 {
+  double zone_clearance_m{kZoneClearance};   // 站位、安全錨點離禁入區邊線至少這麼遠
   std::string rule;               // 空 = 事件類型的 default_rule
   std::vector<cbba_core::AgentId> available;   // 機隊可行性只看這些（空 = fleet.yaml 全部）
 };
@@ -99,16 +104,16 @@ std::string zoneAt(const swarm_cbba::Site & site, double x, double y);
 // (x, y) 在這個平台（uav、quadruped）的禁入區 → 區域 id；不在、平台是 any → 空字串
 std::string forbiddenZone(const swarm_cbba::Site & site, const std::string & platform, double x, double y);
 
-// 離 (x, y) 最近、這個平台可以進的點（由內往外繞圈找，半徑每 0.5 m、最遠 30 m；找到後再往外 0.5 m，不停在邊線上）；
+// 離 (x, y) 最近、這個平台可以進而且離邊線 ≥ clearance 的點（由內往外繞圈找，半徑每 0.5 m、最遠 30 m）；
 // 本來就可以 → 原點；找不到 → nullopt
 std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, const std::string & platform,
-  double x, double y);
+  double x, double y, double clearance = kZoneClearance);
 
-// 站位（2026-11-28）：離目標 (tx, ty) 至少 standoff、這個平台可以進（禁入區外、離邊線 ≥ 0.5 m）的點。由近往遠（半徑每
+// 站位（2026-11-28）：離目標 (tx, ty) 至少 standoff、這個平台可以進（禁入區外、離邊線 ≥ clearance）的點。由近往遠（半徑每
 // 0.5 m、多找 15 m），同一個半徑先找「背離最近的禁入區」的方向；找不到 → nullopt。狗 BT 不看禁區，原本由它依自己過來的
 // 方向往後退 standoff，會退回禁區裡（itest demo：F_T2、F_M1 都走進高壓區）
 std::optional<std::array<double, 2>> standPoint(const swarm_cbba::Site & site, const std::string & platform,
-  double tx, double ty, double standoff);
+  double tx, double ty, double standoff, double clearance = kZoneClearance);
 
 // 改版時要重新注入的角色：TaskSpec、位置（超過 retarget_m）或任務欄位不同的角色名稱（只動改了的角色，itest G6）。
 // 規則寫 retarget: false 的角色不看位置與 go_to 座標的變化（追蹤目標的 UAV 靠 track_id 跟著走）

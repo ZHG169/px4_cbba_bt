@@ -1,0 +1,51 @@
+{
+  "_說明": "M1 展示情境一：無人機執行端（2026-11-30）。python3 docker/itest/itest.py demo --world yard --scenario m1_s1_uav --seed 7 --dog nav2。三台無人機各巡自己的路線（自動起飛、patrol、巡邏點預約、起飛後交叉的避碰）；值班提出巡檢需求 I1～I3 → 規劃器 inspection_point（不限平台）→ 閘道 → CBBA（go_to、inspect、回報進度；做完接回巡邏）；人工指派 M1 給一台巡邏中的無人機（中斷、MANUAL、做完回 AUTO）。沒有火、沒有入侵。150 s 收隊降落 R1：閘道注入 return_to_dock，CBBA 決定哪台做 → 飛回起降板降落（LANDED，仍出價）→ 做完接回例行巡邏、自動起飛（R1）。機隊（3 台無人機＋3 隻狗）固定全員上場；情境檔只放今天發生什麼，規劃器照當下狀況決定範本與角色，報告照實際的事件檢查（E1 偵測、E2 處置）",
+  "requests": [
+    {
+      "name": "I1",
+      "random": true,
+      "at_range": [
+        15,
+        25
+      ]
+    },
+    {
+      "name": "I2",
+      "random": true,
+      "at_range": [
+        60,
+        80
+      ]
+    },
+    {
+      "name": "I3",
+      "random": true,
+      "at_range": [
+        110,
+        130
+      ]
+    }
+  ],
+  "manuals": [
+    {
+      "name": "M1",
+      "target": "busy",
+      "random": true,
+      "duration": 8,
+      "at": 40,
+      "delay_range": [
+        0,
+        10
+      ]
+    }
+  ],
+  "timeout": 600,
+  "docks": [
+    {
+      "name": "R1",
+      "x": -40.0,
+      "y": -25.0,
+      "at": 150
+    }
+  ]
+}

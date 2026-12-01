@@ -18,8 +18,6 @@ namespace
 
 constexpr double kAnchorStep = 0.5;
 constexpr double kAnchorReach = 30.0;
-// 找到的點再往外推這麼多：不停在禁區的邊線上（射線法在邊上的結果不一定，閘道可能判在區內；itest G6 2026-11-23 發現）
-constexpr double kAnchorMargin = 0.5;
 
 std::string fmt2(double v)
 {
@@ -298,22 +296,42 @@ std::string forbiddenZone(const swarm_cbba::Site & site, const std::string & pla
   return "";
 }
 
+namespace
+{
+// (x, y) 可以進、而且周圍 clearance 內（8 個方向）都不在這個平台的禁入區：錨點、站位共用（2026-11-30）
+bool clearOfZones(const swarm_cbba::Site & site, const std::string & platform, double x, double y, double clearance)
+{
+  constexpr double kPi = 3.14159265358979323846;
+  if (!forbiddenZone(site, platform, x, y).empty()) {
+    return false;
+  }
+  for (int k = 0; k < 8; ++k) {
+    const double a = kPi * k / 4.0;
+    if (!forbiddenZone(site, platform, x + clearance * std::cos(a), y + clearance * std::sin(a)).empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
 std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, const std::string & platform,
-  double x, double y)
+  double x, double y, double clearance)
 {
   if (forbiddenZone(site, platform, x, y).empty()) {
     return std::array<double, 2>{{x, y}};
   }
+  // 由內往外繞圈找最近的「離邊線 ≥ clearance」的點（不停在邊線上：射線法在邊上的結果不一定，閘道可能判在區內，
+  // itest G6 2026-11-23；也離開 Nav2 禁區層的膨脹，2026-11-30）。原本沿射線往外推固定距離，斜向時離邊線不到、
+  // 而且會挑到比最近的點遠的地方
   constexpr double kPi = 3.14159265358979323846;
   for (double r = kAnchorStep; r <= kAnchorReach + 1e-9; r += kAnchorStep) {
     const int n = std::max(8, static_cast<int>(2.0 * kPi * r / kAnchorStep));
     for (int k = 0; k < n; ++k) {
       const double a = 2.0 * kPi * k / n;
-      const double cx = x + r * std::cos(a);
-      const double cy = y + r * std::sin(a);
-      const double ox = x + (r + kAnchorMargin) * std::cos(a);
-      const double oy = y + (r + kAnchorMargin) * std::sin(a);
-      if (forbiddenZone(site, platform, cx, cy).empty() && forbiddenZone(site, platform, ox, oy).empty()) {
+      const double ox = x + r * std::cos(a);
+      const double oy = y + r * std::sin(a);
+      if (clearOfZones(site, platform, ox, oy, clearance)) {
         return std::array<double, 2>{{std::round(ox * 100.0) / 100.0, std::round(oy * 100.0) / 100.0}};
       }
     }
@@ -322,21 +340,10 @@ std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, c
 }
 
 std::optional<std::array<double, 2>> standPoint(const swarm_cbba::Site & site, const std::string & platform,
-  double tx, double ty, double standoff)
+  double tx, double ty, double standoff, double clearance)
 {
   constexpr double kPi = 3.14159265358979323846;
-  auto clear = [&](double x, double y) {
-      if (!forbiddenZone(site, platform, x, y).empty()) {
-        return false;
-      }
-      for (int k = 0; k < 8; ++k) {   // 離邊線至少 kAnchorMargin
-        const double a = kPi * k / 4.0;
-        if (!forbiddenZone(site, platform, x + kAnchorMargin * std::cos(a), y + kAnchorMargin * std::sin(a)).empty()) {
-          return false;
-        }
-      }
-      return true;
-    };
+  auto clear = [&](double x, double y) {return clearOfZones(site, platform, x, y, clearance);};   // 離邊線 ≥ clearance
   // 偏好的方向：背離最近的禁入區（區域頂點的平均當中心）；附近沒有禁入區 → 南邊（任意，固定才可重現）
   double pref = -kPi / 2.0;
   double best = 1e18;
@@ -513,7 +520,7 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     // ---- 2 preflight：限平台的角色，觀察點在禁入區 → 最近的可達點 ----
     const std::string fz = forbiddenZone(site, r.platform, x, y);
     if (!fz.empty()) {
-      const auto anchor = safeAnchor(site, r.platform, x, y);
+      const auto anchor = safeAnchor(site, r.platform, x, y, options.zone_clearance_m);
       if (!anchor) {
         return failed(plan, "BAD_LOCATION", "角色 " + r.role + " 的觀察點在 " + fz + " 裡，30 m 內找不到可達點");
       }
@@ -530,7 +537,7 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     std::optional<std::array<double, 2>> stand;
     const double standoff = firstGoToStandoff(r);
     if (standoff > 0.0 && r.platform != "any" && !r.platform.empty()) {
-      stand = standPoint(site, r.platform, look.x, look.y, standoff);
+      stand = standPoint(site, r.platform, look.x, look.y, standoff, options.zone_clearance_m);
       if (!stand) {
         return failed(plan, "BAD_LOCATION", "角色 " + r.role + " 在目標旁 " + fmt2(standoff) + "～" +
           fmt2(standoff + 15.0) + " m 內找不到禁入區外的站位");

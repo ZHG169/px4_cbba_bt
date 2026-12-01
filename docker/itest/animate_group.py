@@ -211,6 +211,7 @@ class State:
     def __init__(self, plan):
         self.vehicles = {int(k): v for k, v in plan["vehicles"].items()}
         self.pos, self.trail, self.cur, self.gates, self.mode, self.closed = {}, {}, {}, {}, {}, {}
+        self.patrol_hidden = set()   # 巡過、還沒在下一圈前往的巡邏點（不畫）
         self.patrol = {}         # 例行巡邏中的點（itest demo，2026-11-28：無人機 patrol_goal、狗 BT 的「去 A2」）
         self.offline, self.arrived = set(), set()
         self.detections = {}     # 偵測編號 -> {t, vid, x, y, label, path, status, t_status}（2026-11-22：可移動、可標誤報）
@@ -240,7 +241,13 @@ class State:
         elif k == "body_mode":
             self.mode[v] = e["mode"]
         elif k == "patrol" and v in self.vehicles:
-            self.patrol[v] = e.get("point", "")
+            # 巡邏點照狗（2026-11-30 使用者）：離開這點、前往下一點時這點消失；之後再前往它時重新出現
+            new, prev = e.get("point", ""), self.patrol.get(v, "")
+            if new and new != prev:
+                if prev:
+                    self.patrol_hidden.add(prev)
+                self.patrol_hidden.discard(new)
+            self.patrol[v] = new
         elif k == "note":
             if e.get("event") == "detection":
                 d = e.get("det") or f"{e.get('vehicle')}:{e['x']}:{e['y']}"
@@ -701,7 +708,8 @@ def draw(fig, plan, report, bids, zones, st, tasks, scene, stage, seg, t, info, 
         if zid == "Z_YARD":      # 圍牆：淡淡的虛線，看得出場地範圍
             ax.plot([p[0] for p in ring] + [ring[0][0]], [p[1] for p in ring] + [ring[0][1]], color="#b8c2cf", lw=1,
                     ls=":", zorder=0)
-    met = zones_for(zones, tasks, seg["id"])
+    # demo（2026-11-30 使用者：禁區要看得出來）：一律畫所有禁入區；group 照舊只畫有遇到的
+    met = [z for z in zones if z[1]] if plan.get("video", {}).get("zones_all") else zones_for(zones, tasks, seg["id"])
     styles = {}
     for zid, no_entry, ring in met:
         color, name = zone_style(no_entry)
@@ -730,8 +738,17 @@ def draw(fig, plan, report, bids, zones, st, tasks, scene, stage, seg, t, info, 
         labels.block(f["x"], f["y"], 13)
     # 偵測：入侵者走過的路畫虛線；誤報（名稱有 ?）灰色，被拒絕後標 3 s 就消失（2026-11-22）
     dets = []
+    # 例行巡邏點（2026-11-30）：還沒巡過、或下一圈正要去的才畫；無人機綠色、狗紫色（同 Gazebo 的標記）
+    for q in plan.get("video", {}).get("patrol_points") or []:
+        if q["name"] in st.patrol_hidden:
+            continue
+        pc = "#16a34a" if q.get("kind") == "uav" else "#7c3aed"
+        ax.scatter([q["x"]], [q["y"]], s=60, marker="D", color=pc, alpha=0.75, zorder=2)
+        labels.put(q["x"], q["y"], q["name"], size=7, own=0, color=pc, alpha=0.9, zorder=2, key=f"p{q['name']}")
     for key, d in st.detections.items():
         if not (seg["t0"] <= d["t"] <= t):
+            continue
+        if d["status"] == "resolved" and t >= d["t_status"]:   # 火處理完、需求結案、人離開：標記消失（2026-11-30）
             continue
         if d["status"] == "rejected" and t - d["t_status"] > 3.0:
             continue

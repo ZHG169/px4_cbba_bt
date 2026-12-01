@@ -231,7 +231,9 @@ TEST(Expander, PreflightMovesRestrictedRoleOutOfZone)
   EXPECT_NE(r.location_source.find("anchor"), std::string::npos) << r.location_source;
   EXPECT_NE(r.location_source.find("Z_HV_B"), std::string::npos);
   EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", r.x, r.y).empty());
-  EXPECT_LT(std::hypot(r.x - -7.0, r.y - 0.0), 4.0);   // 最近的可達點：Z_HV_B 只有 6 m 寬
+  // 最近的可達點：觀察點（事件位置＋範本的偏移 = (−7, 0)）在 Z_HV_B 裡（只有 6 m 寬，y −3～3）→ 移到離它 ≤ 半寬 3 m
+  // ＋離邊線 kZoneClearance＋找點的間隔 0.5 m（2026-11-30 離邊線從 0.5 改成 0.8 m）
+  EXPECT_LE(std::hypot(r.x - -7.0, r.y - 0.0), 3.0 + swarm_events::kZoneClearance + 0.5 + 1e-6) << r.x << ", " << r.y;
   EXPECT_DOUBLE_EQ(steps(r)[0]["location"]["x"].as<double>(), r.x);   // go_to 填的是移過的點
   // 入侵的 observer（any）在 Z_HV_B 裡照原位置
   const Plan intr = swarm_events::expand(incident("perimeter_intrusion", -20.0, 6.0), fx().rules, fx().registry,
@@ -390,7 +392,7 @@ TEST(Expander, InspectLooksAtTheTargetNotTheStandPoint)
 TEST(Expander, StandPointStaysOutOfNoDogZones)
 {
   // 2026-11-28（itest demo：F_T2 在中間的高壓區 Z_HV_B 裡，狗 BT 依自己過來的方向往後退 2.5 m，退回禁區）：
-  // 火在禁狗區裡 → 狗的站位離火 ≥ 2.5 m、在禁狗區外、離邊線 ≥ 0.5 m；任務位置（出價用）照舊是禁區外的觀察點
+  // 火在禁狗區裡 → 狗的站位離火 ≥ 2.5 m、在禁狗區外、離邊線 ≥ kZoneClearance（0.8 m）；任務位置（出價用）照舊是禁區外的觀察點
   for (const auto & xy : {std::array<double, 2>{{9.9, 0.8}}, std::array<double, 2>{{-5.2, -19.5}},
       std::array<double, 2>{{0.0, 14.0}}})
   {
@@ -403,7 +405,9 @@ TEST(Expander, StandPointStaysOutOfNoDogZones)
     EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", sx, sy).empty()) << sx << ", " << sy;
     for (int k = 0; k < 8; ++k) {
       const double a = 3.14159265358979 * k / 4.0;
-      EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", sx + 0.45 * std::cos(a), sy + 0.45 * std::sin(a)).empty());
+      // 2026-11-30：離邊線至少 kZoneClearance（0.8 m：機身半徑 0.45＋裕度，Nav2 禁區層有膨脹）
+      const double c = swarm_events::kZoneClearance - 0.05;
+      EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", sx + c * std::cos(a), sy + c * std::sin(a)).empty());
     }
     EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", g.x, g.y).empty());
     EXPECT_NE(g.location_source.find("stand"), std::string::npos) << g.location_source;
@@ -450,4 +454,35 @@ TEST(Expander, BoyuRulesAreOneDogEach)
       EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", sx, sy).empty()) << c.type;
     }
   }
+}
+
+TEST(Expander, ZoneClearanceIsConfigurable)
+{
+  // 站位離禁區邊線的距離可以設（2026-11-30，原本寫死 0.5 m）：0.8 m（預設）比 0.5 m 離邊線遠
+  const std::array<double, 2> fire{{0.0, 14.0}};   // Z_HV_A 裡
+  auto edge = [](const Plan & plan) {
+      const auto st = steps(role(plan, "ground_fire_verify"));
+      const double sx = st[0]["location"]["x"].as<double>(), sy = st[0]["location"]["y"].as<double>();
+      double d = 0.0;   // 往外多少還在禁區外（每 0.05 m 試 8 個方向）
+      for (double r = 0.0; r < 3.0; r += 0.05) {
+        bool ok = true;
+        for (int k = 0; k < 8 && ok; ++k) {
+          const double a = 3.14159265358979 * k / 4.0;
+          ok = swarm_events::forbiddenZone(fx().site, "quadruped", sx + r * std::cos(a), sy + r * std::sin(a)).empty();
+        }
+        if (!ok) {
+          break;
+        }
+        d = r;
+      }
+      return d;
+    };
+  ExpandOptions near, far;
+  near.zone_clearance_m = 0.5;
+  far.zone_clearance_m = 0.8;
+  const Plan a = swarm_events::expand(incident("fire", fire[0], fire[1]), fx().rules, fx().registry, fx().site, near);
+  const Plan b = swarm_events::expand(incident("fire", fire[0], fire[1]), fx().rules, fx().registry, fx().site, far);
+  ASSERT_TRUE(a.ok && b.ok);
+  EXPECT_GE(edge(a), 0.5 - 0.05);
+  EXPECT_GE(edge(b), 0.8 - 0.05);
 }

@@ -1,0 +1,22 @@
+{
+  "_說明": "M1 展示情境三：入侵，團隊型 CBBA（2026-11-30）。python3 docker/itest/itest.py demo --world yard --scenario m1_s3_intrusion --seed 7 --dog nav2。入侵者 P1 在高壓區 Z_HV_A 裡沿 y = 17.5 從 x −20 走到 0（變壓器那排的北側，不穿過設備；y = 15 會穿過 TA2 那排）（北監視器 cam_n 看得到）→ person 偵測 → perimeter_intrusion 拆成 4 個角色：空中監看（無人機，optional：go_to → track）、前方、後方（狗，要不同隻：go_to → inspect（→ speak））、觀察員（不限平台）。整組都有人接才一起開始（all-or-nothing）；無人機先到、track 完回報位置 → 事件位置更新 → 狗依新位置導航（precedence）；前後兩隻 15 s 內同時到位（sync）；狗用 Nav2 繞過高壓區。限制：無人機的 track 跟的是回報的位置，跟著會動的人走是 M3。機隊（3 台無人機＋3 隻狗）固定全員上場；情境檔只放今天發生什麼，規劃器照當下狀況決定範本與角色，報告照實際的事件檢查（E1 偵測、E2 處置）",
+  "intruders": [
+    {
+      "name": "P1",
+      "path": [
+        [
+          -20.0,
+          17.5
+        ],
+        [
+          0.0,
+          17.5
+        ]
+      ],
+      "speed": 0.5,
+      "stay": 20,
+      "at": 30
+    }
+  ],
+  "timeout": 600
+}

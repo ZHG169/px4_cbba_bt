@@ -31,7 +31,7 @@
 //   approval_event_types：這些事件類型的派遣一律要值班核准（場域政策；例如 itest 的 fire；注入時才讀，可以 ros2 param set）
 // 參數：registry_dir、site_dir（必填，和閘道同一份）、rules_file（預設 <site_dir>/event_rules.yaml）；
 //   auto_dispatch（true；false = 只判斷、不注入，派遣交給值班）、vlm_enabled（false：沒有 VLM 時直接用 L2 的信心）、
-//   on_hours_start／on_hours_end（8／18，time_rule 的上班時段）、retarget_m（3.0）、
+//   on_hours_start／on_hours_end（8／18，time_rule 的上班時段）、retarget_m（3.0）、zone_clearance_m（0.8，站位離禁區邊線）、
 //   state_dir（空 = 不存檔；有的話存 event_manager_state.yaml、事件日誌 incidents.log，重開沿用）、id_prefix（空 = ev＋啟動時刻）。
 // 註冊表、場域、規則讀不到或不一致就拒絕啟動。
 #include <algorithm>
@@ -131,6 +131,8 @@ public:
     cfg.on_hours_start = static_cast<int>(declare_parameter<int64_t>("on_hours_start", 8));
     cfg.on_hours_end = static_cast<int>(declare_parameter<int64_t>("on_hours_end", 18));
     cfg.retarget_m = declare_parameter<double>("retarget_m", 3.0);
+    // 站位、安全錨點離禁入區邊線的距離（2026-11-30，原本寫死 0.5 m）：機身半徑＋裕度，要和 Nav2 禁區層的膨脹一致
+    zone_clearance_m_ = declare_parameter<double>("zone_clearance_m", swarm_events::kZoneClearance);
     retarget_m_ = cfg.retarget_m;
     cfg.id_prefix = declare_parameter<std::string>("id_prefix", "");
     cfg.storm_max_per_zone = static_cast<int>(declare_parameter<int64_t>("storm_max_per_zone", 3));
@@ -275,6 +277,7 @@ private:
     inc.track_id = req.track_id;
     inc.asset = req.asset;
     swarm_events::ExpandOptions opt;
+    opt.zone_clearance_m = zone_clearance_m_;
     opt.rule = req.rule;
     for (const auto id : req.available_agents) {
       opt.available.push_back(static_cast<cbba_core::AgentId>(id));
@@ -689,6 +692,7 @@ private:
     inc.zone = rec->zone;
     inc.track_id = rec->track_id ? "trk_" + std::to_string(rec->track_id) : std::string();
     swarm_events::ExpandOptions opt;
+    opt.zone_clearance_m = zone_clearance_m_;
     opt.rule = a.rule;
     const swarm_events::Plan plan = swarm_events::expand(inc, rules_, registry_, site_, opt);
     const double now = nowSec();
@@ -943,6 +947,7 @@ private:
   swarm_cbba::Registry registry_;
   swarm_cbba::Site site_;
   swarm_events::EventRules rules_;
+  double zone_clearance_m_{swarm_events::kZoneClearance};
   std::unique_ptr<swarm_events::IncidentManager> manager_;
   bool auto_dispatch_{true};
   double retarget_m_{3.0};
