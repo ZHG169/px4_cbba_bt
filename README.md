@@ -3,146 +3,151 @@
 空地異質自主系統的**無人機端**：PX4 旋翼無人機以 CBBA 分散式拍賣分配任務，搭配行為樹（BT）執行，
 與 Ghost Robotics V60 機器狗經由 Ad-hoc mesh 協同。
 
-閉環情境（週計畫）：無人機飛巡檢點 → 下視相機看到 AprilTag 101（火警）→ 建立地面處置任務 → 懸停監控 →
-機器狗競標、前往處理 → 處理完 → 無人機完成、回起飛點。
+目前的流程（2-1b，`hetero-tasking`）：**偵測**（固定監視器、無人機下視相機、狗）→ **事件管理**（累積、關聯、事件狀態機）
+→ **規劃器**把事件展開成一組角色（範本 `event_rules.yaml`）並檢查 → **閘道**注入 → **CBBA** 決定哪一台做哪個角色
+→ 各台的 **BT** 逐步呼叫 **adapter**（`ExecuteStep`）執行 → 進度、結果回到事件管理，結案。
 
 ## 分支 `hetero-tasking`：異質機隊的任務分派
 
-這個分支是 **2-1b（標準化模組、任務規劃器與事件偵測）** 的 CBBA 端：從「每台看到事件自己建任務」改成
-**偵測 → 閘道 → 規劃器把事件拆成角色 → CBBA 決定哪一台填哪個角色 → 各台的 BT 執行**，讓無人機、機器狗（之後還有其他平台）
+這個分支是 **2-1b（標準化模組、任務規劃器與事件偵測）** 的 CBBA 端與無人機端：從「每台看到事件自己建任務」改成
+**偵測 → 事件 → 規劃器把事件拆成角色 → CBBA 決定哪一台填哪個角色 → 各台的 BT 執行**，讓無人機、機器狗（之後還有其他平台）
 依能力分工、同一個事件可以由多台協同處理。
 
 | | `main`（GitHub 停在 11/12 的 `2553ca8`） | `hetero-tasking`（11/14 起） |
 |---|---|---|
-| 誰建任務 | 載具自己（`new_task`，舊型 TaskType） | **閘道**（不出價的 cbba_node，機號 200）照規劃器的請求注入（`inject_task`）；舊型 `new_task` 保留 |
-| 可不可以出價 | 載具種類對應任務種類 | **能力過濾**：任務的平台 ∈ {不限, 我的平台} 而且需要的能力 ⊆ 我的能力（`registry/tools.yaml`） |
+| 誰建任務 | 載具自己（`new_task`，舊型 TaskType） | 偵測送到地面站的 **event_manager**（`swarm_events`：L2 累積、L3 關聯、L5 事件狀態機、L6 範本展開）→ **閘道**（不出價的 cbba_node，機號 200）`inject_task` 注入；舊型 `new_task` 保留到 M3 |
+| 規劃與檢查 | — | **範本展開器**（`event_rules.yaml` → 角色、位置、站位離禁區）＋**九層檢查器**（格式、詞彙、參數、前置條件鏈、區域、機隊可行性、續航、風險、規模；`/gcs/validate`） |
+| 可不可以出價 | 載具種類對應任務種類 | **能力過濾**：任務的平台 ∈ {不限, 我的平台} 而且需要的能力 ⊆ 我的能力（`registry/tools.yaml`）；區域、樓層、高度 |
 | 一件事要幾台 | 一個任務一台 | **角色組（CB-4）**：同一個 incident 拆成多個角色（`group_id`），各角色分別拍賣；precedence、會合點、all-or-nothing、distinct、optional |
-| 出價公式 | 舊公式（空間 × 時間成本、電池加權） | **時間折扣報酬（TDR）**：Σ 成功率 × 價值 × 2^(−到達時間 / half_life) − w_E × 耗電 / 可用電量；w_E 25（參數實驗定案）、half_life P0～P3 60/120/300/600 s |
-| 失效處理 | 失聯接手、失敗交回 | ＋連鎖撤銷（取消失效角色與依賴它的角色）、FallbackRequest、失聯接手做法 A（接手時限到才開始算組的恢復期限） |
-| 協定 | 版本 4 的前半（64 位元 task_id、TaskSpec） | **版本 5**（11/18）：版本 4 再加 TASK_PROGRESS（12）、INCIDENT_UPDATE（13）、DETECTION（10、11）、TASK_REPORT（14、15）、TASK_ANNOUNCE 128 B（區域政策、區域註冊表版本）、簽章（HMAC PoC，`security_mode`） |
-| 介面 | swarm_interfaces 2.0 以前 | **swarm_interfaces 2.8.0**：`teammates`、`task_progress`、`incident_update`、`detection`、`InjectTask`、`FallbackRequest`、`approve_task`、`task_reports`、`incident_evidence`…；**`ExecuteStep.action`**（BT → adapter 的通用執行介面，草案） |
-| 註冊表 | — | `registry/`（actions、objects、tools、platforms、fleet、event_types、task_types）＋`site-config/yard`（區域、設備、觀察點、起降點） |
-| 執行端 | 各平台的 BT 自己接 Nav2、PX4 | **一個通用的 `ExecuteStep.action`**（`/<ns>/execute_step`，草案、11/19）：BT 的 ExecuteSteps 逐步呼叫，狗、無人機、Node-RED 的 adapter 共用；假的 adapter（`fake_adapter`）先給大家對欄位、測流程 |
-| 任務欄位 | task_id、位置、期限、價值 | **〈2-1〉第二節的 13 列都補齊**（11/18）：識別與追溯、任務語意、空間（觀察點）、區域與樓層、能力、搶占遲滯、時間合約、協同出價、執行規格檢查、核准、回報、證據、簽章 |
+| 出價公式 | 舊公式（空間 × 時間成本、電池加權） | **時間折扣報酬（TDR）**：Σ 成功率 × 價值 × 2^(−到達時間 / half_life) − w_E × 耗電 / 可用電量；w_E 25、half_life P0～P3 60/120/300/600 s |
+| 失效處理 | 失聯接手、失敗交回 | ＋連鎖撤銷、FallbackRequest（降級範本）、失聯接手做法 A、釋放原因與到場保留（TASK_RELEASE） |
+| 協定 | 版本 4 的前半（64 位元 task_id、TaskSpec） | **版本 5**：TASK_PROGRESS、INCIDENT_UPDATE、DETECTION、TASK_REPORT、TASK_RELEASE、TASK_ANNOUNCE 128 B（區域）、簽章（HMAC PoC） |
+| 介面 | swarm_interfaces 2.0 以前 | **swarm_interfaces 2.16.0**：`teammates`、`task_progress`、`incident_update`、`detection`、`InjectTask`、`ExpandIncident`、`ValidateTaskSpec`、`FallbackRequest`…；**`ExecuteStep.action`**（BT → adapter） |
+| 註冊表 | — | `registry/`（actions、objects、tools、platforms、fleet、event_types、task_types）＋`site-config/yard`（區域、設備、觀察點、起降點、事件範本） |
+| 執行端 | 各平台的 BT 自己接 Nav2、PX4 | **BT 只呼叫 `/<ns>/execute_step`，平台的事在 adapter**：無人機 `uav_adapter`（PX4：自動起飛、避碰、降落、平台狀態機）；狗目前是伯宇的 BT 加我們的 patch（直接接 Nav2），狗的 adapter 待對齊 |
 
 **和 main 的關係**：還沒合進 main（伯宇 `git pull` main 不會拿到）；約好全隊一起換時再合。協定與訊息和 main 不相容：
-用這個分支時，**全隊（含狗的 cbba_node、狗的 BT）都要用同一版重新編譯**（uav 容器編 6 個套件；狗的 BT `dog_bt.sh build`）。
+用這個分支時，**全隊（含狗的 cbba_node、狗的 BT）都要用同一版重新編譯**（uav 容器編 7 個套件；狗的 BT `dog_bt.sh build`）。
 
 **用法**
 
 ```bash
 git checkout hetero-tasking
-# uav 容器：重新編譯（切換分支後一定要）
-colcon build --symlink-install --packages-select swarm_interfaces cbba_core swarm_cbba px4_waypoint_node uav_px4_bt apriltag_fire_detector
-# host：團隊 CBBA 的整合測試（閘道＋3 架無人機＋3 隻狗、假身體，不用 PX4、BT），約 10～12 分鐘，產生 report.md、group.mp4
+# uav 容器：重新編譯（切換分支、swarm_interfaces 改版後一定要）
+colcon build --symlink-install --packages-select swarm_interfaces cbba_core swarm_cbba swarm_events px4_waypoint_node uav_px4_bt apriltag_fire_detector
+# host：團隊 CBBA 的整合測試（閘道＋event_manager＋3 架無人機＋3 隻狗、假身體，不用 PX4），產生 report.md、group.mp4
 python3 docker/itest/itest.py group --dogs 3 --kill-existing
+# host：M1 展示的三個情境（PX4 SITL＋真 BT＋uav_adapter＋狗用真 Nav2）：無人機執行端、火警、入侵
+bash docker/itest/run_m1_demo.sh
 ```
 
-**目前狀態（2026-11-19）**
+**目前狀態（2026-12-01）**
 
 | 項目 | 狀態 |
 |---|---|
-| 2-1b M0：能力過濾、P0～P3、協定版本 4、TaskSpec、閘道、改版、過期、搶占與 commit_radius、optional 關閉、DETECTION、介面 v2、註冊表 | ✅ 單元、itest comm／loss／uav／demo（11/14） |
-| 出價改成 TDR；參數實驗（`cbba_sim tdr`，情境 S1～S6 × w_E × half_life × 掉包率）→ w_E 50 改 25 | ✅ `docs/tdr_experiment_plan.md` |
-| CB-4 團隊協同（三批）＋失聯接手做法 A | ✅ 單元＋節點腳本（`cb4*_iface.sh`） |
-| **itest group G0～G15**：precedence、incident、會合、distinct、all-or-nothing、Planner 改版／fallback、異質分工、失聯接手、接手逾時、連鎖撤銷、optional 略過、搶占、**偵測 → 寫死的假 Planner → 組隊**（狗偵測到人、UAV 偵測到火）、去重、補發 | ✅ 18／18 PASS（`20261117_015231_group`）；影片 `group.mp4` |
-| **任務欄位補齊**（〈2-1〉第二節＋〈CBBA 任務欄位逐列實作規劃〉的 13 列，五批＋整理批）：協定版本 5、區域註冊表（禁入、樓層、高度、室內）、`preempt_margin_pct`、P0 看門狗、TaskSpec 檢查器（閘道）、任務 timeout、核准流程、TASK_REPORT＋結果 outbox、證據 URI、簽章、時間合約與時鐘偏差告警、**協同出價**（有效到達 = max(自身、前置角色里程碑、會合)） | ✅ 單元＋節點腳本（`meta`／`zone`／`exec`／`report`／`sec_iface.sh`）＋itest 回歸（11/18）；`docs/planner_task_definition_plan.md` |
-| 真的規劃器（範本展開 PLN-1、九層檢查器 PLN-2）、真的偵測器外掛（EVT-1） | ⏳ 現在由 itest 的假 Planner、`detection` 話題代替 |
-| **`ExecuteStep.action` 草案＋假 adapter**（`swarm_cbba` 的 `fake_adapter`：和閘道同一套檢查、UAV 平台狀態機與自動起飛／降落、取消、逾時、故障注入、場域的 location） | ✅ 單元（`test_fake_executor`）＋節點腳本（`exec_step_iface.sh` A1～A7，11/19）；欄位見 `registry/api.md` 第 5 節，**要和伯宇、羅凡對** |
-| 無人機的 uav_adapter（同一個 Action，後端接 PX4）、BT 的 ExecuteSteps 讀 spec／teammates／task_progress | ⏳ uav_adapter 先在 SITL 單獨做；BT 端等伯宇的新版 |
-| 狗的 BT 接 CB-4 話題、同 task_id 新 revision 更新目標 | ⏳ 要和伯宇對 |
-| 狗的速度、耗電實測（TDR 參數實驗階段 E）、Gazebo 2 狗＋1 UAV 驗證（階段 F、M3） | ⏳ |
+| 2-1b M0：能力過濾、P0～P3、協定版本 4、TaskSpec、閘道、改版、過期、搶占、optional 關閉、DETECTION、介面 v2、註冊表 | ✅ 11/14 |
+| 出價改成 TDR＋參數實驗（w_E 50 → 25） | ✅ `docs/tdr_experiment_plan.md` |
+| CB-4 團隊協同（三批）＋失聯接手做法 A | ✅ |
+| 任務欄位補齊（〈2-1〉第二節 13 列）：協定版本 5、區域註冊表、TaskSpec 檢查、核准、回報、證據、簽章、時間合約、協同出價 | ✅ 11/18；`docs/planner_task_definition_plan.md` |
+| **事件流水線 L2～L6**（`swarm_events`）：累積、關聯、VLM 介面、事件狀態機（DISPATCHED → ON_SITE → EXECUTING → AWAITING_REVIEW → RESOLVED）、範本展開、降級、告警風暴、到場保留 | ✅ itest group 31／31（11/25）；`docs/l5_l6_plan.md` |
+| **M1：uav_adapter**（go_to、inspect、wait、return_to_dock、patrol、track；可取消、有回饋）、BT 改走 `ExecuteStep`、例行巡邏與巡邏點預約 | ✅ 單元、SITL（`uav_bt_sitl.sh`、`uav_m1_sitl.sh`）、itest uav／demo `patrol_events`（11/29）；`docs/uav_adapter_plan.md` |
+| M1 展示三情境（`run_m1_demo.sh`）、狗的禁區（Nav2 keepout）、站位離禁區邊線 0.8 m | ✅ 11/30 |
+| 狗的 B 模式：真 Nav2＋運動學身體（`--dog nav2`） | ✅ 11/29；`docs/dog_nav2_b_mode.md` |
+| **M2：九層檢查器**（`/gcs/validate`、`validate_task_spec`）；展開器也做前置條件鏈、禁區、安全距離、天花板 | ✅ 12/01；`registry/api.md` 2.1 |
+| 伯宇的狗 BT 對接（參數名、standoff、直接發 task_progress、改版時重讀 spec） | 我們的 patch 好了（`docker/dog/task_manager_1120.patch`）；等他換協定 5、停用 event_bridge；`docs/event_pipeline_unification.md` |
+| **M3**（12/31）：Gazebo 2 狗＋1 UAV、跟會動的目標、追蹤交接、UAV 缺席降級 | ⏳ 等伯宇的 dog_adapter（BT 共用、adapter 分平台） |
+| M4：實機無人機（Node-RED 的 `/MAV1/api/*`，Oliver 的 drone_nodered）、真的 V60 | ⏳ |
 
 設計文件：`ros2_ws/src/cbba_core/doc/cbba_m0_contract.md`（合約）、`cb4_design.md`（團隊協同、協同出價）、`formula/tdr_design.md`（出價公式）、
 `protocol.md`（第八節簽章、第九節時間合約）、`parameters.md`（參數）、`docs/planner_task_definition_plan.md`（任務欄位補齊）、
-`registry/api.md`（註冊表與 ExecuteStep 的對外格式）；測試與報告：`docker/itest/README.md`（group 一節）、`docs/cbba_test_report_20261116.md`。
+`docs/l5_l6_plan.md`（事件流水線）、`docs/uav_adapter_plan.md`（無人機執行端）、`registry/api.md`（註冊表、/validate、TaskSpec、ExecuteStep 的對外格式）；
+測試與報告：`docker/itest/README.md`、`docs/cbba_test_report_20261116.md`。
 
 ## 架構
 
 ```
 sim ─┬─ sim_uav1_net（線）─ uav1 ─┐
      ├─ sim_uav2_net（線）─ uav2 ─┼─ mesh_net（無線電，可加 tc 丟包）─ gcs
-     └─ ...                       ┘
+     ├─ ...                       │
+     └─ sim_dog_net（線）─ dog1～3 ┘
 ```
 
 | 容器 | 代表 | 主要內容 |
 |---|---|---|
-| sim | 真實世界＋所有飛控 | Gazebo、每台無人機一個 PX4 SITL、相機橋接、假狗的 Gazebo 替身 |
-| uav1、uav2… | 每台無人機的機上電腦 | XRCE Agent、px4_state_bridge、cbba_node、BT（uav_task_manager_node）、AprilTag 偵測 |
-| gcs | 地面站 | **閘道**（2-1b，`cbba_gateway.yaml`：機號 200、不出價的 cbba_node，`inject_task` 建任務、`assignments` 監控）；測試時可以跑機器狗的 cbba_node |
+| sim | 真實世界＋所有飛控 | Gazebo、每台無人機一個 PX4 SITL、相機橋接、狗的身體（方塊或 B 模式的 Nav2）、固定監視器的模擬 |
+| uav1、uav2… | 每台無人機的機上電腦 | XRCE Agent、px4_state_bridge、cbba_node、BT（`uav_task_manager_node`）、`uav_adapter`、AprilTag 偵測 |
+| dog1～3 | 每隻狗的機上電腦 | cbba_node（機號 50～52）、伯宇的 BT（task_manager＋我們的 patch） |
+| gcs | 地面站 | **閘道**（不出價的 cbba_node，機號 200：`inject_task`、`assignments`）、**event_manager**（`/gcs/detections` → 事件 → 展開 → 注入；`/gcs/validate`、`/gcs/expand_incident`、`/gcs/incidents`） |
 
 - 控制路徑（節點 → XRCE Agent → PX4）走每台自己的線，**不經過 mesh**；**DDS 只在機內**。
 - 機間只有兩條 UDP multicast：
-  - **CBBA 協定版本 5**（`cbba_node`，port 14600）：每筆任務資料帶 task_id，不相容於「機間通訊封包規格」2026-10-06，
-    見 `ros2_ws/src/cbba_core/doc/protocol.md`；版本 3（2026-10-28）改補發（`cbba_core/doc/protocol_v3_sync.md`）；
-    **版本 4**（2026-11-11 起，2-1b M0）：64 位元 task_id、能力過濾、P0～P3、TaskSpec、閘道、改版，見 `cbba_core/doc/cbba_m0_contract.md`；
-    **版本 5**（2026-11-18，`hetero-tasking`）：TASK_ANNOUNCE 128 B（區域）、TASK_REPORT、簽章，見 `protocol.md` 第八、九節。
-    各版本互相拒收，全隊（含狗）要用同一版編譯。
-  - **飛行層位置廣播**（無人機 BT 的 `flight_beacon`，port 14601，10 Hz）：給 CBF 避碰用的鄰機位置與速度。
+  - **CBBA 協定版本 5**（`cbba_node`，port 14600）：見 `ros2_ws/src/cbba_core/doc/protocol.md`（版本 3 的補發 `protocol_v3_sync.md`、
+    版本 4 的合約 `cbba_m0_contract.md`、版本 5 的簽章與時間合約在第八、九節）。各版本互相拒收，全隊（含狗）要用同一版編譯。
+  - **飛行層位置廣播**（無人機的 `flight_beacon`，port 14601，10 Hz；版本 3）：給避碰用的鄰機位置、速度、打算的速度，以及巡邏點預約。
 - 用 `docker/scripts/mesh_tc.sh` 模擬丟包與延遲。
 
 每台載具（無人機、機器狗）跑**同一個 `swarm_cbba/cbba_node`**（`agent_type: UAV／UGV`），它不依賴 PX4、BT、Nav2，
-只透過固定格式的話題（`swarm_interfaces`）和機上的 BT 溝通：
+只透過固定格式的話題（`swarm_interfaces`）和機上的 BT 溝通；BT 再透過 `ExecuteStep` 交給平台的 adapter：
 
 ```
-            ┌──────────────── 每台載具的機上電腦 ────────────────┐
- 其他載具 ◄═UDP═► cbba_node ◄─ robot_state ── 狀態轉接（無人機：px4_state_bridge）
- （協定版本 5）       │  ▲
-   current_task       │  │ task_result、new_task（例如火警）
-   task_closed        ▼  │
-   task_announced*     BT（無人機：uav_px4_bt；狗：伯宇的 task_manager）→ PX4／Nav2
-            └──────────────────────────────────────────────────┘
-   * 只有無人機的 cbba_node 發（全隊的火點去重複）；狗的 cbba_node 和介面不變
+            ┌──────────────────────── 每台載具的機上電腦 ────────────────────────┐
+ 其他載具 ◄═UDP═► cbba_node ◄─ robot_state ── 狀態轉接（無人機：px4_state_bridge，mode 照 BT 的 bt_mode）
+ 閘道     （協定版本 5） │  ▲
+            current_task │  │ task_result、task_progress、incident_update、detection
+            teammates    ▼  │
+                         BT ──/<ns>/execute_step（ExecuteStep.action）──► adapter ──► PX4／Nav2
+                              ◄── platform_state ──────────────────────    （無人機：uav_adapter）
+            └────────────────────────────────────────────────────────────────────┘
 ```
 
-話題與規則見 `ros2_ws/src/swarm_cbba/README.md`（照機器狗端的介面）、`swarm_interfaces/README.md`。
+話題與規則見 `ros2_ws/src/swarm_cbba/README.md`、`swarm_interfaces/README.md`。
 **機器狗端的使用說明**：`ros2_ws/src/swarm_cbba/README_v60.md`。
 
-### 無人機的 BT（`uav_px4_bt`）
+### 無人機的 BT 與 adapter（`uav_px4_bt`）
 
 | 執行檔 | 說明 |
 |---|---|
-| `uav_task_manager_node`（正式） | 照機器狗端（伯宇）的 task_manager 骨架：急停 → 哨兵 → 巡檢佇列；葉節點 `NavigateTo`、`AirRecon` |
-| `uav_bt_node`（備用） | 10/09 的版本，行為大致相同 |
+| `uav_task_manager_node`（BT） | 照機器狗端（伯宇）的 task_manager 骨架：急停 → 哨兵 → 佇列。**不碰 PX4**：`current_task.spec` 的 steps 逐步交給 adapter（葉節點 `ExecuteStep`），看 `teammates` 的 gate、發 `task_progress`、track 鎖定後發 `incident_update`；mode 依 adapter 的 `platform_state`（停在地上也出價）；人工指派、急停、例行巡邏（巡邏點預約）也在這裡 |
+| `uav_adapter` | 接管 PX4，對外只有 `/<ns>/execute_step`：go_to、inspect、wait、return_to_dock、patrol、track；沒起飛自動起飛、平台狀態機（LANDED／AIRBORNE／EMERGENCY）、避碰、待命回起降點上空、低電量返航、被接管；看到火送 `detection`（交給事件流程，不自己建任務）。`cbba_uav.sh` 預設兩個都起；`EXECUTOR=adapter` 只起 adapter（手動測） |
 
-- 移動：名目速度（剎車曲線）→ **避碰**（`avoidance.hpp`，2026-10-24 定案）→ 運動平滑層 → PX4 位置＋速度 setpoint。
-  避碰：預測會不會碰（CPA）→ 會碰時依路權（任務中懸停 ＞ 執行中 ＞ 待命 ＞ 機號小）決定誰讓 → 讓的那台用 VO 轉向繞過
-  （不停下來等）→ **二階 CBF**（剎車距離）保底 → 太近或無解時緊急退讓。
+- 移動：名目速度（剎車曲線）→ **避碰**（`avoidance.hpp`）→ 運動平滑層 → PX4 位置＋速度 setpoint。
+  避碰：用鄰機「打算的速度」預測會不會碰（CPA）→ 會碰時依路權（一台動一台停 → 動的讓；都在動 → 機號大的讓；都停 → 只靠 CBF）
+  → 讓的那台用 VO 轉向繞過（不停下來等）→ **二階 CBF**（剎車距離）保底 → 快撞上時才緊急退讓。
   公式與參數：`ros2_ws/src/uav_px4_bt/doc/parameters.md` 第五節；值在 `uav_px4_bt/config/uav_bt.yaml`；
   報告 `docs/reports/cbf_nonlinear_control_20261025.pdf`。
-- **人工指派**（2026-10-20，模擬平板）：`/<ns>/manual_override`（`ManualOverride.srv`）→ 交還手上的 CBBA 任務
-  （`PREEMPTED_BY_MANUAL`）→ mode MANUAL、去指定點 → 做完回到 AUTO；途中遇到火警照火警流程，log 印「人工指派延遲／繼續」。
-- 火警：飛行途中或到點懸停時看到 tag 101 → 發布地面處置任務 → **飛到火點上空懸停監控**，等地面任務結束（狗處理完）
-  或 `fire_task.monitor_timeout` → 回原本的航線或完成；別台已經報過的火不再發布、不轉向。
-- 起飛、待命盤旋、讓路、做完回起飛點、低電量返航在樹外（`skeleton/uav_flight.hpp`）。
-- **被接管**（2026-10-17，照機器狗端的平板接管）：起飛完成後 offboard 掉了 → PX4 的 `failsafe` = 0（遙控器、地面站切了模式）
-  → 手上的任務以 `PREEMPTED_BY_MANUAL` 交還（5 s 不接、不算失敗次數）；`failsafe` = 1（PX4 自己的失效保護）→ `PX4_FAILSAFE`（STOPPED）。
-  期間 mode MANUAL、不出價；切回 offboard 就從目前位置接回、mode AUTO（照狗：直接放行）。
-- **mode 由 BT 決定**：正式 BT 送 `/uavN/bt_mode`，`px4_state_bridge` 照抄進 robot_state（起飛完成只有 BT 一套標準）；
-  備用 BT 時 bridge 自己判斷（在空中、爬到巡檢高度 − 0.5 m、offboard）。
+- **人工指派**（模擬平板）：`/<ns>/manual_override`（`ManualOverride.srv`）→ 交還手上的 CBBA 任務
+  （`PREEMPTED_BY_MANUAL`）→ mode MANUAL、去指定點 → 做完回到 AUTO。
+- **被接管、失效保護**：adapter 的平台狀態變成 EMERGENCY → BT 交還手上的任務（被人接管 `PREEMPTED_BY_MANUAL`、
+  PX4 失效保護 `E_SAFETY_STOP`、低電量 `E_LOW_BATTERY`）、mode MANUAL、不出價；恢復後自動接著巡邏。
+- 2026-11-26 起刪掉備用 BT（`uav_bt_node`）、舊的代理執行者（`task_executor`）：它們只會舊型任務。
 
 ## 目錄
 
 ```
-registry/                     2-1b 註冊表（actions、objects、tools、platforms、fleet、event_types）→ registry/README.md
-site-config/yard/             場域的位置標準（區域、設備、觀察點、起降點）
+registry/                     2-1b 註冊表（actions、objects、tools、platforms、fleet、event_types、task_types）→ registry/README.md；
+                              對外格式（/registry、/validate、TaskSpec、ExecuteStep）→ registry/api.md
+site-config/yard/             場域的位置標準（區域、設備、觀察點、起降點）、事件範本（event_rules.yaml）
 docs/                         跨套件的文件 → docs/README.md：模擬測試的開啟方式（sim_launch_guide.md）、
-                              插入任務點的使用方法（task_insertion_guide.md）、目前進度（progress.md）、
-                              Nav2 導入規劃（nav2_integration_plan.md）、協定版本 2 的變更通知
+                              插入任務點的使用方法（task_insertion_guide.md）、事件流水線（l5_l6_plan.md）、
+                              無人機執行端（uav_adapter_plan.md）、狗的 B 模式（dog_nav2_b_mode.md）、和伯宇的對接
+                              （event_pipeline_unification.md）
 docker/                       模擬環境（Dockerfile、啟動腳本、Fast DDS、mesh tc）→ docker/README.md
 ├── gz/                       Gazebo 場景（fire_site、patrol_site、demo_site、yard）、模型（AprilTag、火點方塊、藍色任務平台）、
 │                             視窗設定；demo_site、patrol_site、yard 由 gen_patrol_site.py 從 *_points.csv 產生
 │                             （yard＝伯宇的變電所 100 × 80 m，障礙物在 yard_env.sdf.inc）
-├── itest/                    自動整合測試（comm、uav、loss、demo、group）、情境檔（scenarios/）、手動插入（insert.py）
-│                             、出價表（bid_table.py）、團隊 CBBA 影片（animate_group.py）→ docker/itest/README.md
+├── itest/                    自動整合測試（comm、uav、loss、demo、group）、情境檔（scenarios/）、M1 展示（run_m1_demo.sh）、
+│                             固定監視器（fixed_camera.py）、手動插入（insert.py）、出價表、影片 → docker/itest/README.md
+├── dog/                      狗的 BT 的 patch（task_manager_*.patch）、狗的 Nav2（nav2_dog.launch.py、參數範本）
 └── scripts/                  cbba_uav.sh、px4_sitl.sh、gz_bridge.sh、cbba_task.sh、patrol_scenario.sh、fake_dog.py、mesh_tc.sh…
 ros2_ws/src/
 ├── swarm_interfaces/         ROS 訊息（Task、RobotState、TaskResult…）→ swarm_interfaces/README.md
 ├── cbba_core/                CBBA 核心、機間封包、協定層、指派流程、離線模擬、單元測試（不依賴 ROS）→ cbba_core/README.md
 │   └── doc/                  協定（protocol.md）、參數（parameters.md）、SITL 手動測試（sitl_test.md）、機器狗、外部規格書
-├── swarm_cbba/               統一版 cbba_node（無人機和狗同一支）、launch、yaml → swarm_cbba/README.md
-├── px4_waypoint_node/        takeoff_hover、task_executor（簡易執行者）、px4_state_bridge（PX4 → RobotState）
-├── uav_px4_bt/               無人機的 BT（正式、備用）、避碰（路權＋VO＋二階 CBF）、運動平滑層、位置廣播
+├── swarm_cbba/               統一版 cbba_node（無人機、狗、閘道同一支）、註冊表載入、TaskSpec 檢查器、假 adapter、launch、yaml
+│                             → swarm_cbba/README.md
+├── swarm_events/             地面站的事件流水線（event_manager：L2～L6、範本展開、/gcs/validate）→ docs/l5_l6_plan.md
+├── px4_waypoint_node/        takeoff_hover、px4_state_bridge（PX4 → RobotState）
+├── uav_px4_bt/               無人機的 BT、uav_adapter、避碰（路權＋VO＋二階 CBF）、運動平滑層、位置廣播
 │                             → uav_px4_bt/doc/parameters.md；tools/avoidance_compare（新舊避碰的離線對照）
 └── apriltag_fire_detector/   下視相機的 AprilTag 偵測 → /uavN/fire_detection
 ```
@@ -167,7 +172,7 @@ cd docker
 setup_px4_msgs.sh                     # 第一次：下載 px4_msgs
 cd ~/CBBA_BT/ros2_ws
 colcon build --symlink-install --packages-select \
-  swarm_interfaces cbba_core swarm_cbba px4_waypoint_node uav_px4_bt apriltag_fire_detector
+  swarm_interfaces cbba_core swarm_cbba swarm_events px4_waypoint_node uav_px4_bt apriltag_fire_detector
 source install/setup.bash
 ```
 
@@ -177,16 +182,15 @@ source install/setup.bash
 **3. 自動整合測試**（host，最快看到整條流程）
 
 ```bash
-python3 docker/itest/itest.py uav                          # UAV 整串 U1～U6（fire_site，不開視窗）
-python3 docker/itest/itest.py demo                         # 展示：Gazebo 俯視錄影＋俯視動畫（含電量）
-python3 docker/itest/itest.py demo --scenario cbba_overrun # CBBA 正常分配下的火警監控、超時交還、CBF 交會
-# 主要展示（2026-10-24）：yard 場景、3 m/s；G1～G3 固定任務、M1 人工指派（路上或旁邊起火）、
-# T1 放在 M1 懸停那台的後方（看避碰，報告 X1）、T2 隨機插入（同一點起火）
-python3 docker/itest/itest.py demo --world yard --scenario assign_random --seed 7
-python3 docker/itest/itest.py demo --scenario manual_fire --seed 7   # 人工指派＋火警＋插入（demo_site）
-python3 docker/itest/itest.py demo --dog bt                          # 狗換成伯宇的 BT（task_manager）＋假 Nav2（先在 uav1 跑 dog_bt.sh build）
-python3 docker/itest/itest.py group --dogs 3 --kill-existing         # 團隊 CBBA（hetero-tasking）：G0～G15、group.mp4
+python3 docker/itest/itest.py uav                          # UAV 整串 U1～U6（閘道注入＋event_manager＋uav_adapter）
+# 主要展示：yard、例行巡邏、巡檢需求、火警、入侵、人工指派（M1 驗收）；狗：fake（方塊）、bt（伯宇的 BT＋假 Nav2）、nav2（B 模式）
+python3 docker/itest/itest.py demo --world yard --scenario patrol_events --seed 7 --dog nav2 --kill-existing
+bash docker/itest/run_m1_demo.sh                           # M1 展示三情境：m1_s1_uav、m1_s2_fire、m1_s3_intrusion
+python3 docker/itest/itest.py group --dogs 3 --kill-existing         # 團隊 CBBA＋事件流水線（31 項）、group.mp4
 ```
+
+跑 `--dog bt`、`--dog nav2` 之前先在 uav1 跑 `dog_bt.sh build`（swarm_interfaces 改版後也要）；`--dog nav2` 要 sim 映像有 Nav2
+（`./build.sh sim`）。
 
 demo 的輸出在 `docker/itest/out/<時間>_demo/`：報告、Gazebo 俯視錄影（`gazebo.mp4`；加標籤的 `gazebo_labeled.mp4`：載具、
 G／M／T／F 任務、誰在做哪個任務、事件字幕）、2D 動畫、下視相機錄影（`demo_cameras.mp4`）、
@@ -216,12 +220,12 @@ docker exec -w /home/ncrl/CBBA_BT/docker/itest cbba_sim python3 plot_tasks.py /h
 
 | Terminal | 容器 | 指令 |
 |---|---|---|
-| 1、2、3 | uav1、uav2、uav3 | `cbba_uav.sh`（XRCE Agent＋正式 BT＋AprilTag 偵測＋px4_state_bridge＋cbba_node；`EXECUTOR=bt` 換成備用 BT） |
+| 1、2、3 | uav1、uav2、uav3 | `cbba_uav.sh`（XRCE Agent＋BT＋uav_adapter＋AprilTag 偵測＋px4_state_bridge＋cbba_node；`EXECUTOR=adapter` 只起 adapter） |
 | 4 | sim | `CBBA_WORLD=demo_site px4_sitl.sh 1`，再 `px4_sitl.sh 2`、`px4_sitl.sh 3`（第 1 台開 Gazebo） |
 | 5 | sim | `gz_bridge.sh`（相機、`/clock`；要偵測火警時開） |
-| 6 | uav1 | `cbba_task.sh new 1 1 10 0` 建立任務 |
+| 6 | gcs | 閘道＋event_manager，用 `/gcs/inject_task` 注入新型任務（步驟見 `docs/uav_adapter_plan.md` 的 SITL 測法） |
 
-每台起飛到巡檢高度後參與出價，得標的飛過去、停留後回報完成。各種測試的開啟方式整理在 **`docs/sim_launch_guide.md`**。
+新型任務（帶 steps）由閘道注入，得標的 BT 逐步交給 adapter 執行、回報完成。各種測試的開啟方式整理在 **`docs/sim_launch_guide.md`**。
 
 **5. 單元測試與離線模擬**（uav 容器）
 
@@ -237,7 +241,7 @@ ros2 run cbba_core cbba_sim insert ~/CBBA_BT/docker/gz/worlds/patrol_site_points
 
 ## 目前進度
 
-2-1b（`hetero-tasking`）的最新狀態見上面「分支 `hetero-tasking`」一節。以下是 11/13 的 M0 紀錄與之前的進度。
+2-1b（`hetero-tasking`）的最新狀態見上面「分支 `hetero-tasking`」一節的「目前狀態」。以下是 11/13 的 M0 紀錄與之前的進度（歷史，不再更新）。
 
 **2-1b M0（11/20）的 CBBA 部分，11/13 的紀錄**（合約 `ros2_ws/src/cbba_core/doc/cbba_m0_contract.md`）：
 
