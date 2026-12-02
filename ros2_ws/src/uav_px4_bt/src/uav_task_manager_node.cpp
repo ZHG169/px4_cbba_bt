@@ -186,9 +186,16 @@ public:
           client_->async_cancel_goal(h);   // 還沒被接受前就要取消了
         }
       };
+    // track 正在跟的目標（feedback 2.17.0，M3）：BT 的 ExecuteStep 鎖定時回報 target_locked、目標移動時送 incident_update
+    opt.feedback_callback = [this, token](GoalHandle::SharedPtr, const std::shared_ptr<const ExecuteStepAction::Feedback> f) {
+        if (f->target_valid) {
+          targets_[token] = StepTarget{f->target.x, f->target.y, f->target_track_id, f->target_locked};
+        }
+      };
     opt.result_callback = [this, token](const GoalHandle::WrappedResult & r) {
         inflight_.erase(token);
         handles_.erase(token);
+        targets_.erase(token);
         if (ignored_.erase(token)) {
           return;
         }
@@ -212,6 +219,7 @@ public:
 
   void cancel(std::uint64_t token) override
   {
+    targets_.erase(token);
     if (!inflight_.count(token)) {
       replies_.erase(token);
       return;
@@ -259,7 +267,13 @@ public:
     return GateState::OPEN;   // 沒列 = 這一步不用等
   }
 
-  void localize(std::uint64_t task_id, double x, double y) override
+  std::optional<StepTarget> target(std::uint64_t token) override
+  {
+    const auto it = targets_.find(token);
+    return it == targets_.end() ? std::nullopt : std::optional<StepTarget>(it->second);
+  }
+
+  void localize(std::uint64_t task_id, double x, double y, std::uint32_t track_id) override
   {
     if (task_id != task_id_ || group_id_ == 0) {
       return;
@@ -270,6 +284,7 @@ public:
     m.position.x = x;
     m.position.y = y;
     m.radius = 2.0;
+    m.track_id = track_id;
     m.declares_localized = true;
     m.detail = "track 鎖定";
     incident_pub_->publish(m);
@@ -312,6 +327,7 @@ private:
   std::set<std::uint64_t> ignored_;
   std::map<std::uint64_t, GoalHandle::SharedPtr> handles_;
   std::map<std::uint64_t, StepReply> replies_;
+  std::map<std::uint64_t, StepTarget> targets_;   // token → 最近一次 feedback 的 track 目標
 };
 
 class UavTaskManagerNode : public rclcpp::Node

@@ -14,6 +14,8 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -50,6 +52,19 @@ struct StepReply
   std::string findings_json{"[]"};
 };
 
+// ExecuteStep.action 的 feedback 裡 track 正在跟的目標（2.17.0，2026-12-02 M3；adapter 看得到才有）
+struct StepTarget
+{
+  double x{0.0};
+  double y{0.0};
+  std::uint32_t track_id{0};
+  bool locked{false};
+};
+
+// track 鎖定期間多遠才再送一次 incident_update（目標移動；同一個位置不重送，免得閘道一直改版）、最短間隔
+constexpr double kLocalizeMoveM = 3.0;
+constexpr double kLocalizeMinPeriodS = 1.0;
+
 enum class GateState : std::uint8_t { OPEN = 0, WAITING = 1, UNSATISFIABLE = 2 };   // 同 StepGate.msg
 
 // TaskProgress.msg 的 PHASE_*
@@ -73,8 +88,11 @@ public:
   // task_progress（milestone 空 = 只更新階段）
   virtual void progress(std::uint64_t task_id, std::uint8_t phase, std::uint32_t step, const std::string & milestone) = 0;
   // 宣告「已定位目標」（incident_update，declares_localized）：track 鎖定後送目標位置；閘道驗證通過才在新的 incident
-  // revision 記 target_localized（入侵範本的前後包夾等它，2026-11-28）。預設不做事
-  virtual void localize(std::uint64_t /*task_id*/, double /*x*/, double /*y*/) {}
+  // revision 記 target_localized（入侵範本的前後包夾等它，2026-11-28）。2026-12-02（M3）：鎖定期間目標移動 kLocalizeMoveM 也送
+  // （事件位置改版，後一棒的目標跟著換）。預設不做事
+  virtual void localize(std::uint64_t /*task_id*/, double /*x*/, double /*y*/, std::uint32_t /*track_id*/ = 0) {}
+  // 這個 goal 最近一次 feedback 裡 track 正在跟的目標（沒有 → nullopt）。預設沒有
+  virtual std::optional<StepTarget> target(std::uint64_t /*token*/) {return std::nullopt;}
 };
 
 // ===== spec → 外部點 =====
@@ -151,6 +169,13 @@ private:
   enum class Stage { GATE, SENT, DONE } stage_{Stage::DONE};
   std::uint64_t token_{0};
   int shown_{-1};                // 已回報的等待階段（BLOCKED／ARRIVED_WAITING），-1 = 沒有
+  // track（2026-12-02，M3）：鎖定時回報 target_locked 一次；之後目標移動 kLocalizeMoveM 才再送 incident_update
+  void watchTarget();
+  bool locked_sent_{false};
+  bool localized_{false};
+  double loc_x_{0.0};
+  double loc_y_{0.0};
+  std::chrono::steady_clock::time_point loc_t_{};
 };
 
 class HandleStepFailure : public BT::SyncActionNode
@@ -402,6 +427,8 @@ inline BT::NodeStatus ExecuteStep::onRunning()
       return fail("E_COMM", "uav_adapter 不在（execute_step 沒有 server）");
     }
     stage_ = Stage::SENT;
+    locked_sent_ = false;
+    localized_ = false;
     if (cbba_) {
       port_->progress(req_.task_id, walk ? phase::EN_ROUTE : phase::EXECUTING, req_.step_index, walk ? "" : "started");
     }
@@ -413,6 +440,9 @@ inline BT::NodeStatus ExecuteStep::onRunning()
   }
   const auto r = port_->poll(token_);
   if (!r) {
+    if (cbba_ && req_.action == "track") {
+      watchTarget();
+    }
     return BT::NodeStatus::RUNNING;
   }
   if (r->status == 0) {
@@ -423,13 +453,21 @@ inline BT::NodeStatus ExecuteStep::onRunning()
     } else if (cbba_ && req_.action == "inspect") {
       port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "has_observation");
     } else if (cbba_ && req_.action == "track") {   // actions.yaml 的 effects：target_locked、has_observation
-      port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "target_locked");
+      if (!locked_sent_) {
+        port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "target_locked");
+      }
       port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "has_observation");
       try {   // findings 的目標位置 → 宣告已定位（adapter 的 track 結果：{"kind":"track", …, "x", "y"}）
         const YAML::Node f = YAML::Load(r->findings_json);
         for (std::size_t i = 0; f.IsSequence() && i < f.size(); ++i) {
           if (f[i]["kind"] && f[i]["kind"].as<std::string>() == "track" && f[i]["x"] && f[i]["y"]) {
-            port_->localize(req_.task_id, f[i]["x"].as<double>(), f[i]["y"].as<double>());
+            const double x = f[i]["x"].as<double>();
+            const double y = f[i]["y"].as<double>();
+            // 鎖定期間已經送過、目標也沒再移動 kLocalizeMoveM：不重送（每次閘道都會改版）
+            if (!localized_ || std::hypot(x - loc_x_, y - loc_y_) >= kLocalizeMoveM) {
+              port_->localize(req_.task_id, x, y,
+                f[i]["onboard_track_id"] ? f[i]["onboard_track_id"].as<std::uint32_t>() : 0u);
+            }
             break;
           }
         }
@@ -442,6 +480,29 @@ inline BT::NodeStatus ExecuteStep::onRunning()
   // 取消不是我們要的（例如別人對 adapter 送了新的 goal）：當成通訊問題，交還重新競標
   const std::string code = !r->failure_code.empty() ? r->failure_code : r->status == 3 ? "E_TIMEOUT" : "E_COMM";
   return fail(code, r->detail.empty() ? (r->status == 2 ? "被取消" : "失敗") : r->detail);
+}
+
+inline void ExecuteStep::watchTarget()
+{
+  const auto t = port_->target(token_);
+  if (!t || !t->locked) {
+    return;
+  }
+  if (!locked_sent_) {
+    locked_sent_ = true;
+    port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "target_locked");
+    task_manager::say("ExecuteStep", "track 鎖定目標（" + std::to_string(t->x).substr(0, 6) + ", " +
+      std::to_string(t->y).substr(0, 6) + "）");
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const bool moved = !localized_ || std::hypot(t->x - loc_x_, t->y - loc_y_) >= kLocalizeMoveM;
+  if (moved && (!localized_ || now - loc_t_ >= std::chrono::duration<double>(kLocalizeMinPeriodS))) {
+    port_->localize(req_.task_id, t->x, t->y, t->track_id);
+    localized_ = true;
+    loc_x_ = t->x;
+    loc_y_ = t->y;
+    loc_t_ = now;
+  }
 }
 
 inline void ExecuteStep::onHalted()

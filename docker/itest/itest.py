@@ -3618,6 +3618,14 @@ class DemoSuite(UavSuite):
                       detach=True, log=f"{self.run.cout}/fixed_camera.log")
         if cams:
             print("  固定監視器：" + "、".join(f"{c['id']} ({c['x']:g}, {c['y']:g}) 半徑 {c['radius']:g} m" for c in cams))
+        # 無人機機上相機看到人（2026-12-02，M3：track 跟會動的目標）：每台 uav 容器一支 onboard_person_sim.py
+        radius = self.cfg["pipeline"].get("onboard_person_radius", 8.0)
+        if radius > 0:
+            for vid in [v for v in self.env.ids if not self.env.is_dog(v)]:
+                ns = f"uav{vid}"
+                self.env.exec(self.env.uav(vid), f"exec python3 {self.env.repo}/docker/itest/onboard_person_sim.py --ns {ns} "
+                              f"--world {self.env.to_container(self.world_file)} --radius {radius:g} --hz {hz:g}",
+                              detach=True, log=f"{self.run.cout}/onboard_person_{ns}.log")
 
     @staticmethod
     def intruder_at(q, now):
@@ -5858,7 +5866,7 @@ def main():
     # 已經有在跑的東西時先停下來（避免打斷使用者正在做的事）
     busy = []
     for vid in env.ids:
-        for pat in (env.node_pattern(vid), env.cfg["uav"]["stop_pattern"]):
+        for pat in (env.node_pattern(vid), env.cfg["uav"]["stop_pattern"], "onboard_person_sim.py"):
             if env.running(env.uav(vid), pat):
                 busy.append((env.uav(vid), pat))
     for pat in ("bin/px4 -i", "gz[ ]sim", "parameter_bridge", "ros_bridge.py", "fake_dog.py", "fake_nav_body.py", "nav2_dog.launch",
@@ -5928,6 +5936,7 @@ def main():
             env.pkill(env.uav(vid), env.node_pattern(vid))
             if args.suite in ("uav", "demo"):
                 env.pkill(env.uav(vid), env.cfg["uav"]["stop_pattern"])
+                env.pkill(env.uav(vid), "onboard_person_sim.py")
         if args.suite in ("uav", "demo"):
             dog = env.cfg.get("dog")
             if dog:

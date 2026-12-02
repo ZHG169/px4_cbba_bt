@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <behaviortree_cpp/bt_factory.h>
@@ -91,9 +92,16 @@ public:
   {
     progresses.push_back({task_id, ph, step, m});
   }
-  void localize(std::uint64_t task_id, double x, double y) override
+  void localize(std::uint64_t task_id, double x, double y, std::uint32_t track_id) override
   {
-    localized.push_back({task_id, x, y});
+    localized.push_back({task_id, x, y, track_id});
+  }
+  std::optional<StepTarget> target(std::uint64_t token) override
+  {
+    if (open_.empty() || open_.back() != token || !current_target) {
+      return std::nullopt;
+    }
+    return current_target;
   }
 
   // 目前最後送出、還沒結束的 goal 回結果
@@ -110,8 +118,9 @@ public:
   std::vector<StepRequest> sent;
   std::vector<std::uint64_t> cancelled;
   std::vector<Progress> progresses;
-  struct Localized { std::uint64_t task_id; double x, y; };
+  struct Localized { std::uint64_t task_id; double x, y; std::uint32_t track_id; };
   std::vector<Localized> localized;
+  std::optional<StepTarget> current_target;   // 最後送出、還沒結束的 goal 的 feedback 目標（track）
   std::map<std::uint32_t, GateState> gates;
   std::map<std::uint32_t, bool> sync_steps;
 
@@ -585,6 +594,44 @@ TEST_F(StepTreeTest, TrackDeclaresTargetLocalized)
     locked = locked || p.milestone == "target_locked";
   }
   EXPECT_TRUE(locked);
+}
+
+TEST_F(StepTreeTest, TrackReportsMovingTargetWhileLocked)
+{
+  // M3（2026-12-02）：track 執行中，adapter 的 feedback 有目標、跟上了 → target_locked 一次、incident_update 一次（帶機上編號）；
+  // 目標移動 < 3 m 不重送；移動 ≥ 3 m 而且離上次 ≥ 1 s 再送；最後成功時目標沒再移動就不重送
+  dispatch(0x0001000E, R"({"steps":[{"action":"track","object":"person:trk_88","location":{"x":-10,"y":15}}]})");
+  ASSERT_EQ(port.sent.size(), 1u);
+  port.current_target = StepTarget{-9.0, 15.0, 1088, false};   // 看到了、還沒跟上
+  ticks(3);
+  EXPECT_TRUE(port.localized.empty());
+  port.current_target = StepTarget{-9.0, 15.0, 1088, true};
+  ticks(3);
+  ASSERT_EQ(port.localized.size(), 1u);
+  EXPECT_EQ(port.localized[0].track_id, 1088u);
+  int locked = 0;
+  for (const auto & p : port.progresses) {
+    locked += p.milestone == "target_locked";
+  }
+  EXPECT_EQ(locked, 1);
+  port.current_target = StepTarget{-8.0, 15.5, 1088, true};    // 動了不到 3 m
+  ticks(3);
+  EXPECT_EQ(port.localized.size(), 1u);
+  port.current_target = StepTarget{-4.0, 16.0, 1088, true};    // 動了 5 m，但離上次不到 1 s
+  ticks(3);
+  EXPECT_EQ(port.localized.size(), 1u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  ticks(3);
+  ASSERT_EQ(port.localized.size(), 2u);
+  EXPECT_DOUBLE_EQ(port.localized[1].x, -4.0);
+  port.reply(0, "", "跟了 30 s", R"([{"kind":"track","object":"person:trk_88","onboard_track_id":1088,"x":-3.5,"y":16.0}])");
+  ticks(3);
+  EXPECT_EQ(port.localized.size(), 2u);   // 最後的位置離上次 < 3 m：不重送
+  locked = 0;
+  for (const auto & p : port.progresses) {
+    locked += p.milestone == "target_locked";
+  }
+  EXPECT_EQ(locked, 1);
 }
 
 TEST(FailureReason, UavStopReasons)

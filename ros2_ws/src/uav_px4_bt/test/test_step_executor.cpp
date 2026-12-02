@@ -1,5 +1,6 @@
 // uav_adapter 的步驟執行（UavStepExecutor，2026-11-26）：假平台上測 go_to、inspect、wait、return_to_dock、取消、取代、
-// 自動起飛、降落後停在地上、EMERGENCY（低電量返航）、逾時、看到火只回報偵測；patrol、track（2026-11-27）
+// 自動起飛、降落後停在地上、EMERGENCY（低電量返航）、逾時、看到火只回報偵測；patrol、track（2026-11-27）；
+// track 跟機上相機看到的人（2026-12-02，M3）
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -333,4 +334,52 @@ TEST_F(StepTest, TrackFollowsMovingAgentThenLosesIt)
   bad.action = "track";
   bad.object = "person";
   EXPECT_EQ(exec->start(bad)->failure_code, "E_PRECONDITION");
+}
+
+TEST_F(StepTest, TrackFollowsOnboardSightingsOfAMovingPerson)
+{
+  // track 跟一個人（object person:trk_88、location = 事件位置）：機上相機看到 person 後改跟偵測的位置（人在走就跟著走），
+  // 挑離事件位置最近的那個，不跟遠處另一個人；鎖定後 duration_s 成功、findings 帶機上 track_id。
+  // 看到過之後偵測停了超過 track_lost_s → E_TARGET_LOST（一直沒看到時照舊跟 location，見上一個測試的 M1 行為）
+  airborne();
+  StepGoal g;
+  g.action = "track";
+  g.object = "person:trk_88";
+  g.has_location = true;
+  g.location = {10.0, 0.0, 0.0};
+  g.params["duration_s"] = "6";
+  g.params["distance_m"] = "3";
+  EXPECT_FALSE(exec->start(g).has_value());
+  EXPECT_FALSE(exec->trackedTarget().has_value());   // 還沒看到
+  Vec3 person{11.0, 0.0, 0.0};
+  const Vec3 other{40.0, 30.0, 0.0};                   // 遠處另一個人：不跟
+  for (double s = 0.0; s < 40.0 && outcomes.empty(); s += 0.05) {
+    person.y += 0.3 * 0.05;                            // 人以 0.3 m/s 往北走
+    exec->addSighting("person", 7, person, platform.t);
+    exec->addSighting("person", 9, other, platform.t);
+    exec->addSighting("fire", 1, Vec3{0.0, 0.0, 0.0}, platform.t);   // 別的類別不影響
+    step();
+    if (const auto t = exec->trackedTarget()) {
+      EXPECT_LT(std::hypot(t->position.x - person.x, t->position.y - person.y), 0.5);
+      EXPECT_EQ(t->track_id, 7u);
+    }
+  }
+  ASSERT_FALSE(outcomes.empty());
+  EXPECT_EQ(outcomes.back().status, StepStatus::SUCCEEDED) << outcomes.back().detail;
+  EXPECT_NE(outcomes.back().findings_json.find("\"onboard_track_id\":7"), std::string::npos)
+    << outcomes.back().findings_json;
+  EXPECT_NEAR(std::hypot(platform.v.position.x - person.x, platform.v.position.y - person.y), 3.0, 1.0);
+  EXPECT_GT(person.y, 2.0);                            // 人確實走了一段，無人機跟過去
+
+  // 看到過之後人不見了 → E_TARGET_LOST（新的一步：事件位置改成人現在的地方，閘道改版時就是這樣）
+  g.params["duration_s"] = "60";
+  g.location = person;
+  EXPECT_FALSE(exec->start(g).has_value());
+  for (double s = 0.0; s < 2.0; s += 0.05) {
+    exec->addSighting("person", 7, person, platform.t);
+    step();
+  }
+  const auto lost = runUntilOutcome(10.0);
+  ASSERT_TRUE(lost.has_value());
+  EXPECT_EQ(lost->failure_code, "E_TARGET_LOST");
 }

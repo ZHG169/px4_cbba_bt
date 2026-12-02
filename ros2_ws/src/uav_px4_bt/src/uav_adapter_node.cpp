@@ -18,7 +18,8 @@
 // return_to_dock 的 {"dock": id} 收下不用（回第一次起飛的位置）。
 // patrol（2026-11-27）：params.waypoints（[[x, y], …] 或 [{x, y}, …]）或 params.area（zones_file 裡區域的頂點，同假 adapter）；
 // track：object "agent:<機號>" 跟一台鄰機（/<ns>/agent_presence，本機 cbba_node 要開 publish_agent_presence），
-// 其他 object 跟 location（目標最後出現的位置）
+// 其他 object 跟機上相機的偵測（/<ns>/detection 裡 label 同類別的，2026-12-02 M3），一直沒看到時跟 location（目標最後出現的位置）
+// 參數 track_assoc_radius（8 m）、track_sighting_age（1 s）
 //
 // 參數：Px4Platform 的（agent_id、px4_ns、ns、altitude、spawn_enu…）、CBF／運動平滑（Px4Platform::declareConfig）、
 //   tick_period_ms（50）、min_battery（20）、return_home_delay（2；待命這麼久飛回起降點上空，負值 = 原地）、
@@ -82,6 +83,8 @@ public:
     sc.fire_tag = static_cast<unsigned>(declare_parameter<int>("fire_tag", static_cast<int>(sc.fire_tag)));
     sc.detection_period = declare_parameter<double>("detection_period", sc.detection_period);
     sc.track_lost_s = declare_parameter<double>("track_lost_s", sc.track_lost_s);
+    sc.track_assoc_radius = declare_parameter<double>("track_assoc_radius", sc.track_assoc_radius);
+    sc.track_sighting_age = declare_parameter<double>("track_sighting_age", sc.track_sighting_age);
     const char * site = std::getenv("CBBA_SITE_DIR");
     loadZones(declare_parameter<std::string>("zones_file", site && *site ? std::string(site) + "/zones.geojson" : ""));
     const UavContextConfig cfg = Px4Platform::declareConfig(*this);
@@ -103,6 +106,15 @@ public:
     detection_pub_ = create_publisher<swarm_interfaces::msg::Detection>(ns + "/detection", rclcpp::QoS(50).reliable());
     state_pub_ = create_publisher<std_msgs::msg::String>(ns + "/platform_state",
       rclcpp::QoS(1).reliable().transient_local());
+    // 機上相機的偵測（2026-12-02，M3）：機上的偵測器發 /<ns>/detection（cbba_node 轉給閘道），track 也拿來跟會動的目標。
+    // 自己發的火（apriltag_fire）也會收到，label 不同、不影響 track
+    onboard_sub_ = create_subscription<swarm_interfaces::msg::Detection>(ns + "/detection", rclcpp::QoS(50).reliable(),
+      [this](swarm_interfaces::msg::Detection::SharedPtr d) {
+        if (d->position_valid && !d->label.empty()) {
+          executor_->addSighting(d->label, d->track_id, Vec3{d->position.x, d->position.y, d->position.z},
+          platform_->timeNow());
+        }
+      });
     presence_sub_ = create_subscription<swarm_interfaces::msg::AgentPresences>(ns + "/agent_presence",
       rclcpp::QoS(5).reliable(), [this](swarm_interfaces::msg::AgentPresences::SharedPtr m) {
         const double t = now().seconds();
@@ -394,6 +406,14 @@ private:
     f->pose.pose.position.y = v.position.y;
     f->pose.pose.position.z = v.position.z;
     f->pose.pose.orientation.w = 1.0;
+    if (const auto tt = executor_->trackedTarget()) {   // track 正在跟的目標（2.17.0，M3）
+      f->target_valid = true;
+      f->target.x = tt->position.x;
+      f->target.y = tt->position.y;
+      f->target.z = tt->position.z;
+      f->target_track_id = tt->track_id;
+      f->target_locked = tt->locked;
+    }
     handle_->publish_feedback(f);
   }
 
@@ -430,6 +450,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr reservations_pub_;
   rclcpp::Subscription<swarm_interfaces::msg::AgentPresences>::SharedPtr presence_sub_;
+  rclcpp::Subscription<swarm_interfaces::msg::Detection>::SharedPtr onboard_sub_;
   std::map<std::uint16_t, std::pair<Vec3, double>> presence_;   // 鄰機 → (位置, 那則 AGENT_STATE 的時刻)
   std::map<std::string, std::vector<Vec3>> zones_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr patrol_goal_sub_;

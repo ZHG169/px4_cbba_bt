@@ -85,6 +85,8 @@ void UavStepExecutor::enterWork(double now)
     lock_start_ = -1.0;
     target_seen_ = now;
     last_target_ = goal_.location;
+    sighted_ = false;
+    sight_track_ = 0;
   } else {
     stage_ = Stage::MOVE;
     move_from_ = goal_.has_location ? horizontal(ctx_.platform.vehicle().position, goal_.location) : 0.0;
@@ -92,10 +94,68 @@ void UavStepExecutor::enterWork(double now)
   flight_.leaveHold();
 }
 
+void UavStepExecutor::addSighting(const std::string & label, std::uint32_t track_id, const Vec3 & position, double now)
+{
+  for (auto & o : onboard_) {
+    if (o.label == label && o.track_id == track_id) {
+      o.position = position;
+      o.t = now;
+      return;
+    }
+  }
+  onboard_.push_back(OnboardSighting{label, track_id, position, now});
+  // 舊的丟掉（只留最近 track_sighting_age 的兩倍）
+  onboard_.erase(std::remove_if(onboard_.begin(), onboard_.end(),
+    [&](const OnboardSighting & o) {return now - o.t > 2.0 * config_.track_sighting_age;}), onboard_.end());
+}
+
+std::optional<UavStepExecutor::TrackedTarget> UavStepExecutor::trackedTarget() const
+{
+  if (!active_ || stage_ != Stage::TRACK || !sighted_) {
+    return std::nullopt;
+  }
+  return TrackedTarget{last_target_, sight_track_, lock_start_ >= 0.0};
+}
+
 std::optional<Vec3> UavStepExecutor::trackTarget(double now)
 {
   if (!goal_.target_agent) {
-    return goal_.location;   // 目標最後出現的位置（閘道改版時 BT 重送這一步，位置跟著更新）
+    // 機上相機看到的同類目標：先跟同一個 track_id；沒有就挑離目前目標最近、track_assoc_radius 內的
+    const std::string cls = goal_.object.substr(0, goal_.object.find(':'));
+    const OnboardSighting * best = nullptr;
+    double best_d = config_.track_assoc_radius;
+    for (const auto & o : onboard_) {
+      if (o.label != cls || now - o.t > config_.track_sighting_age) {
+        continue;
+      }
+      if (sight_track_ != 0 && o.track_id == sight_track_) {
+        best = &o;
+        break;
+      }
+      const double d = horizontal(o.position, last_target_);
+      if (d <= best_d) {
+        best = &o;
+        best_d = d;
+      }
+    }
+    if (best != nullptr) {
+      if (!sighted_ || best->track_id != sight_track_) {
+        ctx_.platform.log("track：機上相機看到 " + cls + "（機上編號 " + std::to_string(best->track_id) + "）在 (" +
+          num(best->position.x) + ", " + num(best->position.y) + ")，改跟它");
+      }
+      sighted_ = true;
+      sight_track_ = best->track_id;
+      target_seen_ = now;
+      last_target_ = best->position;
+      return last_target_;
+    }
+    if (!sighted_) {
+      return goal_.location;   // 還沒看到：目標最後出現的位置（閘道改版時 BT 重送這一步，位置跟著更新）
+    }
+    if (now - target_seen_ > config_.track_lost_s) {
+      return std::nullopt;
+    }
+    return last_target_;       // 短暫沒看到：照最後的位置
   }
   if (target_provider_) {
     if (const auto p = target_provider_(*goal_.target_agent)) {
@@ -417,7 +477,8 @@ void UavStepExecutor::tick(FlightEvent event)
     case Stage::TRACK: {
       const auto target = trackTarget(now);
       if (!target) {
-        finish(StepStatus::FAILED, "E_TARGET_LOST", "目標位置 " + num(config_.track_lost_s, 0) + " s 沒有更新");
+        finish(StepStatus::FAILED, "E_TARGET_LOST", (goal_.target_agent ? std::string("目標位置 ") :
+          std::string("機上相機 ")) + num(config_.track_lost_s, 0) + " s 沒有看到目標");
         return;
       }
       // 跟隨點：目標旁 distance_m，在「目標 → 自己」的方向上（從哪邊來就停在哪邊，不繞到另一邊）
@@ -445,7 +506,8 @@ void UavStepExecutor::tick(FlightEvent event)
       }
       feedback_.progress = lock_start_ < 0.0 ? 0.0 : std::clamp((now - lock_start_) / std::max(duration, 1e-6), 0.0, 1.0);
       if (lock_start_ >= 0.0 && now - lock_start_ >= duration) {
-        extra_findings_ = "{\"kind\":\"track\",\"object\":\"" + goal_.object + "\",\"duration_s\":" + num(duration, 1) +
+        extra_findings_ = "{\"kind\":\"track\",\"object\":\"" + goal_.object + "\",\"onboard_track_id\":" +
+          std::to_string(sight_track_) + ",\"duration_s\":" + num(duration, 1) +
           ",\"distance_m\":" + num(dist, 1) + ",\"x\":" + num(target->x) + ",\"y\":" + num(target->y) + "}";
         feedback_.progress = 1.0;
         finish(StepStatus::SUCCEEDED, "", "跟了 " + num(duration, 1) + " s");

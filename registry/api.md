@@ -334,8 +334,15 @@ float32 progress               # 0～1
 string phase                   # 子階段（takeoff、climbing、moving、aiming、capturing、tracking、waiting、landing…）
 string platform_state          # 平台狀態機：UAV 的 LANDED、AIRBORNE、EMERGENCY；狗是 READY、EMERGENCY——11/19 加
 geometry_msgs/PoseStamped pose # 目前位姿（map）
+bool target_valid              # ↓ 2.17.0（2026-12-02，M3）：track 正在跟的目標（adapter 自己的感測看得到才有）
+geometry_msgs/Point target     # map ENU
+uint32 target_track_id         # adapter 自己的追蹤編號（機上偵測器的）；0 = 沒有
+bool target_locked             # 已經跟上（到跟隨位置）
 ```
 
+- track 的目標（2.17.0）：BT 的 `ExecuteStep` 看到 `target_locked` 回報里程碑 `target_locked`（一次），之後目標移動 ≥ 3 m（最短 1 s）
+  送 `incident_update`（事件位置改版，後一棒的目標跟著換）。**狗、無人機的 adapter 都照這個填**；目標的來源是 adapter 自己的感測
+  （無人機：機上相機的 `Detection`，見 `docs/uav_adapter_plan.md` 5.1）。
 - 必須可取消（對應 BT 的 `halt()` 與搶占）。取消後 Result 的 status = CANCELED。執行中又收到新的 goal：舊的結束（CANCELED、
   detail「被新的 goal 取代」，ROS 的 goal 狀態是 ABORTED，因為沒有要求取消），做新的。
 - 平台內部步驟（UAV 的 takeoff、set_altitude、land）由 adapter 依平台狀態機自動補，不出現在 steps 裡；進度回饋照常送（phase）。

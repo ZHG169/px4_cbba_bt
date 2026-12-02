@@ -36,3 +36,9 @@ float32 progress               # 0～1（估計）
 string phase                   # 子階段：takeoff、climbing、moving、aiming、capturing、tracking、waiting、landing…
 string platform_state          # 平台狀態機：UAV 的 LANDED、AIRBORNE、EMERGENCY；狗是 READY、EMERGENCY
 geometry_msgs/PoseStamped pose # 目前位姿（map）
+# 2.17.0（2026-12-02，2-1b M3）：track 正在跟的目標（adapter 自己的感測看得到才有）。BT 用來在鎖定時回報 target_locked、
+# 目標移動時送 incident_update（事件位置改版，後一棒的目標跟著換）；狗、無人機的 adapter 一樣填
+bool target_valid
+geometry_msgs/Point target     # map ENU
+uint32 target_track_id         # adapter 自己的追蹤編號（機上偵測器的）；0 = 沒有
+bool target_locked             # 已經跟上（到跟隨位置）

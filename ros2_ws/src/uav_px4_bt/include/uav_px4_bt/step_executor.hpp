@@ -13,8 +13,11 @@
 //   patrol          依序飛過 waypoints（節點把 params.waypoints 或 area〔zones.geojson 的區域頂點〕換成座標），走 loops 圈
 //                   （預設 1）；每點到 reach_tolerance 內就下一點，不停留
 //   track           跟著目標：目標位置來自 target_agent（object "agent:<機號>"：鄰機在 CBBA 的位置，agent_presence；SITL 跟一隻狗）
-//                   或 location（目標最後出現的位置；位置更新由閘道改版、BT 重送這一步）。停在目標旁 distance_m（預設 2）、
-//                   巡檢高度；第一次到位算鎖定，鎖定後 duration_s（預設 30）成功。目標位置 track_lost_s（5）沒有更新 → E_TARGET_LOST
+//                   或**機上相機的偵測**（2026-12-02，M3：addSighting；label 是 object 的類別，例如 person:trk_88 → person）：
+//                   先挑離 location（事件位置）最近、track_assoc_radius 內的，之後跟著同一個機上 track_id（換了就挑最近的）。
+//                   看到過之後 track_lost_s（5）沒再看到 → E_TARGET_LOST；**一直沒看到**時照舊跟 location（目標最後出現的位置，
+//                   位置更新由閘道改版、BT 重送這一步；M1 的行為）。停在目標旁 distance_m（預設 2）、巡檢高度；
+//                   第一次到位算鎖定，鎖定後 duration_s（預設 30）成功
 // 平台狀態機：LANDED（地上，含降落中）、AIRBORNE、EMERGENCY（低電量返航、被接管、PX4 失效保護）
 //   要飛的步驟在 LANDED 時自動起飛（平台內部步驟 takeoff，不出現在 steps）；EMERGENCY 時拒絕或中止：
 //   低電量返航 E_LOW_BATTERY；被接管、失效保護 E_SAFETY_STOP
@@ -95,7 +98,9 @@ struct StepConfig
   double track_distance{2.0};      // track 沒給 distance_m
   double track_duration{30.0};     // track 沒給 duration_s
   double track_lost_s{5.0};        // 目標位置這麼久沒有更新 → E_TARGET_LOST
-  double track_lock_radius{1.5};   // 離跟隨點這麼近算鎖定    // 同一個火（dedup_radius 內）看得到時多久再送一次 Detection
+  double track_lock_radius{1.5};   // 離跟隨點這麼近算鎖定
+  double track_assoc_radius{8.0};  // 機上偵測離目前的目標多近才算同一個（還沒跟上時以 location 為準）
+  double track_sighting_age{1.0};  // 機上偵測多舊就不用    // 同一個火（dedup_radius 內）看得到時多久再送一次 Detection
 };
 
 class UavStepExecutor
@@ -120,6 +125,16 @@ public:
   std::string emergencyCode() const;
   std::string emergencyDetail() const;
   std::vector<FireSighting> takeSightings();
+  // 機上相機的偵測（2026-12-02，M3）：track 用來跟會動的目標。label 是類別（person…），track_id 是機上偵測器自己的編號
+  void addSighting(const std::string & label, std::uint32_t track_id, const Vec3 & position, double now);
+  // track 正在跟的目標（機上相機看到過才有；給 BT 回報定位用，經 ExecuteStep 的 feedback）
+  struct TrackedTarget
+  {
+    Vec3 position;
+    std::uint32_t track_id{0};   // 機上偵測器的編號
+    bool locked{false};          // 已經跟上（到跟隨位置）
+  };
+  std::optional<TrackedTarget> trackedTarget() const;
 
 private:
   bool needsFlight() const;
@@ -148,6 +163,10 @@ private:
   double lock_start_{-1.0};        // track：第一次到位的時刻；< 0 還沒鎖定
   double target_seen_{0.0};        // track：最後一次拿到目標位置
   Vec3 last_target_;
+  struct OnboardSighting { std::string label; std::uint32_t track_id{0}; Vec3 position; double t{0.0}; };
+  std::vector<OnboardSighting> onboard_;    // 最近的機上偵測（每個 label＋track_id 只留最新的）
+  bool sighted_{false};             // track：這一步看到過目標
+  std::uint32_t sight_track_{0};    // track：正在跟的機上 track_id（0 = 還沒選）
   std::string extra_findings_;     // 動作自己的 findings（track），和看到的火一起放進結果
   std::function<std::optional<Vec3>(std::uint16_t)> target_provider_;
   double move_from_{0.0};          // 開始移動時離目標多遠（進度用）

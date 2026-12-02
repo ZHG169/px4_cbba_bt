@@ -463,6 +463,27 @@ M2 = 展開器（PLN-1）、九層檢查器（PLN-2）、EVT-1 偵測器外掛�
 | ExecuteSteps | ✅ 無人機（M1）；狗是我們改在伯宇 11/20 版的 patch，等他採用（對接清單 4～6） |
 | 還要和人對的 | `/validate`、`/registry` 的格式與要不要 HTTP 包裝（羅凡）；`OVERFLY_PERSON`、`UNREACHABLE` 沒做（要人員位置、路徑規劃） |
 
+### 2-1b M3 的進度（2026-12-02～，里程碑 12/31）
+
+使用者 12/02：**BT 共用一套架構，狗和無人機只差 adapter**；狗的部分（共用 BT＋dog_adapter、2 狗＋1 UAV 情境、拿掉 `new_task`）等伯宇的
+`dog_adapter.py`（還沒給，放進 `docs/reference/` 後先分析缺什麼）。先做不用等的無人機部分（`docs/uav_adapter_plan.md` 第 5 節），依序 1～5：
+
+| # | 項目 | 狀態 |
+|---|---|---|
+| 1 | track 跟機上相機看到的會動目標：機上偵測器發標準 `Detection` 到 `/<ns>/detection`（cbba_node 照舊轉閘道），uav_adapter 也訂它（`UavStepExecutor::addSighting`、`trackedTarget`）；先挑同類別、離事件位置最近、`track_assoc_radius` 8 m 內的，之後跟同一個機上 track_id；看到過後 `track_lost_s` 5 s 沒看到 → E_TARGET_LOST；一直沒看到照舊跟 location（M1 行為不變）。模擬 `docker/itest/onboard_person_sim.py`（每台 uav 容器，`pipeline.onboard_person_radius` 8 m）。不另開 `/target`：實機的 `api/target` 到 M4 由 NodeRedBackend 轉 | ✅ 12/02 隔離編譯零警告、單元（`test_step_executor` 10 項，含 `TrackFollowsOnboardSightingsOfAMovingPerson`） |
+| 2 | 鎖定期間回報目標：`ExecuteStep.action` Feedback 加 `target_valid`、`target`、`target_track_id`、`target_locked`（**swarm_interfaces 2.17.0**，狗的 adapter 也照填）；共用 BT 的 `ExecuteStep::watchTarget`：鎖定報 `target_locked` 一次＋`incident_update`（帶機上編號），之後目標移動 ≥ 3 m（`kLocalizeMoveM`，同 event_manager 的 `retarget_m`）且 ≥ 1 s 才再送；成功時離上次 < 3 m 不重送 | ✅ 12/02 隔離編譯零警告、單元（`test_skeleton` 44 項，含 `TrackReportsMovingTargetWhileLocked`） |
+| 3 | 追蹤交接：後一棒（狗）的角色到 `has_observation`／`target_locked` 才結束 track | 還沒做 |
+| 4 | 監視器 → 無人機：機上目標對上事件位置（監視器的 track_id）才算接手 | 還沒做 |
+| 5 | UAV 缺席降級的情境（一開始沒有無人機、追到一半出事） | 還沒做 |
+
+第 1、2 項的整合（入侵者在走）：`itest.py demo --world yard --scenario m1_s3_intrusion --seed 7 --dog nav2`，看 `stack_uavN.log`
+「機上相機看到 person」「track 鎖定目標」、`node_gcs.log` 的 incident_update Accepted、`node_events.log` 的 front／rear 改版、狗跟著換目標。
+跑之前 uav 容器重編 7 個套件、`dog_bt.sh build`（swarm_interfaces 2.17.0）。
+
+**隔離編譯的坑（12/02）**：同一個 `$OUT` 先前只編過某個套件時，它的 CMake 快取記著共用 `ros2_ws/install` 的 swarm_interfaces；
+之後在同一個 `$OUT` 重編 swarm_interfaces，那個套件照樣用舊的（找不到新欄位）。改了訊息時加 `--cmake-clean-cache`，或換一個新的 `$OUT`；
+編譯失敗時 `/out/build` 裡的測試程式是舊的，跑出來的 PASSED 不算數。
+
 ### 任務欄位補齊（〈2-1〉第二節＋〈CBBA 任務欄位逐列實作規劃〉，2026-11-17 規劃；**第一～五批 11/18 完成、測過**；整理批〔06 時間、09 協同出價〕11/18 完成、測過）——**任務欄位補齊全部完成**
 
 全文 `docs/planner_task_definition_plan.md`（欄位總表＋欠缺項目、TaskCore 最終定義、13 列規劃）。三層：TaskCore＝A 層 TASK_ANNOUNCE、

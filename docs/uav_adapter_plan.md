@@ -211,3 +211,49 @@ optional 角色由執行者結束、站位由規劃器算），驗收要看改�
 - patrol：`waypoints` 依序飛、`loops` 圈；`area`（區域巡查）用區域的外框產生航點。
 - track：SITL 跟一隻狗（`object` = 狗的機號）；狗的位置從閘道或本機 cbba_node 的 `agent_presence`（無人機的 cbba_node 打開 `publish_agent_presence`）；實機改跟 Detection 的 track_id。
 - 之後：Node-RED 後端（M4，`/MAV1/api/*`）只換 adapter 裡的平台實作，介面不變。
+
+## 5. M3 的無人機部分（2026-12-02 起；使用者：先做不用等 dog_adapter 的）
+
+原則（使用者 12/02）：BT 共用一套架構，狗和無人機的差別只在 adapter。下面的 1～5 寫在無人機的 BT 與 uav_adapter；狗那邊照現在的 BT
+（`task_manager_1120.patch`：拍完發 `has_observation`、改版時重讀 spec）就接得上，之後換 dog_adapter 只動狗的執行層。
+
+| # | 項目 | 狀態 |
+|---|---|---|
+| 1 | **track 跟會動的目標**：機上相機的偵測 | ✅ 12/02 單元（5.1） |
+| 2 | 鎖定期間送 `incident_update`（目標移動 ≥ 3 m、最短 1 s）→ 事件改版、狗的目標跟著換 | ✅ 12/02 單元（5.2） |
+| 3 | 追蹤交接：後一棒（狗）的角色到 `has_observation`／`target_locked` 才結束 track | 還沒做 |
+| 4 | 監視器 → 無人機：機上目標對上事件位置（監視器的 track_id）才算接手 | 還沒做 |
+| 5 | UAV 缺席降級的情境（一開始沒有無人機、追到一半出事） | 還沒做 |
+
+### 5.1 第 1 項：track 跟機上相機看到的目標（12/02）
+
+- **目標來源**：機上的偵測器發標準的 `Detection` 到 `/<ns>/detection`（EVT-1 的介面；cbba_node 照舊轉給閘道，event_manager 當成機器人鏡頭的
+  證據）。uav_adapter 也訂這個話題，`UavStepExecutor::addSighting` 記最近的偵測（每個 label＋track_id 只留最新的）。
+  不另外開 `/target` 話題：實機（drone_nodered 的 `api/target`，PointStamped、NED）到 M4 由 NodeRedBackend 轉成同一個輸入。
+- **挑目標**：label = object 的類別（`person:trk_88` → person）；先挑離目前目標（一開始是 step 的 location＝事件位置）最近、
+  `track_assoc_radius`（8 m）內的，之後跟同一個機上 track_id；偵測超過 `track_sighting_age`（1 s）就不用。
+- **遺失**：看到過之後 `track_lost_s`（5 s）沒再看到 → `E_TARGET_LOST`。**一直沒看到**時照舊跟 location（M1 的行為，M1 的情境不受影響）。
+- `trackedTarget()`：正在跟的目標位置（看到過才有），給第 2 項的 BT 定時回報用。findings 多 `onboard_track_id`。
+- **模擬**：`docker/itest/onboard_person_sim.py`（每台 uav 容器一支，itest 的 `start_cameras` 一起開、結束時關）：讀 `/uavN/robot_state`
+  的位置與 `world_now.json` 的 persons，人在水平 `pipeline.onboard_person_radius`（8 m，0 = 不開）內就每 1/`camera_hz` 秒發
+  person 偵測（機上編號 1000＋人的追蹤編號，和固定監視器的不同，event_manager 靠位置關聯）。只看距離、不算遮蔽。
+- **測試**：`test_step_executor` 的 `TrackFollowsOnboardSightingsOfAMovingPerson`（人以 0.3 m/s 走、遠處另一個人不跟、別的類別不影響、
+  看到過後不見 → E_TARGET_LOST）；整合：`itest.py demo --world yard --scenario m1_s3_intrusion --seed 7 --dog nav2`（入侵者在走，
+  看 `stack_uavN.log` 的「機上相機看到 person」「改跟它」、`onboard_person_uavN.log`）
+
+### 5.2 第 2 項：track 鎖定期間回報目標（12/02）
+
+照「BT 共用、adapter 分平台」：目標由 adapter 經 Action 的 feedback 交給 BT，回報（里程碑、incident_update）寫在共用的 BT 葉節點，
+之後狗的 adapter 照填就有同樣的行為。
+
+- **介面**（swarm_interfaces 2.17.0）：`ExecuteStep.action` 的 Feedback 加 `target_valid`、`target`、`target_track_id`、`target_locked`。
+  uav_adapter 從 `UavStepExecutor::trackedTarget()` 填（機上相機看到過才有；`locked` = 已到跟隨位置）。
+- **BT**（`skeleton/step_leaves.hpp` 的 `ExecuteStep::watchTarget`，只對 CBBA 的 track 步驟）：feedback 的目標第一次 `locked` →
+  里程碑 `target_locked`（一次；成功時不再重報）＋`incident_update`（`declares_localized`、`track_id` = 機上編號）；之後目標離上次
+  回報 ≥ `kLocalizeMoveM`（3 m）而且離上次 ≥ `kLocalizeMinPeriodS`（1 s）再送；track 成功時 findings 的位置離上次 < 3 m 就不重送
+  （閘道每收一次就改版一次）。3 m 和 event_manager 的 `retarget_m`（小位移不重新拍賣）一樣。
+- 節點（`uav_task_manager_node` 的 `RosStepPort`）：`feedback_callback` 記每個 goal 最近的目標（`target(token)`），`localize` 帶 track_id。
+- **測試**：`test_skeleton` 的 `TrackReportsMovingTargetWhileLocked`（沒跟上不報、鎖定報一次、動 < 3 m 不送、≥ 3 m 但 < 1 s 不送、
+  之後再送、成功時不重送）；`test_step_executor` 的 track 測試多驗 `trackedTarget()` 的 track_id。
+- 整合要看：`m1_s3_intrusion` 裡入侵者在走，閘道 log 有一連串 `incident_update` Accepted（revision 遞增）、event_manager 改版
+  front／rear（位移 > 3 m）、狗的目標跟著換（狗的 BT 改版時重讀 spec）。

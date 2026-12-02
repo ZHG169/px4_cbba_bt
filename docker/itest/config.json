@@ -98,6 +98,8 @@
     "events_start": "ros2 run swarm_events event_manager --ros-args -r __ns:=/gcs -r __node:=gcs_event_manager -p registry_dir:=/home/ncrl/CBBA_BT/registry -p site_dir:=/home/ncrl/CBBA_BT/site-config/yard -p state_dir:={state_dir} -p on_hours_start:=0 -p on_hours_end:=0",
     "camera_hz": 2.0,
     "camera_stop_pattern": "fixed_camera",
+    "onboard_person_radius": 8.0,
+    "_onboard_說明": "無人機機上相機看到人的模擬（onboard_person_sim.py，2026-12-02 M3）：人離無人機水平 ≤ 這個距離就發 /uavN/detection（person）；0 = 不開",
     "_說明": "uav、demo 的新流程（2026-11-26，無人機 BT 改走 uav_adapter）：閘道（group.gateway_start）＋event_manager（events_start；沒有假 VLM，火警不用 VLM）都在 cbba_gcs。任務由閘道注入、帶 steps；偵測（adapter、狗、固定監視器）→ /gcs/detections → event_manager → 範本（site-config/yard/event_rules.yaml）→ 注入角色。固定監視器的位置在 demo.fixed_cameras（[{id, x, y, radius}]；worlds.<名稱>.demo 可以蓋掉），火在範圍內就以 fixed_camera 的身分每 1/camera_hz 秒發一次偵測"
   },
   "group": {
