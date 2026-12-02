@@ -221,7 +221,7 @@ optional 角色由執行者結束、站位由規劃器算），驗收要看改�
 |---|---|---|
 | 1 | **track 跟會動的目標**：機上相機的偵測 | ✅ 12/02 單元（5.1） |
 | 2 | 鎖定期間送 `incident_update`（目標移動 ≥ 3 m、最短 1 s）→ 事件改版、狗的目標跟著換 | ✅ 12/02 單元（5.2） |
-| 3 | 追蹤交接：後一棒（狗）的角色到 `has_observation`／`target_locked` 才結束 track | 還沒做 |
+| 3 | 追蹤交接：後一棒（狗）的角色到 `has_observation`／`target_locked` 才結束 track | 12/02 寫好、待測（5.3） |
 | 4 | 監視器 → 無人機：機上目標對上事件位置（監視器的 track_id）才算接手 | 還沒做 |
 | 5 | UAV 缺席降級的情境（一開始沒有無人機、追到一半出事） | 還沒做 |
 
@@ -257,3 +257,31 @@ optional 角色由執行者結束、站位由規劃器算），驗收要看改�
   之後再送、成功時不重送）；`test_step_executor` 的 track 測試多驗 `trackedTarget()` 的 track_id。
 - 整合要看：`m1_s3_intrusion` 裡入侵者在走，閘道 log 有一連串 `incident_update` Accepted（revision 遞增）、event_manager 改版
   front／rear（位移 > 3 m）、狗的目標跟著換（狗的 BT 改版時重讀 spec）。
+
+### 5.3 第 3 項：追蹤交接（12/02 寫好、待測）
+
+2-1b「前者確認後者已鎖定才釋放」（第八節協同模式：固定攝影機 → UAV → 狗；範本的 `precedence: [aerial_overwatch, front]`）。
+照「BT 共用、adapter 分平台」寫在共用的 BT，adapter 不用改（`duration_s` 照舊是跟滿就成功，現在當上限）。
+
+- **「後者」是誰**：在等我的角色。cbba_node 在 `teammates` 的每個角色填 `depends_on_me`（swarm_interfaces **2.18.0**）：那個角色的
+  A 層 precedence 有我的 role_index，或它 spec 某一步的 `wait_for` 指到我（`dependsOn`）。入侵範本裡是 front、rear（precedence 0b1），
+  不是 observer（不限平台，第一次 itest 由 uav1 接）。
+- **交接條件**（node 層 `RosStepPort::handedOver`）：`depends_on_me` 的必要角色有 `has_observation` 或 `target_locked`，或已 DONE。
+  **看到一次就記住到換任務**：我們的 incident_update 一改版，事件結果型的 `has_observation` 就從 teammates 消失（只在同一個
+  incident revision 算），每拍重新判斷會錯過。
+- **BT**（`ExecuteStep`，只對 CBBA 的 track 步驟）：track 執行中 `handedOver` → 先拿最後一次 feedback 的目標、取消 adapter 的 goal、
+  這一步成功；`trackDone` 和 adapter 回成功時同一套：沒報過就補 `target_locked`、報 `has_observation`、目標離上次定位 ≥ 3 m 再送一次
+  incident_update。之後照 spec 做下一步。
+- **範本**（`event_rules.yaml` 的 aerial_overwatch）：track `duration_s` 5 → **90**（上限，狗一直沒到才跟滿）；後面照 2-1b 加
+  **`return_to_dock`**（飛回起降點、降落；之後巡邏由 adapter 自動起飛）。`event_rules_boyu.yaml` 的 track 是狗的單一角色，不受影響。
+- **第一次 itest**（`20261202_133648_demo`，還沒有 depends_on_me）：全部 PASS、第 2 項驗到（閘道 incident 接受 revision 1、2，
+  入侵者走了 3.2 m），但交接是被 observer（uav1）觸發的（uav3 鎖定 7.8 s 就走，狗 30 s 後才做完）→ 加 depends_on_me。
+- **第二次 itest**（加 depends_on_me 後，`20261202_151632_demo`）：交接對象對了（角色 1，dog 50），但**狗的 BT 不看 gate**
+  （patch 沒訂 teammates）：狗沒等 target_localized 就拍、has_observation 比無人機開始 track 還早 → 無人機一開始 track 就交接、沒鎖定。
+  交接時機要等狗的 BT 會看 gate 才驗得到（A：patch 伯宇的 BT；C：共用 BT＋暫時的 dog_adapter，待定）。另外修了 optional 提前結束
+  打斷 return_to_dock（PX4 照樣原地降落、停在半路）：手上是 return_to_dock 時不打斷（`RosStepPort::actionInHand`）。
+- **回歸**（12/02）：`20261202_154114_demo`（m1_s3_intrusion）return_to_dock 回到起降點降落；`patrol_events` 通過；itest uav
+  `20261202_160712_uav` 的 U6 FAIL 是 Gazebo 伺服器崩潰（ODE 碰撞斷言 abort，被 kill 的 uav1 掉落後），uav2、uav3 的 PX4 跟著停；
+  單獨重跑 `20261202_171449_uav` U6 PASS（uav1 斷線 → uav2，2.4 s，完成）。
+- **測試**：`test_skeleton` 的 `TrackHandsOverWhenSuccessorObservesTarget`；整合照 5.1 的 `m1_s3_intrusion`：`stack_uavN.log` 的
+  「追蹤交接：同組角色 1 或 2（機號 5x）已看到目標」「交接、結束追蹤」、之後 return_to_dock 降落；閘道 log 的「incident 接受」。
