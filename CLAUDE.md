@@ -470,15 +470,18 @@ M2 = 展開器（PLN-1）、九層檢查器（PLN-2）、EVT-1 偵測器外掛�
 
 | # | 項目 | 狀態 |
 |---|---|---|
-| 1 | track 跟機上相機看到的會動目標：機上偵測器發標準 `Detection` 到 `/<ns>/detection`（cbba_node 照舊轉閘道），uav_adapter 也訂它（`UavStepExecutor::addSighting`、`trackedTarget`）；先挑同類別、離事件位置最近、`track_assoc_radius` 8 m 內的，之後跟同一個機上 track_id；看到過後 `track_lost_s` 5 s 沒看到 → E_TARGET_LOST；一直沒看到照舊跟 location（M1 行為不變）。模擬 `docker/itest/onboard_person_sim.py`（每台 uav 容器，`pipeline.onboard_person_radius` 8 m）。不另開 `/target`：實機的 `api/target` 到 M4 由 NodeRedBackend 轉 | ✅ 12/02 隔離編譯零警告、單元（`test_step_executor` 10 項，含 `TrackFollowsOnboardSightingsOfAMovingPerson`） |
-| 2 | 鎖定期間回報目標：`ExecuteStep.action` Feedback 加 `target_valid`、`target`、`target_track_id`、`target_locked`（**swarm_interfaces 2.17.0**，狗的 adapter 也照填）；共用 BT 的 `ExecuteStep::watchTarget`：鎖定報 `target_locked` 一次＋`incident_update`（帶機上編號），之後目標移動 ≥ 3 m（`kLocalizeMoveM`，同 event_manager 的 `retarget_m`）且 ≥ 1 s 才再送；成功時離上次 < 3 m 不重送 | ✅ 12/02 隔離編譯零警告、單元（`test_skeleton` 44 項，含 `TrackReportsMovingTargetWhileLocked`） |
-| 3 | 追蹤交接：後一棒（狗）的角色到 `has_observation`／`target_locked` 才結束 track | 還沒做 |
+| 1 | track 跟機上相機看到的會動目標：機上偵測器發標準 `Detection` 到 `/<ns>/detection`（cbba_node 照舊轉閘道），uav_adapter 也訂它（`UavStepExecutor::addSighting`、`trackedTarget`）；先挑同類別、離事件位置最近、`track_assoc_radius` 8 m 內的，之後跟同一個機上 track_id；看到過後 `track_lost_s` 5 s 沒看到 → E_TARGET_LOST；一直沒看到照舊跟 location（M1 行為不變）。模擬 `docker/itest/onboard_person_sim.py`（每台 uav 容器，`pipeline.onboard_person_radius` 8 m）。不另開 `/target`：實機的 `api/target` 到 M4 由 NodeRedBackend 轉 | ✅ 12/02 隔離編譯零警告、單元（`test_step_executor` 10 項，含 `TrackFollowsOnboardSightingsOfAMovingPerson`）、整合 `20261202_024940_demo` |
+| 2 | 鎖定期間回報目標：`ExecuteStep.action` Feedback 加 `target_valid`、`target`、`target_track_id`、`target_locked`（**swarm_interfaces 2.17.0**，狗的 adapter 也照填）；共用 BT 的 `ExecuteStep::watchTarget`：鎖定報 `target_locked` 一次＋`incident_update`（帶機上編號），之後目標移動 ≥ 3 m（`kLocalizeMoveM`，同 event_manager 的 `retarget_m`）且 ≥ 1 s 才再送；成功時離上次 < 3 m 不重送 | ✅ 12/02 隔離編譯零警告、單元（`test_skeleton` 44 項，含 `TrackReportsMovingTargetWhileLocked`）；整合只驗到一次 incident_update（見下） |
+| 3 | 追蹤交接（2-1b「前者確認後者已鎖定才釋放」）：**現在** track 跟滿 `duration_s`（範本 5 s）就結束、不管狗到了沒；**要改成**一直跟到同組後一棒（front／rear）的角色回報 `has_observation`（從 `teammates` 拿，同 optional 角色「必要角色都 DONE 就結束」的資料）才結束、回報成功，`duration_s` 改成上限（狗一直沒到時不會永遠不走）。狗那邊不用改（patch 拍完就發 `has_observation`）。做完後 `m1_s3_intrusion` 的無人機會跟到狗到場、入侵者走超過 3 m，第 2 項的多次 incident_update 也一起驗 | 還沒做（下一步） |
 | 4 | 監視器 → 無人機：機上目標對上事件位置（監視器的 track_id）才算接手 | 還沒做 |
 | 5 | UAV 缺席降級的情境（一開始沒有無人機、追到一半出事） | 還沒做 |
 
-第 1、2 項的整合（入侵者在走）：`itest.py demo --world yard --scenario m1_s3_intrusion --seed 7 --dog nav2`，看 `stack_uavN.log`
-「機上相機看到 person」「track 鎖定目標」、`node_gcs.log` 的 incident_update Accepted、`node_events.log` 的 front／rear 改版、狗跟著換目標。
-跑之前 uav 容器重編 7 個套件、`dog_bt.sh build`（swarm_interfaces 2.17.0）。
+第 1、2 項的整合（入侵者在走）：`itest.py demo --world yard --scenario m1_s3_intrusion --seed 7 --dog nav2`（跑之前 uav 容器重編 7 個套件、
+`dog_bt.sh build`）。**12/02 `20261202_024940_demo` 全部 PASS**（U0、U1、E1、E2、Z1、D5、D7 1.57 m）：uav1 的 track 機上相機看到 person（機上編號 8001）
+→ 改跟它 → 3.5 s 後鎖定 → BT 報 target_locked＋incident_update（track 8001）→ 閘道接受（revision 1）→ event_manager 重新展開；
+事件來源多了 `robot_camera:uav1/down_cam`、`uav3/down_cam`。**只送了一次 incident_update**：範本 aerial_overwatch 的 track `duration_s` 5，
+入侵者 0.5 m/s 只走了 2.5 m（< 3 m），「跟著走、多次改版」沒有驗到——第 3 項（交接：track 到後一棒鎖定才結束）做完再看。
+`onboard_person_sim.py` 結束時的 ExternalShutdownException traceback 已改成安靜結束。
 
 **隔離編譯的坑（12/02）**：同一個 `$OUT` 先前只編過某個套件時，它的 CMake 快取記著共用 `ros2_ws/install` 的 swarm_interfaces；
 之後在同一個 `$OUT` 重編 swarm_interfaces，那個套件照樣用舊的（找不到新欄位）。改了訊息時加 `--cmake-clean-cache`，或換一個新的 `$OUT`；

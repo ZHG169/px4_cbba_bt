@@ -16,6 +16,7 @@ import math
 import time
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from swarm_interfaces.msg import Detection, RobotState
@@ -83,7 +84,7 @@ def main():
     node = OnboardPersonSim(a.ns, a.world, a.radius, a.hz)
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):   # itest 結束時 pkill
         pass
 
 
