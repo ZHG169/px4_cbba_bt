@@ -1453,8 +1453,10 @@ private:
       sig += "i" + std::to_string(msg.incident_revision) + ";";
       for (const TaskId t : comm_->groupTasks(me.ext.group_id)) {
         msg.roles.push_back(teammate(t, now));
-        const TeammateMsg & r = msg.roles.back();
+        TeammateMsg & r = msg.roles.back();
+        r.depends_on_me = t != tid && dependsOn(t, me.ext.role_index);
         sig += std::to_string(r.task_id) + ":" + std::to_string(r.status) + ":" + std::to_string(r.holder) + ":" +
+          (r.depends_on_me ? "d:" : "") +
           std::to_string(r.phase) + ":" + std::to_string(r.step_index) + ":";
         for (const std::string & m : r.milestones) {
           sig += m + ",";
@@ -1683,6 +1685,29 @@ private:
     }
     return swarm_cbba::evaluateSync(others, first != gates_->sync_first.end() ? std::optional<double>(first->second) :
       std::nullopt, now, me.ext.sync_window_s);
+  }
+
+  // 角色 t 在等 role_index 是 role 的角色：A 層 precedence 有它，或 t 的 spec 某一步的 wait_for 指到它（2026-12-02，追蹤交接的「後者」）
+  bool dependsOn(TaskId t, std::uint8_t role) const
+  {
+    const auto it = comm_->agent().tasks().find(t);
+    if (it == comm_->agent().tasks().end() || role > 7) {
+      return false;
+    }
+    const Task & task = it->second;
+    if ((task.ext.precedence & (1u << role)) != 0) {
+      return true;
+    }
+    const swarm_cbba::SpecGates g = swarm_cbba::parseSpecGates(comm_->taskSpec(t).value_or(std::string()),
+      task.ext.precedence, task.ext.role_index);
+    for (const auto & s : g.steps) {
+      for (const WaitFor & w : s.wait_for) {
+        if (w.role_index == role) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   TeammateMsg teammate(TaskId t, double now) const

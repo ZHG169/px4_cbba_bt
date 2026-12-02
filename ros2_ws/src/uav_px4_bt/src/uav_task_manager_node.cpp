@@ -17,6 +17,8 @@
 //     （低電量 E_LOW_BATTERY、被人接管 PREEMPTED_BY_MANUAL、PX4 失效保護 E_SAFETY_STOP）
 //   - optional 角色（例如 fire_response 的空中監看）：同組的必要角色都 DONE（teammates）就結束手上這一步、回報成功
 //     （2026-11-28：盯到狗處理完是「完成」；閘道的 O3 對有正式指派的 optional 角色等執行者自己結束）
+//   - 追蹤交接（2026-12-02，M3）：track 跟到在等我的角色（teammates 的 depends_on_me，2-1b 的「後者」）回報 has_observation／target_locked（teammates）就結束、
+//     回報成功；duration_s 只是上限（RosStepPort::handedOver，判斷在共用的 ExecuteStep）
 //   - 人工指派 /<ns>/manual_override（照伯宇的 onManualOverride）：手上的 CBBA 點以 PREEMPTED_BY_MANUAL 交還、mode MANUAL →
 //     go_to＋wait（duration_sec）→ 做完自動恢復 AUTO；clear 提早解除
 //   - 急停 /<ns>/emergency_stop（參數 emergency_topic，各台分開）：樹 halt（取消 adapter 的 goal）、對 adapter 下長時間的
@@ -112,6 +114,7 @@ public:
   using GoalHandle = rclcpp_action::ClientGoalHandle<ExecuteStepAction>;
 
   RosStepPort(rclcpp::Node & node, const std::string & ns)
+  : logger_(node.get_logger())
   {
     client_ = rclcpp_action::create_client<ExecuteStepAction>(&node, "/" + ns + "/execute_step");
     progress_pub_ = node.create_publisher<swarm_interfaces::msg::TaskProgress>("/" + ns + "/task_progress",
@@ -120,7 +123,10 @@ public:
         rclcpp::QoS(10).reliable());
     teammates_sub_ = node.create_subscription<swarm_interfaces::msg::Teammates>("/" + ns + "/teammates",
         rclcpp::QoS(1).reliable().transient_local(),
-        [this](swarm_interfaces::msg::Teammates::SharedPtr m) {teammates_ = *m;});
+        [this](swarm_interfaces::msg::Teammates::SharedPtr m) {
+          teammates_ = *m;
+          noteHandover();
+        });
   }
 
   // current_task 換了：記下 revision、角色組（gate 用），里程碑重新累積
@@ -129,12 +135,16 @@ public:
     if (task_id != task_id_) {
       milestones_.clear();
       step_in_hand_ = 0;
+      action_in_hand_.clear();
+      handed_over_ = 0;
     }
     task_id_ = task_id;
     revision_ = revision;
     group_id_ = group_id;
   }
   std::uint32_t stepInHand(std::uint64_t task_id) const {return task_id == task_id_ ? step_in_hand_ : 0;}
+  // 最後送給 adapter 的動作（這個任務的；還沒送過 = 空）
+  const std::string & actionInHand() const {return action_in_hand_;}
   // 同組的必要角色（不是 optional 的）都 DONE 了（teammates）；不是角色組、還沒收到 teammates → false
   bool mandatoryDone(std::uint64_t task_id) const
   {
@@ -155,6 +165,12 @@ public:
   }
   bool busy() const {return !inflight_.empty();}
 
+  bool handedOver(std::uint64_t task_id) override
+  {
+    noteHandover();   // teammates 可能在 setTask 之前就到了
+    return task_id != 0 && task_id == handed_over_;
+  }
+
   std::uint64_t send(const StepRequest & req) override
   {
     if (!client_->action_server_is_ready()) {
@@ -163,6 +179,7 @@ public:
     const std::uint64_t token = ++next_token_;
     if (req.task_id != 0 && req.task_id == task_id_) {
       step_in_hand_ = req.step_index;
+      action_in_hand_ = req.action;
     }
     ExecuteStepAction::Goal g;
     g.task_id = req.task_id;
@@ -312,6 +329,33 @@ public:
   }
 
 private:
+  // 追蹤交接：在等我的角色（teammates 的 depends_on_me：precedence 或 wait_for 指到我＝2-1b 的「後者」）有
+  // has_observation／target_locked，或已完成 → 記住到換任務。不在等我的角色（例如不限平台的 observer）看到目標不算。
+  // 事件結果型的里程碑只在同一個 incident revision 算數：我們的 incident_update 一改版，狗的 has_observation 就從
+  // teammates 消失，所以看到一次就記住（不是每拍重新判斷）
+  void noteHandover()
+  {
+    if (group_id_ == 0 || task_id_ == 0 || handed_over_ == task_id_ || teammates_.task_id != task_id_) {
+      return;
+    }
+    for (const auto & r : teammates_.roles) {
+      if (r.task_id == task_id_ || r.optional || !r.depends_on_me) {
+        continue;
+      }
+      const bool done = r.status == swarm_interfaces::msg::Teammate::STATUS_DONE;
+      const bool seen = std::any_of(r.milestones.begin(), r.milestones.end(),
+          [](const std::string & m) {return m == "has_observation" || m == "target_locked";});
+      if (done || seen) {
+        handed_over_ = task_id_;
+        RCLCPP_INFO(logger_, "追蹤交接：同組角色 %u（機號 %u）%s → 可以結束 track", static_cast<unsigned>(r.role_index),
+          static_cast<unsigned>(r.holder), done ? "已完成" : "已看到目標");
+        return;
+      }
+    }
+  }
+
+  rclcpp::Logger logger_;
+  std::uint64_t handed_over_{0};   // 已經可以交接的任務（0 = 還沒有）
   rclcpp_action::Client<ExecuteStepAction>::SharedPtr client_;
   rclcpp::Publisher<swarm_interfaces::msg::TaskProgress>::SharedPtr progress_pub_;
   rclcpp::Publisher<swarm_interfaces::msg::IncidentUpdate>::SharedPtr incident_pub_;
@@ -321,6 +365,7 @@ private:
   std::uint16_t revision_{0};
   std::uint64_t group_id_{0};
   std::uint32_t step_in_hand_{0};
+  std::string action_in_hand_;
   std::vector<std::string> milestones_;
   std::uint64_t next_token_{0};
   std::set<std::uint64_t> inflight_;
@@ -715,13 +760,16 @@ private:
     }
   }
 
-  // 手上是 optional 角色、同組必要角色都做完：結束這一步（取消 adapter 的 goal）、回報成功
+  // 手上是 optional 角色、同組必要角色都做完：結束這一步（取消 adapter 的 goal）、回報成功。
+  // 已經在 return_to_dock（盯完了、在回起降點）就不打斷，讓它飛回去降落、照常做完（2026-12-02：打斷時 PX4 照樣原地降落，
+  // 停在半路的地上）
   bool finishOptionalIfGroupDone()
   {
     auto bb = tree_->rootBlackboard();
     const uint64_t cur = bb->get<uint64_t>("current_task_id");
     if (!in_hand_ || cur == 0 || !last_task_.optional || last_task_.task_id != cur ||
-      in_hand_->id != "cbba_" + std::to_string(cur) || !port_->mandatoryDone(cur))
+      in_hand_->id != "cbba_" + std::to_string(cur) || port_->actionInHand() == "return_to_dock" ||
+      !port_->mandatoryDone(cur))
     {
       return false;
     }

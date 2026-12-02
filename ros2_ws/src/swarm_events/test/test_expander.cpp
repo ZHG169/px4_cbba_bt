@@ -162,7 +162,10 @@ TEST(Expander, IntrusionMatchesItestTemplate)
   EXPECT_EQ(fs[2]["params"]["template"].as<std::string>(), "intrusion_warning");
   EXPECT_EQ(YAML::Load(front.spec)["template"].as<std::string>(), "perimeter_intrusion");
   EXPECT_EQ(steps(air)[1]["action"].as<std::string>(), "track");
-  EXPECT_EQ(steps(air)[1]["params"]["duration_s"].as<int>(), 5);
+  // 2026-12-02（M3 追蹤交接）：duration_s 是上限（後一棒看到目標就交接），之後照 2-1b 回起降點
+  EXPECT_EQ(steps(air)[1]["params"]["duration_s"].as<int>(), 90);
+  ASSERT_EQ(steps(air).size(), 3u);
+  EXPECT_EQ(steps(air)[2]["action"].as<std::string>(), "return_to_dock");
 }
 
 TEST(Expander, FireMatchesItestTemplate)

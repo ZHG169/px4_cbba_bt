@@ -11,6 +11,9 @@ uint8 STATUS_CANCELLED = 4
 uint8 STATUS_EXPIRED = 5
 uint8 status
 
+# 這個角色在等我（2026-12-02，M3 追蹤交接）：它的 A 層 precedence 有我的 role_index，或它 spec 某一步的 wait_for 指到我。
+# 2-1b「前者確認後者已鎖定才釋放」的「後者」：track 跟到這些角色看到目標才結束（BT 的交接只看它們）
+bool depends_on_me
 uint16 holder                    # 正式指派的執行者；0 = 沒有
 uint8 phase                      # TaskProgress 的 PHASE_*
 uint8 step_index                 # 255 = 不知道

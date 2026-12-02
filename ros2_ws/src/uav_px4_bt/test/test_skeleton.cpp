@@ -103,6 +103,7 @@ public:
     }
     return current_target;
   }
+  bool handedOver(std::uint64_t) override {return handed_over;}
 
   // 目前最後送出、還沒結束的 goal 回結果
   void reply(std::uint8_t status, const std::string & code = "", const std::string & detail = "",
@@ -121,6 +122,7 @@ public:
   struct Localized { std::uint64_t task_id; double x, y; std::uint32_t track_id; };
   std::vector<Localized> localized;
   std::optional<StepTarget> current_target;   // 最後送出、還沒結束的 goal 的 feedback 目標（track）
+  bool handed_over{false};                    // 同組的後一棒已看到目標（teammates）
   std::map<std::uint32_t, GateState> gates;
   std::map<std::uint32_t, bool> sync_steps;
 
@@ -632,6 +634,38 @@ TEST_F(StepTreeTest, TrackReportsMovingTargetWhileLocked)
     locked += p.milestone == "target_locked";
   }
   EXPECT_EQ(locked, 1);
+}
+
+TEST_F(StepTreeTest, TrackHandsOverWhenSuccessorObservesTarget)
+{
+  // M3 第 3 項（2026-12-02）：track 跟到同組的後一棒看到目標（teammates）就結束：取消 adapter 的 goal、這一步成功、
+  // 報 has_observation；目標從上次定位又動了 ≥ 3 m 時用最後的 feedback 再定位一次；整個任務回報成功
+  dispatch(0x0001000F, R"({"steps":[{"action":"track","object":"person","location":{"x":-10,"y":15},"params":{"duration_s":90}}]})");
+  ASSERT_EQ(port.sent.size(), 1u);
+  port.current_target = StepTarget{-9.0, 15.0, 1088, true};
+  ticks(3);
+  ASSERT_EQ(port.localized.size(), 1u);
+  EXPECT_TRUE(port.cancelled.empty());   // 還沒交接：照樣跟
+  EXPECT_FALSE(port.idle());
+  port.current_target = StepTarget{-5.0, 15.0, 1088, true};   // 走了 4 m，還不到 1 s：鎖定期間不送
+  ticks(1);
+  EXPECT_EQ(port.localized.size(), 1u);
+  port.handed_over = true;
+  ticks(5);
+  ASSERT_EQ(port.cancelled.size(), 1u);
+  ASSERT_EQ(port.localized.size(), 2u);   // 交接時的位置離上次 ≥ 3 m：再定位一次
+  EXPECT_DOUBLE_EQ(port.localized[1].x, -5.0);
+  int observed = 0;
+  int locked = 0;
+  for (const auto & p : port.progresses) {
+    observed += p.milestone == "has_observation";
+    locked += p.milestone == "target_locked";
+  }
+  EXPECT_EQ(observed, 1);
+  EXPECT_EQ(locked, 1);
+  ASSERT_EQ(reported.size(), 1u);
+  EXPECT_TRUE(reported[0].success);
+  EXPECT_EQ(reported[0].task_id, 0x0001000Fu);
 }
 
 TEST(FailureReason, UavStopReasons)

@@ -45,7 +45,10 @@ rules:
         retarget: false
         steps:
           - {action: go_to}
-          - {action: track, object: person, params: {duration_s: 5}}
+          # duration_s 是上限（2026-12-02，M3 追蹤交接）：跟到在等它的 front／rear 看到目標（has_observation）就交接結束；
+          # 狗一直沒到才跟滿。交接後照 2-1b 的範本回起降點（return_to_dock：飛回 → 降落）
+          - {action: track, object: person, params: {duration_s: 90}}
+          - {action: return_to_dock}
       - role: front
         platform: quadruped
         required_capabilities: [mobility_ground, rgb_camera]

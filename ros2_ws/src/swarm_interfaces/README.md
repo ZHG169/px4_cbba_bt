@@ -1,5 +1,7 @@
 # swarm_interfaces — 空地 CBBA 介面規格 v2.0
 
+> **2.18.0（2026-12-02）**：`Teammate.msg` 加 `depends_on_me`（這個角色在等我：precedence 或 spec 的 wait_for 指到我；2-1b M3 追蹤交接，BT 只看這些角色）。
+>
 > **2.17.0（2026-12-02）**：`ExecuteStep.action` 的 Feedback 加 track 正在跟的目標（`target_valid`、`target`、`target_track_id`、`target_locked`；2-1b M3）。
 > **2.16.0（2026-12-01）**：加 `ValidateTaskSpec.srv`（`/gcs/validate`，九層檢查器）。
 >
