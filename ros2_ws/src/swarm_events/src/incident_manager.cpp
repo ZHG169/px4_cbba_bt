@@ -604,7 +604,10 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
     rec->last_t = now;
     rec->detections += 1;
     rec->sources.insert(det.detector + ":" + det.source);
-    if (det.track_id != 0) {
+    // 事件的 track_id 是「交接鏈的第一棒」（固定攝影機、VMS）的追蹤編號：範本的 person:{incident.track_id} 用它，無人機靠它
+    // 確認接手的是同一個目標（2026-12-02，M3 第 4 項）。機器人鏡頭（source robot_camera:…）的編號是機上偵測器自己的，
+    // 事件已經有編號時不覆蓋（原本最後一筆偵測的編號蓋過去，監視器和無人機的偵測交錯時事件的 track_id 一直換、範本跟著改版）
+    if (det.track_id != 0 && (rec->track_id == 0 || det.source.rfind("robot_camera:", 0) != 0)) {
       rec->track_id = det.track_id;
     }
     if (!det.source.empty()) {
@@ -779,7 +782,12 @@ std::vector<Action> IncidentManager::onRoleState(const std::string & event_id, c
   }
   EventRecord & rec = it->second;
   if (rec.state == EventState::AWAITING_REVIEW) {
-    return out;   // 任務都完成了，等值班判斷：晚到的角色狀態不改事件
+    // 任務都完成了，等值班判斷：晚到的角色狀態不改事件。但角色自己的結束（例如 optional 的空中監看交接後回起降點，
+    // 比狗晚完成，2026-12-02）照樣記下，事件紀錄才不會停在 ACTIVE
+    if (state == RoleState::DONE || state == RoleState::CANCELLED || state == RoleState::SKIPPED) {
+      rec.roles[role].state = state;
+    }
+    return out;
   }
   RoleStatus & rs = rec.roles[role];
   rs.state = state;

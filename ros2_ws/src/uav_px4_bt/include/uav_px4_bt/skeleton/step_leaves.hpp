@@ -152,6 +152,20 @@ inline std::string failureCodeOf(const std::string & detail);
 
 // ===== 葉節點 =====
 
+// track 的回報狀態：同一個任務改版時（監視器看到目標移動 → BT 重送這一步），新的 ExecuteStep 沿用上一個的，
+// 不會一開始就重報 target_locked、重送 incident_update（2026-12-02，M3 第 4 項）。只記最後一個任務。
+// 放在 ExecuteStep 外面：巢狀類別有預設成員初值時，外層類別結束前不能用它當 static 成員的型別
+struct TrackMemo
+{
+  std::uint64_t task_id{0};
+  std::uint32_t step{0};
+  bool locked_sent{false};
+  bool localized{false};
+  double x{0.0};
+  double y{0.0};
+  std::chrono::steady_clock::time_point t{};
+};
+
 class ExecuteStep : public BT::StatefulActionNode
 {
 public:
@@ -176,8 +190,12 @@ private:
   int shown_{-1};                // 已回報的等待階段（BLOCKED／ARRIVED_WAITING），-1 = 沒有
   // track（2026-12-02，M3）：鎖定時回報 target_locked 一次；之後目標移動 kLocalizeMoveM 才再送 incident_update
   void watchTarget();
-  // track 結束（adapter 回成功，或交接時 BT 自己結束）：補 target_locked、報 has_observation、目標又動了 kLocalizeMoveM 才再定位一次
-  void trackDone(const std::optional<StepTarget> & last);
+  // track 結束（adapter 回成功，或交接時 BT 自己結束）：補 target_locked、報 has_observation、目標又動了 kLocalizeMoveM 才再定位一次。
+  // claim = false：沒跟上過目標（交接時後一棒早就看到了，例如無人機還在「分不出」），里程碑和定位都不報（2026-12-03）
+  void trackDone(const std::optional<StepTarget> & last, bool claim = true);
+  // 同一個任務改版時沿用的回報狀態（TrackMemo）。類別成員，不用函式內的 static：GCC 13 對它報 -Wdangling-pointer 誤報
+  static inline TrackMemo memo_;
+  void saveMemo();
   bool locked_sent_{false};
   bool localized_{false};
   double loc_x_{0.0};
@@ -436,6 +454,13 @@ inline BT::NodeStatus ExecuteStep::onRunning()
     stage_ = Stage::SENT;
     locked_sent_ = false;
     localized_ = false;
+    if (req_.action == "track" && memo_.task_id == req_.task_id && memo_.step == req_.step_index) {
+      locked_sent_ = memo_.locked_sent;   // 同一個 track 改版重送：沿用
+      localized_ = memo_.localized;
+      loc_x_ = memo_.x;
+      loc_y_ = memo_.y;
+      loc_t_ = memo_.t;
+    }
     if (cbba_) {
       port_->progress(req_.task_id, walk ? phase::EN_ROUTE : phase::EXECUTING, req_.step_index, walk ? "" : "started");
     }
@@ -452,11 +477,13 @@ inline BT::NodeStatus ExecuteStep::onRunning()
       // 追蹤交接：後一棒已經看到目標 → 取消 adapter 的 goal、這一步成功（duration_s 只是上限：後一棒一直沒到時照樣結束）
       if (port_->handedOver(req_.task_id)) {
         const auto last = port_->target(token_);   // cancel 之後就拿不到了
+        const bool claim = locked_sent_ || (last && last->locked);
         port_->cancel(token_);
         stage_ = Stage::DONE;
-        task_manager::g_ctx.results.push_back({wp_, req_.action, "OK", "交接"});
-        trackDone(last);
-        task_manager::say("ExecuteStep", "✓ " + name + "：同組的後一棒已看到目標 → 交接、結束追蹤");
+        task_manager::g_ctx.results.push_back({wp_, req_.action, "OK", claim ? "交接" : "交接（沒跟上目標）"});
+        trackDone(last, claim);
+        task_manager::say("ExecuteStep", "✓ " + name + "：同組的後一棒已看到目標 → 交接、結束追蹤" +
+          (claim ? "" : "（自己還沒跟上，不報 target_locked、has_observation）"));
         return BT::NodeStatus::SUCCESS;
       }
     }
@@ -494,29 +521,46 @@ inline BT::NodeStatus ExecuteStep::onRunning()
 
 inline void ExecuteStep::watchTarget()
 {
-  const auto t = port_->target(token_);
-  if (!t || !t->locked) {
+  const std::optional<StepTarget> got = port_->target(token_);
+  if (!got || !got->locked) {
     return;
   }
+  const StepTarget t = *got;   // 複製成值再用（GCC 13 對 optional 的 -> 報 -Wdangling-pointer 誤報）
   if (!locked_sent_) {
     locked_sent_ = true;
     port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "target_locked");
-    task_manager::say("ExecuteStep", "track 鎖定目標（" + std::to_string(t->x).substr(0, 6) + ", " +
-      std::to_string(t->y).substr(0, 6) + "）");
+    task_manager::say("ExecuteStep", "track 鎖定目標（" + std::to_string(t.x).substr(0, 6) + ", " +
+      std::to_string(t.y).substr(0, 6) + "）");
   }
-  const auto now = std::chrono::steady_clock::now();
-  const bool moved = !localized_ || std::hypot(t->x - loc_x_, t->y - loc_y_) >= kLocalizeMoveM;
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  const bool moved = !localized_ || std::hypot(t.x - loc_x_, t.y - loc_y_) >= kLocalizeMoveM;
   if (moved && (!localized_ || now - loc_t_ >= std::chrono::duration<double>(kLocalizeMinPeriodS))) {
-    port_->localize(req_.task_id, t->x, t->y, t->track_id);
+    port_->localize(req_.task_id, t.x, t.y, t.track_id);
     localized_ = true;
-    loc_x_ = t->x;
-    loc_y_ = t->y;
+    loc_x_ = t.x;
+    loc_y_ = t.y;
     loc_t_ = now;
   }
+  saveMemo();
 }
 
-inline void ExecuteStep::trackDone(const std::optional<StepTarget> & last)
+inline void ExecuteStep::saveMemo()
 {
+  memo_.task_id = req_.task_id;
+  memo_.step = req_.step_index;
+  memo_.locked_sent = locked_sent_;
+  memo_.localized = localized_;
+  memo_.x = loc_x_;
+  memo_.y = loc_y_;
+  memo_.t = loc_t_;
+}
+
+inline void ExecuteStep::trackDone(const std::optional<StepTarget> & last, bool claim)
+{
+  if (!claim) {
+    saveMemo();
+    return;
+  }
   if (!locked_sent_) {
     locked_sent_ = true;
     port_->progress(req_.task_id, phase::EXECUTING, req_.step_index, "target_locked");
@@ -529,6 +573,7 @@ inline void ExecuteStep::trackDone(const std::optional<StepTarget> & last)
     loc_x_ = last->x;
     loc_y_ = last->y;
   }
+  saveMemo();
 }
 
 inline void ExecuteStep::onHalted()

@@ -20,7 +20,7 @@ from gz.transport13 import Node as GzNode
 
 BOX_SDF = """<?xml version="1.0"?><sdf version="1.9"><model name="{name}"><static>true</static>
 <link name="body"><visual name="v"><geometry><box><size>0.5 0.5 1.7</size></box></geometry>
-<material><ambient>0.85 0.05 0.05 1</ambient><diffuse>0.85 0.05 0.05 1</diffuse></material></visual></link></model></sdf>"""
+<material><ambient>{color} 1</ambient><diffuse>{color} 1</diffuse></material></visual></link></model></sdf>"""
 HALF_HEIGHT = 0.85
 
 
@@ -48,6 +48,7 @@ def main():
     ap.add_argument("--stay", type=float, default=10.0)
     ap.add_argument("--start", type=float, required=True, help="出現的時間（epoch 秒）")
     ap.add_argument("--hz", type=float, default=5.0)
+    ap.add_argument("--color", default="0.85 0.05 0.05", help="RGB（路人 bystander 用灰藍色，2026-12-02）")
     a = ap.parse_args()
     path = json.loads(a.path)
     speed = max(a.speed, 0.05)
@@ -57,7 +58,7 @@ def main():
         time.sleep(0.05)
     x, y = path[0]
     req = EntityFactory()
-    req.sdf = BOX_SDF.format(name=model)
+    req.sdf = BOX_SDF.format(name=model, color=a.color)
     req.name = model
     req.allow_renaming = False
     req.pose.position.x, req.pose.position.y, req.pose.position.z = x, y, HALF_HEIGHT

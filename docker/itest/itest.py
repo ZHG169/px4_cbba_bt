@@ -2300,15 +2300,16 @@ class GroupSuite(CommSuite):
                    f"incident_updates {'有' if acc else '沒有'}、狗的 revision "
                    f"{[run.teammates.get(v, ({}, 0))[0].get('incident_revision') for v in (hf, hr)]}、gate "
                    f"{[self.gate(v, 1) for v in (hf, hr)]}", "gateway accepted the update: incident revision 1 for the team")
-        # G6：event_manager 收到 incident_updates → 依新位置重新展開：只有 front、rear（觀察點跟著目標換區）改版，
-        # 空中（追蹤，retarget false）、observer（retarget false）不改
-        revised = run.until(lambda: self.assigned_revision(hf, tf) == 2 and self.assigned_revision(hr, tr) == 2, 15)
+        # G6：event_manager 收到 incident_updates → 依新位置重新展開：front、rear（觀察點跟著目標換區）改版；
+        # 空中（追蹤）2026-12-02 起 retarget true（M3 第 4 項：目標的新位置要送到無人機）也改版；observer（retarget false）不改
+        revised = run.until(lambda: self.assigned_revision(hf, tf) == 2 and self.assigned_revision(hr, tr) == 2 and
+                            self.assigned_revision(ha, ta) == 2, 15)
         others = (self.assigned_revision(ha, ta), self.assigned_revision(ho, roles["observer"]))
         pv = (self.event(inc) or {}).get("plan_version")
         self.check("G6", "event_manager：incident 更新後重新展開，只改版 TaskSpec、位置改了的角色", bool(revised) and
-                   others == (1, 1) and pv == 2,
+                   others == (2, 1) and pv == 2,
                    f"plan_version {pv}；front／rear revision {self.assigned_revision(hf, tf)}／{self.assigned_revision(hr, tr)}"
-                   f"（要 2）、overwatch／observer {others}（要 1）", "event_manager re-planned: only front/rear revised")
+                   f"（要 2）、overwatch／observer {others}（要 2／1）", "event_manager re-planned: front/rear/overwatch revised")
         self.track_roles(inc, roles)
         # 完成：狗走到新的觀察點，各角色做完 → 入侵閉環
         for v, t in ((hf, tf), (hr, tr)):
@@ -3314,7 +3315,8 @@ class DemoSuite(UavSuite):
                                   target=it.get("target"), fire=it.get("fire"),
                                   pair=it.get("pair"), min_dist=float(it.get("min_dist", 15.0)),
                                   wait=float(it.get("wait", 30.0)), behind=it.get("behind"),
-                                  path=it.get("path"), speed=float(it.get("speed", 0.6)), stay=float(it.get("stay", 10.0))))
+                                  path=it.get("path"), speed=float(it.get("speed", 0.6)), stay=float(it.get("stay", 10.0)),
+                                  bystander=bool(it.get("bystander"))))
         names = [it["name"] for it in items if it["kind"] == "task"]
         manuals = [it["name"] for it in items if it["kind"] == "manual"]
         for it in items:
@@ -3438,14 +3440,18 @@ class DemoSuite(UavSuite):
         now = time.time()
         it["done"] = True
         n = len(plan.setdefault("intruders", []))
+        # bystander（2026-12-02，M3 第 4 項）：路人，走在禁區外、不該成立事件；監視器、無人機機上相機照樣看得到，
+        # 用來測無人機接手時有沒有跟錯人（E1 不要求它變成事件，T1 檢查無人機沒有跟它）
         plan["intruders"].append(dict(name=it["name"], path=[list(p) for p in it["path"]], speed=it["speed"],
-                                      stay=it["stay"], t=now, track=7001 + n))
+                                      stay=it["stay"], t=now, track=7001 + n, bystander=bool(it.get("bystander"))))
         # Gazebo 的替身（2026-11-30 使用者：Gazebo 看不到入侵者）：紅色直立方塊，同一條路線、同一個時間（intruder_actor.py）
         self.env.exec(self.env.sim(), f"exec python3 {self.env.repo}/docker/itest/intruder_actor.py --world "
                       f"{self.cfg['demo']['world']} --name {it['name']} --path {shlex.quote(json.dumps(it['path']))} "
-                      f"--speed {it['speed']} --stay {it['stay']} --start {now}", detach=True,
+                      f"--speed {it['speed']} --stay {it['stay']} --start {now}" +
+                      (" --color '0.3 0.45 0.75'" if it.get("bystander") else ""), detach=True,
                       log=f"{self.run.cout}/intruder_{it['name']}.log")
-        self.reply(f"  {now - t0:5.1f} s  入侵者 {it['name']} 出現，沿 {len(it['path'])} 點的路線走")
+        self.reply(f"  {now - t0:5.1f} s  {'路人' if it.get('bystander') else '入侵者'} {it['name']} 出現，"
+                   f"沿 {len(it['path'])} 點的路線走")
 
     def insert_now(self, it, plan, t0, items=()):
         """插入一個任務或起火點。任務點不是場景裡的點（自訂 x、y）時生成藍色平台（models/task_pad）"""
@@ -3780,12 +3786,17 @@ class DemoSuite(UavSuite):
             pts = (plan.get("routine_routes") or {}).get(str(v)) or plan["routine"]   # 這台自己的路線
             return sorted({q["name"] for e in run.events if e["kind"] == "pos" and e["uav"] == v and e["t"] >= since
                            for q in pts if math.hypot(e["x"] - q["x"], e["y"] - q["y"]) < 1.5})
+        def ends_of(v):
+            ends = [e["t"] for e in run.events if e["kind"] == "result" and e["uav"] == v and e["msg"].get(f_id)]
+            return ends + [t for m in plan.get("manual") or [] if m.get("target") == f"uav{v}"
+                           for t in [self.manual_done_t(m)] if t]
+        # 做完任務後要時間回到巡邏（2026-12-03：入侵範本的空中角色做完 return_to_dock 會降落，自動起飛、爬升約 30 s 再飛回巡邏點；
+        # 測試迴圈在任務都做完時就結束，馬上判會判成「沒有回到巡邏」）→ 最多再等 120 s
+        run.until(lambda: all(not ends_of(v) or visits(v, max(ends_of(v))) for v in self.env.ids), 120.0)
         rows, ok = [], True
         for v in self.env.ids:
             seen = visits(v, t0)
-            ends = [e["t"] for e in run.events if e["kind"] == "result" and e["uav"] == v and e["msg"].get(f_id)]
-            ends += [t for m in plan.get("manual") or [] if m.get("target") == f"uav{v}"
-                     for t in [self.manual_done_t(m)] if t]
+            ends = ends_of(v)
             back = visits(v, max(ends)) if ends else seen
             good = bool(seen) and bool(back)
             ok = ok and good
@@ -3898,7 +3909,8 @@ class DemoSuite(UavSuite):
                 out += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(n + 1)]
             return out
         stimuli = [(f["name"], "火", [(f["x"], f["y"])], 4.0, f) for f in plan["fires"] if "x" in f and f.get("spawned")]
-        stimuli += [(q["name"], "入侵者", path_pts(q["path"]), 5.0, q) for q in plan.get("intruders") or []]
+        stimuli += [(q["name"], "入侵者", path_pts(q["path"]), 5.0, q) for q in plan.get("intruders") or []
+                    if not q.get("bystander")]
         stimuli += [(r["name"], "值班需求", [(r["x"], r["y"])], 3.0, r) for r in plan.get("requests") or []]
         if not stimuli:
             return
@@ -3960,6 +3972,36 @@ class DemoSuite(UavSuite):
                         (f"；降級 → {', '.join(e.get('children'))}" if e.get("children") else "") +
                         ("" if good else "【沒處理好】"))
         self.res.add("E2", "處置：每個事件照規劃器選的範本派出角色、做完", "PASS" if ok else "FAIL", "；".join(rows))
+
+    def check_track_handover(self, plan):
+        """T1（2026-12-02，M3 第 4 項）：無人機 track 接手的機上目標是入侵者，不是路人（bystander）。
+        機上偵測的編號 = 1000 + 人的追蹤編號（onboard_person_sim.py）；從 stack_uavN.log 的「track：接手 … 機上編號 K」讀"""
+        people = plan.get("intruders") or []
+        if not people:
+            return
+        own = {1000 + int(q["track"]): q for q in people}
+        rows, bad, n = [], False, 0
+        for v in self.env.ids:
+            path = os.path.join(self.run.out, f"stack_uav{v}.log")
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
+            except OSError:
+                continue
+            for line in lines:
+                m = re.search(r"track：接手( \S+)?：機上相機的 \S+（機上編號 (\d+)）離參考位置 ([\d.]+) m", line)
+                if m:
+                    n += 1
+                    q = own.get(int(m.group(2)))
+                    who = (("路人 " if q.get("bystander") else "入侵者 ") + q["name"]) if q else f"機上編號 {m.group(2)}"
+                    bad = bad or bool(q and q.get("bystander"))
+                    rows.append(f"uav{v} 接手{m.group(1) or ''} → {who}（離參考位置 {m.group(3)} m）")
+                if "分不出哪個是監視器的目標" in line:
+                    rows.append(f"uav{v} 參考位置附近有多個人、先不跟")
+        if n == 0:
+            self.res.add("T1", "track 接手：無人機跟的是監視器的目標", "INFO", "；".join(rows) or "沒有無人機接手（沒有 track 或沒看到人）")
+            return
+        self.res.add("T1", "track 接手：無人機跟的是監視器的目標", "FAIL" if bad else "PASS", "；".join(rows))
 
     def uav_routes(self, plan, items):
         """每台無人機現在的航線（目前位置 → 手上的任務或人工指派的點；沒有目的地時只有目前位置）"""
@@ -5465,6 +5507,7 @@ class DemoSuite(UavSuite):
             else:
                 rows.append(f"{f['name']}（{where}）：沒有發現")
         self.check_detection(plan, t0)     # E1、E2（2026-11-30）取代 D2～D4、D8、D9：照實際的事件判斷
+        self.check_track_handover(plan)    # T1（2026-12-02，M3 第 4 項）
         self.check_events(plan, t0)
         self.check_dog_zones()
         self.check_docks(plan, t0)
@@ -5665,7 +5708,7 @@ class DemoSuite(UavSuite):
         for e in run.events:
             if e["kind"] in ("assigned", "dog_assigned") and e["msg"].get(f_id):
                 assigned_pos.setdefault(int(e["msg"][f_id]), (e["t"], e["msg"].get("position") or {}))
-        intr = {q["name"]: q for q in plan.get("intruders") or []}
+        intr = {q["name"]: q for q in plan.get("intruders") or [] if not q.get("bystander")}
         for eid, ev in (getattr(self, "all_events", None) or {}).items():
             pos = ev.get("position") or {}
             et = ev.get("event_type", "")

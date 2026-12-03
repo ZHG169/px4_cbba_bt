@@ -187,6 +187,31 @@ TEST(Incident, DifferentTrackReusesOnlyWithinDt)
   EXPECT_EQ(m.events().size(), 2u);
 }
 
+TEST(Incident, RobotCameraKeepsTheFixedCameraTrack)
+{
+  // M3 第 4 項（2026-12-02）：事件的 track_id 是第一棒（固定攝影機）的編號；機器人鏡頭（無人機機上偵測器）自己的編號
+  // 不覆蓋它（範本的 person:{incident.track_id} 才不會一直換）。事件還沒有編號時，機器人鏡頭的照樣記
+  auto cam = [](double x, std::uint32_t track) {
+      DetectionIn d = fire(x, -25.0, 0.9, track);
+      d.source = "fixed_camera:cam_n";
+      return d;
+    };
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  m.onDetection(cam(0.0, 7), 0.0);
+  DetectionIn uav = fire(0.3, -25.0, 0.9, 8001);
+  uav.source = "robot_camera:uav1/down_cam";
+  m.onDetection(uav, 1.0);
+  ASSERT_EQ(m.events().size(), 1u);
+  EXPECT_EQ(m.events().begin()->second.track_id, 7u);
+  m.onDetection(cam(0.2, 9), 2.0);   // 固定攝影機自己換號：照樣更新
+  EXPECT_EQ(m.events().begin()->second.track_id, 9u);
+
+  IncidentManager n(fx().registry, fx().site, fx().rules, config());
+  n.onDetection(uav, 0.0);
+  ASSERT_EQ(n.events().size(), 1u);
+  EXPECT_EQ(n.events().begin()->second.track_id, 8001u);
+}
+
 TEST(Incident, TriggerFiltersZoneAndTime)
 {
   // 入侵：要在 restricted 區域、要在下班時段（trigger zone_attr restricted、time_rule off_hours）
@@ -626,6 +651,11 @@ TEST(Incident, AwaitingReviewWaitsForOperator)
   EXPECT_TRUE(has(done, Action::Kind::NOTIFY));
   EXPECT_FALSE(has(done, Action::Kind::CANCEL));   // 還沒結案
   EXPECT_TRUE(m.onRoleState(id, "ground_fire_verify", RoleState::ASSIGNED, "", 21.0).empty());
+  // 2026-12-02：optional 的空中角色比較晚做完（交接後回起降點）：記下 DONE，事件照樣等值班
+  EXPECT_TRUE(m.onRoleState(id, "aerial_overwatch", RoleState::DONE, "", 21.5).empty());
+  EXPECT_EQ(m.find(id)->state, EventState::AWAITING_REVIEW);
+  EXPECT_EQ(m.find(id)->roles.at("aerial_overwatch").state, RoleState::DONE);
+  EXPECT_EQ(m.find(id)->roles.at("ground_fire_verify").state, RoleState::DONE);   // 晚到的 ASSIGNED 不改
   EXPECT_TRUE(m.onEscalate(id, "P0 沒人接", "", 22.0).empty());
   EXPECT_EQ(m.find(id)->state, EventState::AWAITING_REVIEW);
   EXPECT_FALSE(has(m.onDetection(fire(5.0, -25.0, 0.9, 9), 23.0), Action::Kind::REPLAN));   // 停止派新任務

@@ -1,0 +1,21 @@
+{
+  "_說明": "M3 第 4 項（2026-12-02）：交接鏈「監視器 → 無人機」，旁邊有路人。python3 docker/itest/itest.py demo --world yard --scenario m3_two_persons --seed 7 --dog nav2。入侵者 P1 同 m1_s3_intrusion（高壓區 Z_HV_A 裡沿 y = 17.5 從 x −20 走到 0）；路人 W1（bystander，灰藍色方塊）同時出現，在禁區外 1.5 m（y = 19）並排走 7 m，再往北離開（不成立事件：Z_YARD 不是禁區）。監視器和無人機的機上相機兩個人都看得到。無人機 track 要接手 P1：參考位置（監視器看到的 P1）附近兩個人分不出來時先不跟（stack_uavN.log「分不出」），路人走開後才接手。T1 檢查接手的是 P1（機上編號 8001），不是 W1（8002）。",
+  "intruders": [
+    {
+      "name": "P1",
+      "path": [[-20.0, 17.5], [0.0, 17.5]],
+      "speed": 0.5,
+      "stay": 20,
+      "at": 30
+    },
+    {
+      "name": "W1",
+      "bystander": true,
+      "path": [[-20.0, 19.0], [-13.0, 19.0], [-13.0, 30.0]],
+      "speed": 0.5,
+      "stay": 0,
+      "at": 30
+    }
+  ],
+  "timeout": 600
+}

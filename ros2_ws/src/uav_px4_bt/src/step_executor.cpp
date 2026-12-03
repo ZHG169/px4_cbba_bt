@@ -87,6 +87,8 @@ void UavStepExecutor::enterWork(double now)
     last_target_ = goal_.location;
     sighted_ = false;
     sight_track_ = 0;
+    pending_track_ = 0;
+    ambiguous_logged_ = false;
   } else {
     stage_ = Stage::MOVE;
     move_from_ = goal_.has_location ? horizontal(ctx_.platform.vehicle().position, goal_.location) : 0.0;
@@ -120,8 +122,56 @@ std::optional<UavStepExecutor::TrackedTarget> UavStepExecutor::trackedTarget() c
 std::optional<Vec3> UavStepExecutor::trackTarget(double now)
 {
   if (!goal_.target_agent) {
-    // 機上相機看到的同類目標：先跟同一個 track_id；沒有就挑離目前目標最近、track_assoc_radius 內的
     const std::string cls = goal_.object.substr(0, goal_.object.find(':'));
+    if (!sighted_) {
+      // 接手：離參考位置（監視器的最新位置）track_handover_radius 內、唯一、同一個機上編號連續 track_confirm_s
+      struct Candidate { const OnboardSighting * o; double d; };
+      std::vector<Candidate> c;
+      for (const auto & o : onboard_) {
+        if (o.label != cls || now - o.t > config_.track_sighting_age) {
+          continue;
+        }
+        const double d = horizontal(o.position, goal_.location);
+        if (d <= config_.track_handover_radius) {
+          c.push_back({&o, d});
+        }
+      }
+      std::sort(c.begin(), c.end(), [](const Candidate & a, const Candidate & b) {return a.d < b.d;});
+      if (c.size() >= 2 && c[1].d - c[0].d < config_.track_ambiguity_m) {
+        if (!ambiguous_logged_) {
+          ambiguous_logged_ = true;
+          ctx_.platform.log("track：參考位置附近有 " + std::to_string(c.size()) + " 個 " + cls + "（機上編號 " +
+            std::to_string(c[0].o->track_id) + "、" + std::to_string(c[1].o->track_id) + "），分不出哪個是監視器的目標，" +
+            "先在參考位置上空等");
+        }
+        pending_track_ = 0;
+        return goal_.location;
+      }
+      if (c.empty()) {
+        pending_track_ = 0;
+        return goal_.location;   // 還沒看到：目標最後出現的位置（閘道改版時 BT 重送這一步，位置跟著更新）
+      }
+      if (pending_track_ != c[0].o->track_id) {
+        pending_track_ = c[0].o->track_id;
+        pending_since_ = now;
+      }
+      if (now - pending_since_ < config_.track_confirm_s) {
+        return goal_.location;
+      }
+      ambiguous_logged_ = false;
+      const std::string inst = goal_.object.find(':') == std::string::npos ? std::string() :
+        goal_.object.substr(goal_.object.find(':') + 1);
+      ctx_.platform.log("track：接手" + (inst.empty() ? std::string() : " " + inst) + "：機上相機的 " + cls + "（機上編號 " +
+        std::to_string(c[0].o->track_id) + "）離參考位置 " + num(c[0].d, 1) + " m、連續 " + num(config_.track_confirm_s, 1) +
+        " s 對得上，改跟它");
+      sighted_ = true;
+      sight_track_ = c[0].o->track_id;
+      target_seen_ = now;
+      last_target_ = c[0].o->position;
+      lock_start_ = -1.0;   // 鎖定＝跟上這個人（還沒接手時跟參考位置到位的不算）
+      return last_target_;
+    }
+    // 已接手：先跟同一個 track_id；不見了就挑離目前目標最近、track_assoc_radius 內的（機上追蹤器換號）
     const OnboardSighting * best = nullptr;
     double best_d = config_.track_assoc_radius;
     for (const auto & o : onboard_) {
@@ -139,7 +189,7 @@ std::optional<Vec3> UavStepExecutor::trackTarget(double now)
       }
     }
     if (best != nullptr) {
-      if (!sighted_ || best->track_id != sight_track_) {
+      if (best->track_id != sight_track_) {
         ctx_.platform.log("track：機上相機看到 " + cls + "（機上編號 " + std::to_string(best->track_id) + "）在 (" +
           num(best->position.x) + ", " + num(best->position.y) + ")，改跟它");
       }
@@ -148,9 +198,6 @@ std::optional<Vec3> UavStepExecutor::trackTarget(double now)
       target_seen_ = now;
       last_target_ = best->position;
       return last_target_;
-    }
-    if (!sighted_) {
-      return goal_.location;   // 還沒看到：目標最後出現的位置（閘道改版時 BT 重送這一步，位置跟著更新）
     }
     if (now - target_seen_ > config_.track_lost_s) {
       return std::nullopt;
@@ -228,8 +275,35 @@ std::optional<StepOutcome> UavStepExecutor::start(const StepGoal & goal)
   if (ps == PlatformState::EMERGENCY) {
     return reject(emergencyCode(), "平台在 EMERGENCY（" + emergencyDetail() + "），不接新的步驟");
   }
+  // 同一個 track 改版（監視器看到目標移動，BT 重送這一步）：追蹤狀態沿用，只換參考位置。
+  // 手上正在做，或剛被取消（BT 改版時先取消舊的 goal 再送新的）
+  const bool same_step = stage_ == Stage::TRACK && a == "track" && !goal.target_agent && !goal_.target_agent &&
+    goal.task_id != 0 && goal.task_id == goal_.task_id && goal.step_id == goal_.step_id;
+  const bool resumed = !active_ && same_step && track_cancel_task_ == goal.task_id &&
+    track_cancel_step_ == goal.step_id && ctx_.platform.timeNow() - track_cancel_t_ <= config_.track_resume_s;
+  const bool same_track = (active_ && same_step) || resumed;
   if (active_) {
-    finish(StepStatus::CANCELED, "", "被新的 goal 取代");
+    finish(StepStatus::CANCELED, "", same_track ? "被新的 goal 取代（同一個 track 改版，追蹤狀態沿用）" : "被新的 goal 取代");
+  }
+  if (same_track) {
+    goal_ = goal;
+    active_ = true;
+    seen_in_step_.clear();
+    flight_.leaveHold();
+    std::string note;
+    if (sighted_ && horizontal(last_target_, goal_.location) > config_.track_assoc_radius) {
+      note = "，離正在跟的目標 " + num(horizontal(last_target_, goal_.location), 1) + " m（> " +
+        num(config_.track_assoc_radius, 0) + " m）：跟錯了，重新接手";
+      sighted_ = false;
+      sight_track_ = 0;
+      lock_start_ = -1.0;
+      pending_track_ = 0;
+      last_target_ = goal_.location;
+      target_seen_ = ctx_.platform.timeNow();
+    }
+    ctx_.platform.log("步驟 " + std::to_string(goal_.step_id) + " track：改版，參考位置更新為 (" + num(goal_.location.x, 1) +
+      ", " + num(goal_.location.y, 1) + ")" + note);
+    return std::nullopt;
   }
   goal_ = goal;
   active_ = true;   // outcome_ 不清：被取代的舊步驟剛記下 CANCELED，節點要拿去結束舊的 goal
@@ -323,6 +397,13 @@ void UavStepExecutor::finish(StepStatus status, const std::string & code, const 
   }
   outcome_ = o;
   active_ = false;
+  if (status == StepStatus::CANCELED && stage_ == Stage::TRACK && goal_.task_id != 0) {
+    track_cancel_task_ = goal_.task_id;   // 改版時 BT 會馬上重送同一步：track_resume_s 內沿用追蹤狀態
+    track_cancel_step_ = goal_.step_id;
+    track_cancel_t_ = ctx_.platform.timeNow();
+  } else {
+    track_cancel_task_ = 0;
+  }
   ctx_.platform.setTaskHover(false);
   const char * names[] = {"成功", "失敗", "取消", "逾時"};
   ctx_.platform.log("步驟 " + std::to_string(goal_.step_id) + " " + goal_.action + "：" +

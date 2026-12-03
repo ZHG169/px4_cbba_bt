@@ -19,7 +19,8 @@
 // patrol（2026-11-27）：params.waypoints（[[x, y], …] 或 [{x, y}, …]）或 params.area（zones_file 裡區域的頂點，同假 adapter）；
 // track：object "agent:<機號>" 跟一台鄰機（/<ns>/agent_presence，本機 cbba_node 要開 publish_agent_presence），
 // 其他 object 跟機上相機的偵測（/<ns>/detection 裡 label 同類別的，2026-12-02 M3），一直沒看到時跟 location（目標最後出現的位置）
-// 參數 track_assoc_radius（8 m）、track_sighting_age（1 s）
+// 參數 track_assoc_radius（8 m）、track_sighting_age（1 s）；接手（2026-12-02，M3 第 4 項）track_handover_radius（4 m）、
+// track_confirm_s（1 s）、track_ambiguity_m（1.5 m）、track_resume_s（3 s：改版時取消後又送同一步，追蹤狀態沿用）
 //
 // 參數：Px4Platform 的（agent_id、px4_ns、ns、altitude、spawn_enu…）、CBF／運動平滑（Px4Platform::declareConfig）、
 //   tick_period_ms（50）、min_battery（20）、return_home_delay（2；待命這麼久飛回起降點上空，負值 = 原地）、
@@ -85,6 +86,10 @@ public:
     sc.track_lost_s = declare_parameter<double>("track_lost_s", sc.track_lost_s);
     sc.track_assoc_radius = declare_parameter<double>("track_assoc_radius", sc.track_assoc_radius);
     sc.track_sighting_age = declare_parameter<double>("track_sighting_age", sc.track_sighting_age);
+    sc.track_handover_radius = declare_parameter<double>("track_handover_radius", sc.track_handover_radius);
+    sc.track_confirm_s = declare_parameter<double>("track_confirm_s", sc.track_confirm_s);
+    sc.track_ambiguity_m = declare_parameter<double>("track_ambiguity_m", sc.track_ambiguity_m);
+    sc.track_resume_s = declare_parameter<double>("track_resume_s", sc.track_resume_s);
     const char * site = std::getenv("CBBA_SITE_DIR");
     loadZones(declare_parameter<std::string>("zones_file", site && *site ? std::string(site) + "/zones.geojson" : ""));
     const UavContextConfig cfg = Px4Platform::declareConfig(*this);

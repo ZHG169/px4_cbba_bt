@@ -309,7 +309,8 @@ TEST(Expander, EnduranceWarning)
 
 TEST(Expander, RevisionChangesOnlyMovedRoles)
 {
-  // 回歸（itest G6）：入侵者移動 8 m → front、rear 改版；空中（追蹤，retarget false）、observer（retarget false）不改。
+  // 回歸（itest G6）：入侵者移動 8 m → front、rear 改版；observer（retarget false）不改。
+  // 空中（追蹤）2026-12-02 起 retarget true（M3 第 4 項：監視器的位置要送到無人機）→ 也改版。
   // 小位移（1 m）不重新拍賣
   Incident inc = incident("perimeter_intrusion", -20.0, 8.0);
   const Plan before = swarm_events::expand(inc, fx().rules, fx().registry, fx().site);
@@ -317,7 +318,7 @@ TEST(Expander, RevisionChangesOnlyMovedRoles)
   inc.revision = 1;
   const Plan moved = swarm_events::expand(inc, fx().rules, fx().registry, fx().site);
   ASSERT_TRUE(before.ok && moved.ok);
-  EXPECT_EQ(swarm_events::changedRoles(before, moved), (std::vector<std::string>{"front", "rear"}));
+  EXPECT_EQ(swarm_events::changedRoles(before, moved), (std::vector<std::string>{"aerial_overwatch", "front", "rear"}));
   inc.x = -19.0;
   const Plan small = swarm_events::expand(inc, fx().rules, fx().registry, fx().site);
   EXPECT_TRUE(swarm_events::changedRoles(before, small).empty());

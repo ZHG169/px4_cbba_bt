@@ -100,7 +100,15 @@ struct StepConfig
   double track_lost_s{5.0};        // 目標位置這麼久沒有更新 → E_TARGET_LOST
   double track_lock_radius{1.5};   // 離跟隨點這麼近算鎖定
   double track_assoc_radius{8.0};  // 機上偵測離目前的目標多近才算同一個（還沒跟上時以 location 為準）
-  double track_sighting_age{1.0};  // 機上偵測多舊就不用    // 同一個火（dedup_radius 內）看得到時多久再送一次 Detection
+  double track_sighting_age{1.0};  // 機上偵測多舊就不用
+  // 接手（2026-12-02，M3 第 4 項；交接鏈「固定攝影機 → UAV」）：還沒跟上時，機上目標要離參考位置（goal 的 location＝
+  // 監視器看到的最新位置，event_manager 改版時跟著更新）track_handover_radius 內、而且同一個機上編號連續 track_confirm_s
+  // 都是唯一的候選，才算接手、開始跟。半徑內兩個候選離參考位置的差 < track_ambiguity_m → 分不出來，先不跟、在參考位置上空等
+  double track_handover_radius{4.0};
+  double track_confirm_s{1.0};
+  double track_ambiguity_m{1.5};
+  // 改版時 BT 先取消舊的 goal、再送新的：同一個任務、同一步的 track 在取消後這麼久內又來，追蹤狀態沿用
+  double track_resume_s{3.0};    // 同一個火（dedup_radius 內）看得到時多久再送一次 Detection
 };
 
 class UavStepExecutor
@@ -111,7 +119,10 @@ public:
   void setTargetProvider(std::function<std::optional<Vec3>(std::uint16_t)> provider) {target_provider_ = std::move(provider);}
 
   // 開始一步。不合法、EMERGENCY 時回傳拒絕的結果（FAILED＋失敗碼），不開始。手上有步驟時先取消它（結果 CANCELED、
-  // detail「被新的 goal 取代」，用 takeOutcome 拿）
+  // detail「被新的 goal 取代」，用 takeOutcome 拿）。
+  // 例外（2026-12-02）：同一個任務、同一步的 track（閘道改版：監視器看到目標移動，BT 重送這一步）——手上正在做，
+  // 或剛被取消 track_resume_s 內（BT 的哨兵先 halt、取消舊的 goal 才送新的）→ 追蹤狀態（看到的機上目標、鎖定、逾時）沿用，
+  // 只換參考位置；新的參考位置離正在跟的目標超過 track_assoc_radius → 跟錯了，重新接手
   std::optional<StepOutcome> start(const StepGoal & goal);
   void cancel(const std::string & why);
   bool active() const {return active_;}
@@ -165,7 +176,13 @@ private:
   Vec3 last_target_;
   struct OnboardSighting { std::string label; std::uint32_t track_id{0}; Vec3 position; double t{0.0}; };
   std::vector<OnboardSighting> onboard_;    // 最近的機上偵測（每個 label＋track_id 只留最新的）
-  bool sighted_{false};             // track：這一步看到過目標
+  bool sighted_{false};             // track：這一步看到過目標（已接手）
+  std::uint32_t pending_track_{0};  // track：接手確認中的機上編號（0 = 沒有）
+  double pending_since_{0.0};
+  bool ambiguous_logged_{false};
+  std::uint64_t track_cancel_task_{0};  // 最近被取消的 track（沿用追蹤狀態用；0 = 沒有）
+  std::uint32_t track_cancel_step_{0};
+  double track_cancel_t_{0.0};
   std::uint32_t sight_track_{0};    // track：正在跟的機上 track_id（0 = 還沒選）
   std::string extra_findings_;     // 動作自己的 findings（track），和看到的火一起放進結果
   std::function<std::optional<Vec3>(std::uint16_t)> target_provider_;

@@ -668,6 +668,49 @@ TEST_F(StepTreeTest, TrackHandsOverWhenSuccessorObservesTarget)
   EXPECT_EQ(reported[0].task_id, 0x0001000Fu);
 }
 
+TEST_F(StepTreeTest, TrackHandOverBeforeLockClaimsNothing)
+{
+  // 2026-12-03（itest 20261203_124521_demo）：無人機還沒跟上（例如參考位置附近兩個人、分不出），後一棒就先看到目標了 →
+  // 照樣交接、這一步成功，但不報 target_locked、has_observation，也不送 incident_update（沒看到就不宣告）
+  dispatch(0x00010011, R"({"steps":[{"action":"track","object":"person:trk_3","location":{"x":-10,"y":15}}]})");
+  ASSERT_EQ(port.sent.size(), 1u);
+  ticks(3);                       // adapter 沒有回報目標（還沒接手）
+  port.handed_over = true;
+  ticks(5);
+  ASSERT_EQ(port.cancelled.size(), 1u);
+  EXPECT_TRUE(port.localized.empty());
+  for (const auto & p : port.progresses) {
+    EXPECT_NE(p.milestone, "target_locked");
+    EXPECT_NE(p.milestone, "has_observation");
+  }
+  ASSERT_EQ(reported.size(), 1u);
+  EXPECT_TRUE(reported[0].success);
+}
+
+TEST_F(StepTreeTest, TrackRevisionDoesNotRepeatLocalize)
+{
+  // M3 第 4 項（2026-12-02）：track 執行中同一個任務改版（監視器位置更新 → BT 從手上這一步重送）：adapter 沿用鎖定，
+  // BT 也沿用回報狀態——不重報 target_locked、目標沒再動 3 m 就不重送 incident_update（否則每次改版閘道都多改一版）
+  const char * spec = R"({"steps":[{"action":"track","object":"person:trk_3","location":{"x":-10,"y":15}}]})";
+  dispatch(0x00010010, spec);
+  ASSERT_EQ(port.sent.size(), 1u);
+  port.current_target = StepTarget{-9.0, 15.0, 8001, true};
+  ticks(3);
+  ASSERT_EQ(port.localized.size(), 1u);
+  revise(0x00010010, R"({"steps":[{"action":"track","object":"person:trk_3","location":{"x":-8,"y":15}}]})", 2, 0);
+  ticks(3);
+  ASSERT_EQ(port.sent.size(), 2u);                    // 新的 goal（adapter 那邊沿用追蹤狀態）
+  EXPECT_EQ(port.sent[1].action, "track");
+  port.current_target = StepTarget{-8.5, 15.0, 8001, true};   // 動了 0.5 m
+  ticks(3);
+  EXPECT_EQ(port.localized.size(), 1u);
+  int locked = 0;
+  for (const auto & p : port.progresses) {
+    locked += p.milestone == "target_locked";
+  }
+  EXPECT_EQ(locked, 1);
+}
+
 TEST(FailureReason, UavStopReasons)
 {
   // 無人機加的停止原因：60 s 內不再出價（STOPPED），不是永久

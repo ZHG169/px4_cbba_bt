@@ -1,6 +1,6 @@
 // uav_adapter 的步驟執行（UavStepExecutor，2026-11-26）：假平台上測 go_to、inspect、wait、return_to_dock、取消、取代、
 // 自動起飛、降落後停在地上、EMERGENCY（低電量返航）、逾時、看到火只回報偵測；patrol、track（2026-11-27）；
-// track 跟機上相機看到的人（2026-12-02，M3）
+// track 跟機上相機看到的人（2026-12-02，M3）；接手要對上監視器的位置、同一個 track 改版沿用追蹤狀態（M3 第 4 項）
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -382,4 +382,78 @@ TEST_F(StepTest, TrackFollowsOnboardSightingsOfAMovingPerson)
   const auto lost = runUntilOutcome(10.0);
   ASSERT_TRUE(lost.has_value());
   EXPECT_EQ(lost->failure_code, "E_TARGET_LOST");
+}
+
+TEST_F(StepTest, TrackHandoverNeedsUniqueMatchNearCameraPosition)
+{
+  // M3 第 4 項（2026-12-02）：交接鏈「監視器 → UAV」。location＝監視器看到的最新位置：
+  // ① 參考位置附近兩個人、分不出來 → 不跟（log「分不出」），在參考位置上空等；
+  // ② 另一個人走開、只剩一個 → 同一個機上編號連續 1 s 才接手（log「接手 trk_3」）；
+  // ③ 同一個任務、同一步的 track 改版（監視器位置更新 2 m）→ 舊的 goal 結束，追蹤狀態沿用（照樣跟機上 7，不重新確認）；
+  //    BT 先取消再送（3 s 內）也一樣，超過 3 s 才當成新的一步；
+  // ④ 改版後的參考位置離正在跟的目標 > track_assoc_radius → 跟錯了，重新接手
+  airborne();
+  StepGoal g;
+  g.task_id = 0x00C800010000002Aull;
+  g.step_id = 1;
+  g.action = "track";
+  g.object = "person:trk_3";
+  g.has_location = true;
+  g.location = {10.0, 0.0, 0.0};
+  g.params["duration_s"] = "90";
+  EXPECT_FALSE(exec->start(g).has_value());
+  Vec3 a{10.5, 0.0, 0.0};
+  Vec3 b{11.0, 0.5, 0.0};
+  auto see = [&](double seconds) {
+      for (double s = 0.0; s < seconds; s += 0.05) {
+        exec->addSighting("person", 7, a, platform.t);
+        exec->addSighting("person", 8, b, platform.t);
+        step();
+      }
+    };
+  see(3.0);
+  EXPECT_FALSE(exec->trackedTarget().has_value());   // ① 分不出來
+  EXPECT_TRUE(std::any_of(platform.logs.begin(), platform.logs.end(),
+    [](const std::string & l) {return l.find("分不出") != std::string::npos;}));
+  b = {16.0, 0.0, 0.0};                                // ② 8 號走開（離參考位置 6 m > 4 m）
+  see(0.6);
+  EXPECT_FALSE(exec->trackedTarget().has_value());   // 還沒滿 1 s
+  see(0.6);
+  ASSERT_TRUE(exec->trackedTarget().has_value());
+  EXPECT_EQ(exec->trackedTarget()->track_id, 7u);
+  EXPECT_TRUE(std::any_of(platform.logs.begin(), platform.logs.end(),
+    [](const std::string & l) {return l.find("接手 trk_3") != std::string::npos;}));
+
+  // ③ 改版：參考位置移 2 m → 沿用（馬上還是跟 7，不用再確認 1 s）
+  const std::size_t before = outcomes.size();
+  g.location = {12.0, 0.0, 0.0};
+  EXPECT_FALSE(exec->start(g).has_value());
+  see(0.1);
+  ASSERT_GT(outcomes.size(), before);
+  EXPECT_EQ(outcomes[before].status, StepStatus::CANCELED);
+  ASSERT_TRUE(exec->trackedTarget().has_value());
+  EXPECT_EQ(exec->trackedTarget()->track_id, 7u);
+  EXPECT_TRUE(exec->active());
+
+  // ③b 實際的 BT 改版：哨兵先取消舊的 goal、馬上送新的（3 s 內）→ 一樣沿用
+  exec->cancel("halt");
+  see(0.2);
+  g.location = {11.5, 0.0, 0.0};   // 8 號（16, 0）離它 4.5 m，在接手半徑外
+  EXPECT_FALSE(exec->start(g).has_value());
+  ASSERT_TRUE(exec->trackedTarget().has_value());
+  EXPECT_EQ(exec->trackedTarget()->track_id, 7u);
+  // 取消後超過 track_resume_s（3 s）才再送 → 當成新的一步，重新接手（要再確認 1 s）
+  exec->cancel("halt");
+  see(3.5);
+  EXPECT_FALSE(exec->start(g).has_value());
+  EXPECT_FALSE(exec->trackedTarget().has_value());
+  see(1.2);
+  ASSERT_TRUE(exec->trackedTarget().has_value());
+
+  // ④ 改版：參考位置離正在跟的目標 20 m → 重新接手（a 不在新的參考位置附近 → 沒有目標）
+  g.location = {30.0, 0.0, 0.0};
+  EXPECT_FALSE(exec->start(g).has_value());
+  EXPECT_FALSE(exec->trackedTarget().has_value());
+  EXPECT_TRUE(std::any_of(platform.logs.begin(), platform.logs.end(),
+    [](const std::string & l) {return l.find("跟錯了") != std::string::npos;}));
 }

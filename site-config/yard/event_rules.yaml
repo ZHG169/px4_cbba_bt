@@ -42,12 +42,15 @@ rules:
         skip_satisfies: true
         location: incident
         offset: [0, 0]
-        retarget: false
+        # retarget: true（2026-12-02，M3 第 4 項）：監視器看到人走了 > 3 m 就改版，無人機的參考位置跟著更新（adapter 對同一個
+        # track 步驟只換參考位置、不丟鎖定）；接手時機上目標要對上這個位置
+        retarget: true
         steps:
           - {action: go_to}
           # duration_s 是上限（2026-12-02，M3 追蹤交接）：跟到在等它的 front／rear 看到目標（has_observation）就交接結束；
-          # 狗一直沒到才跟滿。交接後照 2-1b 的範本回起降點（return_to_dock：飛回 → 降落）
-          - {action: track, object: person, params: {duration_s: 90}}
+          # 狗一直沒到才跟滿。交接後照 2-1b 的範本回起降點（return_to_dock：飛回 → 降落）。
+          # object 照 2-1b 寫 person:{incident.track_id}（第一棒監視器的追蹤編號，例如 person:trk_3；沒有編號時是 person）
+          - {action: track, object: "person:{incident.track_id}", params: {duration_s: 90}}
           - {action: return_to_dock}
       - role: front
         platform: quadruped
