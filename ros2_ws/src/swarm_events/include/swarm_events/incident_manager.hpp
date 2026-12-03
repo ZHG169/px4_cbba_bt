@@ -112,6 +112,9 @@ struct EventRecord
   double radius_m{0.0};
   std::string zone;
   std::uint32_t track_id{0};
+  // track_id 是哪個來源的編號（偵測的 source，例如 cam_n、robot_camera:uav1/down_cam；2026-12-03）：追蹤編號只在同一個
+  // 來源裡有意義，不同來源的編號不同不代表是不同的目標
+  std::string track_source;
   std::set<std::string> sources;        // 偵測器:來源
   std::size_t detections{0};
   double first_t{0.0};

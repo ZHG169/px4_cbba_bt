@@ -298,6 +298,8 @@ EventType loadEventType(const std::string & name, const YAML::Node & n, const Wh
     e.has_associate = true;
     e.associate_dt_s = need<double>(a, "dt_s", aw);
     e.associate_r_m = need<double>(a, "r_m", aw);
+    e.associate_speed_mps = optionalField<double>(a, "speed_mps", 0.0, aw);
+    e.associate_max_gap_s = optionalField<double>(a, "max_gap_s", 10.0, aw);
   }
   if (const YAML::Node v = n["vlm"]) {
     const Where vw = w.sub("vlm");
@@ -991,8 +993,10 @@ std::vector<std::string> checkRegistry(const Registry & reg)
     {
       errors.push_back(at + " 的 accumulate 要 0 < lambda ≤ 1、theta_on > theta_off ≥ 0、min_duration_s ≥ 0");
     }
-    if (e.has_associate && (!(e.associate_dt_s > 0.0) || e.associate_r_m < 0.0)) {
-      errors.push_back(at + " 的 associate 要 dt_s > 0、r_m ≥ 0");
+    if (e.has_associate && (!(e.associate_dt_s > 0.0) || e.associate_r_m < 0.0 || e.associate_speed_mps < 0.0 ||
+      e.associate_max_gap_s < 0.0))
+    {
+      errors.push_back(at + " 的 associate 要 dt_s > 0、r_m ≥ 0、speed_mps ≥ 0、max_gap_s ≥ 0");
     }
     if (e.has_vlm && (e.vlm_prompt_id.empty() || e.vlm_samples < 1 || !(e.vlm_timeout_s > 0.0))) {
       errors.push_back(at + " 的 vlm 要有 prompt_id、samples ≥ 1、timeout_s > 0");

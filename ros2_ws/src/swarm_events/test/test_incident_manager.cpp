@@ -187,6 +187,45 @@ TEST(Incident, DifferentTrackReusesOnlyWithinDt)
   EXPECT_EQ(m.events().size(), 2u);
 }
 
+TEST(Incident, DifferentSourceTrackIdsStillAssociateByPosition)
+{
+  // 2026-12-03（20261203_152047_demo：同一個入侵者兩個事件）：追蹤編號只在同一個來源裡有意義。無人機的機上編號 8001、
+  // 狗的 9001 是同一個人：不同來源的編號不同不算另一個目標，照位置（r_m 內）併進去，隔多久都一樣；同一個來源換號照舊看 dt_s
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  DetectionIn uav = fire(0.0, -25.0, 0.9, 8001);
+  uav.source = "robot_camera:uav1/down_cam";
+  m.onDetection(uav, 0.0);
+  DetectionIn dog = fire(0.5, -25.0, 0.9, 9001);
+  dog.source = "robot_camera:v60/front_cam";
+  m.onDetection(dog, 30.0);                      // 超過 dt_s（5 s）、編號不同、來源不同 → 同一個事件
+  ASSERT_EQ(m.events().size(), 1u);
+  EXPECT_EQ(m.events().begin()->second.track_id, 8001u);   // 第一個來源的編號不被別台蓋掉
+  EXPECT_EQ(m.events().begin()->second.track_source, "robot_camera:uav1/down_cam");
+  uav.track_id = 8002;                           // 同一台換號、超過 dt_s → 另一個目標（照舊）
+  uav.x = 0.4;
+  m.onDetection(uav, 60.0);
+  EXPECT_EQ(m.events().size(), 2u);
+}
+
+TEST(Incident, MovingPersonSeenIntermittentlyStaysOneEvent)
+{
+  // 2026-12-03（20261203_171454_demo：同一個入侵者三個事件）：監視器看不到的禁區，狗、無人機輪流斷斷續續看到走動的人。
+  // perimeter_intrusion 的 associate.speed_mps 1.5：半徑 = 3 m ＋ 1.5 ×（離上一筆的秒數，最多 10 s）。
+  // 7 s 後在 4 m 外 → 同一個事件；隔 1 s 就在 15 m 外 → 另一個（走不了那麼快）。Z_HV_A 下班時段才算入侵：22 點
+  IncidentManager m(fx().registry, fx().site, fx().rules, config(22));
+  DetectionIn a = person(-25.0, 15.0);
+  a.track_id = 9001;
+  a.source = "robot_camera:v60/front_cam";
+  m.onDetection(a, 0.0);
+  DetectionIn b = person(-21.0, 15.0);
+  b.track_id = 8001;
+  b.source = "robot_camera:uav1/down_cam";
+  m.onDetection(b, 7.0);
+  EXPECT_EQ(m.events().size(), 1u);
+  m.onDetection(person(-6.0, 15.0), 8.0);
+  EXPECT_EQ(m.events().size(), 2u);
+}
+
 TEST(Incident, RobotCameraKeepsTheFixedCameraTrack)
 {
   // M3 第 4 項（2026-12-02）：事件的 track_id 是第一棒（固定攝影機）的編號；機器人鏡頭（無人機機上偵測器）自己的編號

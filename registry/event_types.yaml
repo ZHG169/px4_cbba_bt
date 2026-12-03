@@ -64,7 +64,8 @@ event_types:
     # 時段改由區域決定（zones.geojson 的 restricted_hours，2026-11-25 照伯宇 8F：每一區 always／off_hours）
     trigger: {zone_attr: restricted, time_rule: always}
     accumulate: {lambda: 0.8, theta_on: 3.0, theta_off: 1.0, min_duration_s: 1.5}   # 和伯宇 watch_core 的人一樣
-    associate: {dt_s: 5, r_m: 3}
+    # speed_mps（2026-12-03）：人會走，半徑隨離上一筆偵測的時間放大（快走 1.5 m/s，間隔最多算 10 s → 最大 18 m）
+    associate: {dt_s: 5, r_m: 3, speed_mps: 1.5, max_gap_s: 10}
     vlm: {prompt_id: intrusion_v2, samples: 2, timeout_s: 5}
     cost: {miss: 10, false: 1}
     dispatch: {theta_high: 0.8, theta_low: 0.4, auto_promote: false}   # 避免人員誤偵測造成整隊出動

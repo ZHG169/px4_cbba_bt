@@ -178,6 +178,9 @@ struct EventType
   bool has_associate{false};
   double associate_dt_s{0.0};
   double associate_r_m{0.0};
+  // 會動的目標（2026-12-03）：關聯半徑 = r_m ＋ speed_mps ×（離事件上一筆偵測的秒數，最多 max_gap_s）。0 = 不會動（火、設備）
+  double associate_speed_mps{0.0};
+  double associate_max_gap_s{10.0};
   bool has_vlm{false};
   std::string vlm_prompt_id;
   int vlm_samples{1};
@@ -255,7 +258,7 @@ Registry loadRegistry(const std::string & dir);
 //   detectors：labels 非空；名稱、label ≤ 64 B（DETECTION 封包的上限）；source_kinds 是規定的值；min_score 0～1
 //   event_types：category template 要有 detectors、default_rule；open 要有 vlm、requires_approval；detectors 要在清單；
 //            trigger 的 zone_attr（any、restricted、high_voltage）、time_rule；accumulate 0 < λ ≤ 1、theta_on > theta_off ≥ 0；
-//            associate dt_s > 0、r_m ≥ 0；vlm 要有 prompt_id、samples ≥ 1、timeout_s > 0；cost 都 > 0；locate；
+//            associate dt_s > 0、r_m ≥ 0（speed_mps、max_gap_s ≥ 0，可省略）；vlm 要有 prompt_id、samples ≥ 1、timeout_s > 0；cost 都 > 0；locate；
 //            priority P0～P3；object_class 要在 objects；expires_s ≥ 0；status；id 不重複（0 = 沒寫，可以多個）
 //   task_types、roles：名稱、id 不重複；id 1～65535
 std::vector<std::string> checkRegistry(const Registry & registry);

@@ -3842,6 +3842,77 @@ class DemoSuite(UavSuite):
                 pass
         return self._optional
 
+    def check_first_seen(self, plan):
+        """E3（2026-12-03）：每個入侵者只成立一個事件（不同機器人、監視器斷斷續續看到同一個走動的人，要併成同一個事件，不能重複派遣；
+        20261203_152047_demo、171454_demo 同一個入侵者成立了 2、3 個事件）。誰先看到（gcs_detections.txt）、還有誰看到只列出來、
+        不判斷：無人機剛好巡過就是無人機先發現，這是對的（使用者 12/04：不要為了測「狗先看到」去挑位置）"""
+        people = [q for q in plan.get("intruders") or [] if not q.get("bystander")]
+        if not people:
+            return
+        events = [e for e in self.gcs.events_now().values()
+                  if e.get("event_type") == "perimeter_intrusion" and "-fb" not in str(e.get("event_id", ""))]
+        try:
+            docs = [d for d in yaml.safe_load_all(open(self.gcs.detection_file, encoding="utf-8")) if isinstance(d, dict)]
+        except (OSError, yaml.YAMLError):
+            docs = []
+
+        def near_path(pts, x, y, r):
+            for (ax, ay), (bx, by) in zip(pts, pts[1:] or pts):
+                dx, dy = bx - ax, by - ay
+                L = dx * dx + dy * dy
+                k = 0.0 if L == 0 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L))
+                if math.hypot(x - (ax + k * dx), y - (ay + k * dy)) <= r:
+                    return True
+            return False
+        rows, ok = [], True
+        for q in people:
+            pts = q["path"]
+            mine = sorted(e["event_id"] for e in events
+                          if near_path(pts, (e.get("position") or {}).get("x", 1e9), (e.get("position") or {}).get("y", 1e9), 5.0))
+            hits = sorted((d["received"]["sec"] + d["received"]["nanosec"] * 1e-9, d.get("source", "")) for d in docs
+                          if d.get("label") == "person" and d.get("position_valid") and
+                          near_path(pts, d["position"]["x"], d["position"]["y"], 3.0))
+            seen = ""
+            if hits:
+                others = sorted({h[1] for h in hits} - {hits[0][1]})
+                seen = f"；第一筆偵測 {hits[0][1]}（出現後 {hits[0][0] - q['t']:.1f} s）" + (f"，之後也有 {', '.join(others)}" if others else "")
+            if len(mine) > 1:
+                ok = False
+            rows.append(f"{q['name']}：{len(mine)} 個事件（{', '.join(mine) or '沒有'}）" + seen +
+                        ("【重複派遣】" if len(mine) > 1 else ""))
+        self.res.add("E3", "每個入侵者只成立一個事件", "PASS" if ok else "FAIL", "；".join(rows))
+
+    def check_dog_spacing(self, t0):
+        """Z2（2026-12-03）：兩隻狗的機身沒有重疊（中心距離 ≥ 2 × 機身半徑）。20261203_130045_demo：dog1 巡邏回 A1 時開進站在
+        同一點（入侵的 front 觀察點）的 dog2，最近 0.15 m——模擬的 Nav2 原本看不到別隻狗（B 模式加了模擬光達 others_scan）"""
+        radius = float((self.cfg.get("dog") or {}).get("footprint_radius", 0.45))
+        track = {}
+        for e in self.run.events:
+            if e["kind"] == "dog" and e.get("x") is not None:
+                track.setdefault(e["dog"], []).append((e["t"], e["x"], e["y"]))
+        if len(track) < 2:
+            return
+        best = None
+        ids = sorted(track)
+        for i, a in enumerate(ids):
+            for b in ids[i + 1:]:
+                tb = track[b]
+                k = 0
+                for t, x, y in track[a]:   # 同一個時刻（±0.3 s）的位置
+                    while k + 1 < len(tb) and tb[k + 1][0] <= t:
+                        k += 1
+                    for j in (k, k + 1):
+                        if j < len(tb) and abs(tb[j][0] - t) <= 0.3:
+                            d = math.hypot(x - tb[j][1], y - tb[j][2])
+                            if best is None or d < best[0]:
+                                best = (d, a, b, t)
+        if best is None:
+            return
+        names = {q: f"dog{i + 1}" for i, q in enumerate(ids)}
+        self.res.add("Z2", "狗之間：機身沒有重疊", "PASS" if best[0] >= 2 * radius else "FAIL",
+                     f"最近 {best[0]:.2f} m（{names[best[1]]}–{names[best[2]]}，開始後 {best[3] - t0:.1f} s；門檻 2 × 機身半徑 "
+                     f"{2 * radius:.2f} m）")
+
     def check_dog_zones(self):
         """Z1（2026-11-30，使用者：禁區的效果要看得出來）：狗整場沒有進入禁狗區（zones.geojson 的 no_entry 含 quadruped）。
         2026-11-30 發現 Nav2 的禁區遮罩沒送到（話題名稱），狗走進 Z_HV_B、Z_HV_C，報告卻全過"""
@@ -5273,8 +5344,14 @@ class DemoSuite(UavSuite):
                     # --dog bt（2026-10-27）：sim 放方塊身體（假 Nav2、假雲台、TF），dog.container 跑伯宇的 task_manager；
                     # 紀錄檔 dog_body_<ns>.log、dog_bt_<ns>.log
                     body = dog["bt_sim_start"].format(**f)
+                    # 前方相機看人（2026-12-03）：讀現場狀態 world_now.json（start_cameras 每秒改寫；路徑先定，檔案晚一點才有）
+                    pr = self.cfg["pipeline"].get("dog_person_range", 10.0)
+                    if pr > 0:
+                        body += (f" --persons {env.to_container(os.path.join(run.out, 'world_now.json'))} --person-range {pr:g}"
+                                 f" --person-fov {self.cfg['pipeline'].get('dog_person_fov_deg', 86.0):g}")
                     if nav2:   # 身體只積分 cmd_vel；導航交給這隻狗自己的 Nav2
-                        body += " --nav2"
+                        # 模擬光達（2026-12-03）：別隻狗 → /<ns>/others_scan → Nav2 的 others_layer，狗看得到彼此
+                        body += " --nav2 --others " + ",".join(q["ns"] for q in units if q["ns"] != u["ns"])
                         env.exec(env.sim(), dog["nav2_start"].format(**f, params=self.nav2_params(u["ns"], dog["speed"])),
                                  detach=True, log=f"{run.cout}/nav2_{u['ns']}.log")
                     env.exec(env.sim(), body, detach=True, log=f"{run.cout}/dog_body_{u['ns']}.log")
@@ -5508,8 +5585,10 @@ class DemoSuite(UavSuite):
                 rows.append(f"{f['name']}（{where}）：沒有發現")
         self.check_detection(plan, t0)     # E1、E2（2026-11-30）取代 D2～D4、D8、D9：照實際的事件判斷
         self.check_track_handover(plan)    # T1（2026-12-02，M3 第 4 項）
+        self.check_first_seen(plan)        # E3（2026-12-03；12/04 改成「每個入侵者一個事件」）
         self.check_events(plan, t0)
         self.check_dog_zones()
+        self.check_dog_spacing(t0)
         self.check_docks(plan, t0)
         if mode == "custom" and any(it["kind"] == "manual" for it in items):
             self.check_manual(items, plan, t0, closed_at)
@@ -5594,7 +5673,7 @@ class DemoSuite(UavSuite):
 
     # 影片：group 的版面（2026-11-27 使用者：demo 的影片改成 group 的格式）
     DEMO_NAMES = {"U0": "Gateway + event manager", "U1": "Takeoff", "D1": "CBBA tasks done",
-                  "E1": "Events detected", "E2": "Events handled", "Z1": "Dogs stay out of no-dog zones",
+                  "E1": "Events detected", "E2": "Events handled", "Z1": "Dogs stay out of no-dog zones", "Z2": "Dogs keep apart",
                   "R1": "Return to dock + auto takeoff",
                   "D5": "Routine patrol + resume", "D7": "Min separation (CBF)", "M1": "Manual dispatch",
                   "M2": "Fire on the way to M", "X1": "Pass by a hovering UAV"}

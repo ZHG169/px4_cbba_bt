@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <limits>
 #include <sstream>
 
 #include <yaml-cpp/yaml.h>
@@ -393,6 +394,7 @@ EventRecord & IncidentManager::spawnChild(EventRecord & parent, const std::strin
   child.z = parent.z;
   child.zone = parent.zone;
   child.track_id = parent.track_id;
+  child.track_source = parent.track_source;
   child.radius_m = parent.radius_m;
   child.confidence = parent.confidence;
   child.evidence = parent.evidence;
@@ -550,25 +552,33 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
       };
     if (det.track_id != 0) {
       for (auto & [id, r] : events_) {
-        if (candidate(r) && r.track_id == det.track_id) {
+        if (candidate(r) && r.track_id == det.track_id && (r.track_source.empty() || r.track_source == det.source)) {
           rec = &r;
           break;
         }
       }
     }
     if (rec == nullptr && det.position_valid) {
+      // 會動的目標（2026-12-03）：半徑隨離上一筆偵測的時間放大（r_m ＋ speed_mps × 間隔，間隔最多 max_gap_s）。
+      // 監視器看不到、機器人輪流斷斷續續看到走動的人時，事件位置只在有偵測時更新，中間空 7 s 人就走出 3 m
+      // （20261203_171454_demo：同一個入侵者三個事件）
       const double radius = et.has_associate ? et.associate_r_m : 0.0;
-      double best = radius;
+      double best = std::numeric_limits<double>::infinity();
       for (auto & [id, r] : events_) {
         if (!candidate(r)) {
           continue;
         }
-        const bool other_track = det.track_id != 0 && r.track_id != 0 && r.track_id != det.track_id;
+        // 同一個來源、編號不同才算另一個目標（2026-12-03）：機器人鏡頭的編號是各台自己的，無人機的 8001 和狗的 9001
+        // 可能是同一個人；原本當成不同目標，無人機離開、只剩狗的偵測時超過 dt_s 就開了第二個事件（20261203_152047_demo）
+        const bool other_track = det.track_id != 0 && r.track_id != 0 && r.track_id != det.track_id &&
+          (r.track_source.empty() || r.track_source == det.source);
         if (other_track && (!et.has_associate || now - r.last_t > et.associate_dt_s)) {
           continue;
         }
+        const double gap = et.has_associate ? std::clamp(now - r.last_t, 0.0, et.associate_max_gap_s) : 0.0;
+        const double reach = radius + (et.has_associate ? et.associate_speed_mps : 0.0) * gap;
         const double d = std::hypot(det.x - r.x, det.y - r.y);
-        if (d <= best) {
+        if (d <= reach && d <= best) {
           best = d;
           rec = &r;
         }
@@ -609,6 +619,7 @@ std::vector<Action> IncidentManager::onDetection(const DetectionIn & det, double
     // 事件已經有編號時不覆蓋（原本最後一筆偵測的編號蓋過去，監視器和無人機的偵測交錯時事件的 track_id 一直換、範本跟著改版）
     if (det.track_id != 0 && (rec->track_id == 0 || det.source.rfind("robot_camera:", 0) != 0)) {
       rec->track_id = det.track_id;
+      rec->track_source = det.source;
     }
     if (!det.source.empty()) {
       rec->evidence.cameras.insert(det.source);
@@ -985,6 +996,7 @@ std::string IncidentManager::save() const
     e << YAML::Key << "radius_m" << YAML::Value << r.radius_m;
     e << YAML::Key << "zone" << YAML::Value << r.zone;
     e << YAML::Key << "track_id" << YAML::Value << r.track_id;
+    e << YAML::Key << "track_source" << YAML::Value << r.track_source;
     e << YAML::Key << "s" << YAML::Value << r.s;
     e << YAML::Key << "confidence" << YAML::Value << r.confidence;
     e << YAML::Key << "first_t" << YAML::Value << r.first_t;
@@ -1055,6 +1067,7 @@ void IncidentManager::load(const std::string & yaml)
     r.radius_m = n["radius_m"].as<double>();
     r.zone = n["zone"].as<std::string>();
     r.track_id = n["track_id"].as<std::uint32_t>();
+    r.track_source = n["track_source"] ? n["track_source"].as<std::string>() : std::string();   // 2026-12-03 前存的沒有
     r.s = n["s"].as<double>();
     r.confidence = n["confidence"].as<double>();
     r.first_t = n["first_t"].as<double>();

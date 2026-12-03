@@ -15,10 +15,17 @@
 --nav2（2026-11-29，B 模式，docs/dog_nav2_b_mode.md）：導航交給真的 Nav2（docker/dog/nav2_dog.launch.py，同一個 sim 容器），
 這裡只當身體——不提供 NavigateToPose，改訂 /<ns>/cmd_vel（Twist，base 座標：vx、vy、wz）積分成位置（速度上限 --speed、
 0.5 s 沒有指令就停），發 /<ns>/odom 與 TF map → <ns>/odom（恆等，沒有定位誤差）→ <ns>/base_link；雲台照舊是假的
+--others（2026-12-03，B 模式）：別隻狗的 /<ns>/odom → 模擬光達 /<ns>/others_scan（LaserScan，<ns>/base_link、720 束、--scan-range），
+別隻狗是半徑 --other-radius 的圓、其他方向回 inf；Nav2 的 others_layer（ObstacleLayer）吃它 → 狗看得到彼此、會繞開
+（伯宇 v60_sim 的 others_cloud.py 同一個想法：靜態障礙都在地圖裡，只有別隻狗會動；我們的 Nav2 沒有 STVL，用 LaserScan 才清得掉舊的位置）。
+--persons（2026-12-03）：狗前方相機看到人——讀 itest 的 world_now.json（persons），人在身體朝向 ±fov/2、--person-range 內就每 1/--person-hz
+秒發 Detection 到 /<ns>/detection（person_yolo_v1、source robot_camera:<ns>/front_cam、track_id 2000＋人的追蹤編號；狗的 cbba_node 轉閘道）。
+視角、距離照 V60 的相機（legged_stack 的 camera.xacro：水平 1.50 rad ≈ 86°、640 px；看人取 10 m）。只看角度與距離、不算遮蔽
 用法：python3 fake_nav_body.py --world demo_site --ns v60 --start -4 0 [--speed 1.5] [--ptz-sec 5]
 要 source ros2_ws/install 和 dog_ws/install（task_manager_interfaces 的 PtzInspect，docker/scripts/dog_bt.sh build 產生）。
 """
 import argparse
+import json
 import math
 import threading
 import time
@@ -26,10 +33,11 @@ import time
 import rclpy
 from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from task_manager_interfaces.action import PtzInspect
@@ -77,6 +85,24 @@ class FakeNavBody(Node):
         if args.nav2:
             self.create_subscription(Twist, ns + "/cmd_vel", self.on_cmd, 10)
             self.odom_pub = self.create_publisher(Odometry, ns + "/odom", 10)
+        # 模擬光達：別隻狗的位置（2026-12-03）
+        self.others = {}          # ns → (x, y, 收到的時刻)
+        for o in [o for o in (args.others or "").split(",") if o and o != args.ns]:
+            self.create_subscription(Odometry, f"/{o}/odom",
+                                     lambda m, o=o: self.others.__setitem__(o, (m.pose.pose.position.x, m.pose.pose.position.y,
+                                                                               time.time())), 10)
+        if args.others and args.nav2:   # 別隻狗的 /odom 只有 B 模式的身體發
+            self.scan_pub = self.create_publisher(LaserScan, ns + "/others_scan", qos_profile_sensor_data)
+            self.create_timer(0.1, self.publish_scan, callback_group=MutuallyExclusiveCallbackGroup())
+        # 前方相機看人（2026-12-03）
+        self.person_seen = set()
+        self.person_seq = 0
+        if args.persons:
+            from swarm_interfaces.msg import Detection   # 要 source ros2_ws/install
+            self.Detection = Detection
+            self.det_pub = self.create_publisher(Detection, ns + "/detection",
+                                                 QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
+            self.create_timer(1.0 / args.person_hz, self.watch_persons, callback_group=MutuallyExclusiveCallbackGroup())
         else:
             self.nav = ActionServer(self, NavigateToPose, ns + "/navigate_to_pose", execute_callback=self.nav_execute,
                                     goal_callback=lambda _: GoalResponse.ACCEPT,
@@ -196,6 +222,69 @@ class FakeNavBody(Node):
             t.transform.rotation.z, t.transform.rotation.w = math.sin(self.yaw / 2), math.cos(self.yaw / 2)
         self.tf_pub.publish(TFMessage(transforms=[t]))   # --nav2 的 map → <ns>/odom 在 /tf_static（建構時發一次）
 
+    # ---------------------------------------------------------- 感測（2026-12-03）
+    def publish_scan(self):
+        """別隻狗 → LaserScan（base 座標）：每一束和每個圓求最近交點；沒有交點回 inf（inf_is_valid：Nav2 沿這束清到 raytrace 距離）"""
+        n, rmax, r = 720, self.args.scan_range, self.args.other_radius
+        with self.lock:
+            x0, y0, yaw = self.x, self.y, self.yaw
+        now = time.time()
+        circles = [(ox - x0, oy - y0) for ox, oy, t in self.others.values() if now - t < 1.0]
+        ranges = [math.inf] * n
+        for k in range(n):
+            a = yaw - math.pi + 2 * math.pi * k / n
+            ux, uy = math.cos(a), math.sin(a)
+            for cx, cy in circles:
+                b = cx * ux + cy * uy               # 圓心在這束上的投影
+                h2 = cx * cx + cy * cy - b * b      # 圓心到這束的距離平方
+                if b <= 0 or h2 > r * r:
+                    continue
+                d = b - math.sqrt(r * r - h2)
+                if 0.05 < d < min(ranges[k], rmax):
+                    ranges[k] = d
+        m = LaserScan()
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.header.frame_id = self.frame
+        m.angle_min, m.angle_max = -math.pi, math.pi - 2 * math.pi / n
+        m.angle_increment = 2 * math.pi / n
+        m.range_min, m.range_max = 0.05, rmax
+        m.ranges = ranges
+        self.scan_pub.publish(m)
+
+    def watch_persons(self):
+        try:
+            with open(self.args.persons, encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return
+        persons = doc.get("persons", []) if isinstance(doc, dict) else []
+        with self.lock:
+            x0, y0, yaw = self.x, self.y, self.yaw
+        half = math.radians(self.args.person_fov) / 2
+        for p in persons:
+            dx, dy = p["x"] - x0, p["y"] - y0
+            d = math.hypot(dx, dy)
+            off = math.atan2(math.sin(math.atan2(dy, dx) - yaw), math.cos(math.atan2(dy, dx) - yaw))
+            if d > self.args.person_range or abs(off) > half:
+                continue
+            now = time.time()
+            self.person_seq += 1
+            det = self.Detection()
+            det.t.sec, det.t.nanosec = int(now), int((now % 1) * 1e9)
+            det.detector = "person_yolo_v1"
+            det.source = f"robot_camera:{self.args.ns}/front_cam"
+            det.label = "person"
+            det.score = 0.9
+            det.track_id = 2000 + int(p.get("track", 0))
+            det.position_valid = True
+            det.position.x, det.position.y = float(p["x"]), float(p["y"])
+            det.attrs = json.dumps({"sim": "fake_nav_body", "name": p.get("name", "")})
+            self.det_pub.publish(det)
+            if p.get("name") not in self.person_seen:
+                self.person_seen.add(p.get("name"))
+                self.get_logger().info(f"前方相機看到 {p.get('name')}（{p['x']:.1f}, {p['y']:.1f}），距離 {d:.1f} m、"
+                                       f"偏 {math.degrees(off):.0f}°，機上編號 {det.track_id}")
+
     # ---------------------------------------------------------- action
     def on_cancel(self, _goal):
         self.get_logger().info(f"收到 cancel（{time.time():.3f}）")   # 對照 task_manager 的「★ halt → cancel」
@@ -271,6 +360,13 @@ def main():
     ap.add_argument("--world", default="", help="Gazebo 世界名稱（空的 = 不放替身）")
     ap.add_argument("--model", default="v60_standin")
     ap.add_argument("--nav2", action="store_true", help="B 模式：導航交給真的 Nav2，這裡只積分 cmd_vel（2026-11-29）")
+    ap.add_argument("--others", default="", help="別隻狗的 ns（逗號分隔）：發模擬光達 /<ns>/others_scan（2026-12-03）")
+    ap.add_argument("--scan-range", type=float, default=8.0)
+    ap.add_argument("--other-radius", type=float, default=0.45, help="別隻狗的機身半徑（m）")
+    ap.add_argument("--persons", default="", help="itest 的 world_now.json：前方相機看人（2026-12-03）；空的 = 不看")
+    ap.add_argument("--person-range", type=float, default=10.0)
+    ap.add_argument("--person-fov", type=float, default=86.0, help="水平視角（度，V60 相機 1.50 rad）")
+    ap.add_argument("--person-hz", type=float, default=2.0)
     args, ros_args = ap.parse_known_args()
     rclpy.init(args=ros_args)
     node = FakeNavBody(args)
