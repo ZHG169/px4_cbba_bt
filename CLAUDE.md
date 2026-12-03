@@ -474,7 +474,7 @@ M2 = 展開器（PLN-1）、九層檢查器（PLN-2）、EVT-1 偵測器外掛�
 | 2 | 鎖定期間回報目標：`ExecuteStep.action` Feedback 加 `target_valid`、`target`、`target_track_id`、`target_locked`（**swarm_interfaces 2.17.0**，狗的 adapter 也照填）；共用 BT 的 `ExecuteStep::watchTarget`：鎖定報 `target_locked` 一次＋`incident_update`（帶機上編號），之後目標移動 ≥ 3 m（`kLocalizeMoveM`，同 event_manager 的 `retarget_m`）且 ≥ 1 s 才再送；成功時離上次 < 3 m 不重送 | ✅ 12/02 隔離編譯零警告、單元（`test_skeleton` 44 項，含 `TrackReportsMovingTargetWhileLocked`）；整合只驗到一次 incident_update（見下） |
 | 3 | 追蹤交接（2-1b「前者確認後者已鎖定才釋放」）：**現在** track 跟滿 `duration_s`（範本 5 s）就結束、不管狗到了沒；**要改成**一直跟到同組後一棒（front／rear）的角色回報 `has_observation`（從 `teammates` 拿，同 optional 角色「必要角色都 DONE 就結束」的資料）才結束、回報成功，`duration_s` 改成上限（狗一直沒到時不會永遠不走）。狗那邊不用改（patch 拍完就發 `has_observation`）。做完後 `m1_s3_intrusion` 的無人機會跟到狗到場、入侵者走超過 3 m，第 2 項的多次 incident_update 也一起驗 | 12/02 寫好、待測（`docs/uav_adapter_plan.md` 5.3）：「後者」＝在等我的角色（`Teammate.depends_on_me`，precedence 或 wait_for 指到我；swarm_interfaces 2.18.0）；`RosStepPort::handedOver`（後者有 has_observation／target_locked 或 DONE，看到一次就記住到換任務）、`ExecuteStep` 交接時取消 goal、這一步成功（`trackDone`）；範本 aerial_overwatch 的 track `duration_s` 5 → 90（上限）、後面加 `return_to_dock`（照 2-1b）；`test_skeleton` +1。第一次 itest `20261202_133648_demo` 全 PASS、第 2 項驗到，但交接被 observer（uav1）觸發 → 加 depends_on_me |
 | 4 | 監視器 → 無人機：機上目標對上事件位置（監視器的 track_id）才算接手 | 12/02 寫好、待測（`docs/uav_adapter_plan.md` 5.4）：事件的 track_id 不被機上偵測覆蓋；aerial_overwatch `retarget: true`、object `person:{incident.track_id}`；adapter 接手要離參考位置 4 m 內、唯一（差 < 1.5 m 算分不出）、同一個編號連續 1 s；同一個 track 改版沿用追蹤狀態（離目標 > 8 m 才重新接手）；BT 改版不重送 incident_update；itest 情境 `m3_two_persons`（路人 `bystander`）＋檢查 T1。12/03 `20261203_130045_demo` 8／8：分不出先等 → 路人走開 1 s 後接手 P1 → 改版沿用 → 狗看到 → 交接、return_to_dock → 回巡邏（中間修了：改版時 BT 先取消再送 → adapter `track_resume_s` 3 s 內沿用；沒跟上就交接時不報里程碑；等值班時記下空中角色 DONE；D5 等回巡邏再判） |
-| 5 | UAV 缺席降級的情境（一開始沒有無人機、追到一半出事） | 還沒做 |
+| 5 | UAV 缺席降級的情境（一開始沒有無人機、追到一半出事） | ✅ 12/04（`docs/uav_adapter_plan.md` 5.6；`20261204_012059_demo` 10／10、`013200_demo` 11／11）：itest 情境 `m3_uav_absent`（`uav_absent`：cbba_node 不啟動）、`m3_uav_fails`（`uav_fail`：追蹤中把 PX4 模擬電池改成幾秒耗盡 → 返航、E_LOW_BATTERY）、檢查 F1 |
 | — | 狗看得到彼此、狗的前方相機看人、事件關聯（12/03～04，`docs/uav_adapter_plan.md` 5.5） | ✅ 12/04：B 模式身體發模擬光達 `others_scan`＋Nav2 `others_layer`（照伯宇 `others_cloud.py` 的想法）；`fake_nav_body.py --persons`（V60 相機 86°、10 m）；事件記 `track_source`（不同來源的編號不同不算另一個目標）、`associate.speed_mps`（人 1.5 m/s，半徑隨間隔放大，最大 18 m）；itest 情境 `m3_dog_spots_intruder`、E3（每個入侵者一個事件）、Z2（狗之間不重疊）。`20261204_000724_demo`、`002141_demo` 都 10／10 |
 
 第 1、2 項的整合（入侵者在走）：`itest.py demo --world yard --scenario m1_s3_intrusion --seed 7 --dog nav2`（跑之前 uav 容器重編 7 個套件、
@@ -768,7 +768,8 @@ yard 座標〔無人機在 PAD_1～3、狗在 DOCK_1～3〕、UAV 5／狗 3 m/s�
 | TDR 的參數 | **11/16 定案**：`energy_weight` 25（實驗後由 50 改）、`half_life_by_priority` 60/120/300/600 s 不改；狗的速度、耗電等伯宇實測（階段 E） |
 | 失聯的那台「不接新的」 | 各機分不出自己是不是失聯的那台，沒有另外實作 |
 | 斷網後舊持有者的完成被拒收 | 斷網 > 10 s 時火警被接手、原持有者其實已做完卻因版本較舊被拒收，任務被重做（`20261109_170653_demo`）；目前是設計（火警寧可重複），要不要改先和使用者確認 |
-| 2-1b：無人機的 CBBA | 機上直接跑 cbba_node（現在）還是地面站代理（文件待確認問題） |
+| 2-1b：無人機的 CBBA | **12/04 使用者定：照 2-1b 第八節，UAV 加入同一個 Mesh、機上直接跑 cbba_node（現在的做法）**；經地面站或 Node-RED 橋接時才由地面站的代理節點替 UAV 出價——M4 接實機 Node-RED 時再看要不要做 |
+| track 的 duration_s | **12/04 使用者定：照 2-1b 範本 30 s**（aerial_overwatch，上限；後一棒看到目標就交接） |
 | 2-1b：無人機控制與場地 | 實機 `/MAV1/api/*`（Node-RED）vs SITL 的 PX4 offboard；室內 3 m、起降板 vs 模擬的戶外 8 m |
 
 ### 歷史紀錄（濃縮）

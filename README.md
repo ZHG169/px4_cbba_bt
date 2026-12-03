@@ -41,7 +41,7 @@ python3 docker/itest/itest.py group --dogs 3 --kill-existing
 bash docker/itest/run_m1_demo.sh
 ```
 
-**目前狀態（2026-12-01）**
+**目前狀態（2026-12-04）**
 
 | 項目 | 狀態 |
 |---|---|
@@ -55,7 +55,10 @@ bash docker/itest/run_m1_demo.sh
 | 狗的 B 模式：真 Nav2＋運動學身體（`--dog nav2`） | ✅ 11/29；`docs/dog_nav2_b_mode.md` |
 | **M2：九層檢查器**（`/gcs/validate`、`validate_task_spec`）；展開器也做前置條件鏈、禁區、安全距離、天花板 | ✅ 12/01；`registry/api.md` 2.1 |
 | 伯宇的狗 BT 對接（參數名、standoff、直接發 task_progress、改版時重讀 spec） | 我們的 patch 好了（`docker/dog/task_manager_1120.patch`）；等他換協定 5、停用 event_bridge；`docs/event_pipeline_unification.md` |
-| **M3**（12/31）：Gazebo 2 狗＋1 UAV、跟會動的目標、追蹤交接、UAV 缺席降級 | ⏳ 等伯宇的 dog_adapter（BT 共用、adapter 分平台） |
+| **M3 無人機部分**（12/02～04）：track 跟機上相機看到的會動目標、鎖定期間回報（incident_update）、追蹤交接（等後一棒 `depends_on_me` 的角色看到目標才結束；swarm_interfaces 2.18.0）、監視器 → 無人機的接手（對上監視器位置才跟、分不出先等、改版沿用追蹤狀態）、UAV 缺席降級（optional 空中角色略過，狗照樣做完） | ✅ itest `m1_s3_intrusion`、`m3_two_persons`、`m3_uav_absent`、`m3_uav_fails`；`docs/uav_adapter_plan.md` 第 5 節 |
+| 狗看得到彼此（B 模式的模擬光達＋Nav2 `others_layer`）、狗的前方相機看人（V60 的 86°、10 m）、走動目標的事件關聯（`track_source`、`associate.speed_mps`） | ✅ 12/04 itest `m3_dog_spots_intruder`；`docs/dog_nav2_b_mode.md` |
+| 照 2-1b 定的：track 上限 30 s；無人機在機上直接跑 cbba_node（經 Node-RED 橋接時才要地面站代理，M4 再看） | ✅ 12/04 |
+| **M3 剩下的**（12/31）：狗跑共用 BT（`ExecuteStep`、看 gate）＋dog_adapter，才驗得到交接時機、狗靠 `skip_satisfies` 放行 | ⏳ 等伯宇的 dog_adapter（BT 共用、adapter 分平台） |
 | M4：實機無人機（Node-RED 的 `/MAV1/api/*`，Oliver 的 drone_nodered）、真的 V60 | ⏳ |
 
 設計文件：`ros2_ws/src/cbba_core/doc/cbba_m0_contract.md`（合約）、`cb4_design.md`（團隊協同、協同出價）、`formula/tdr_design.md`（出價公式）、
@@ -186,6 +189,9 @@ python3 docker/itest/itest.py uav                          # UAV 整串 U1～U6�
 # 主要展示：yard、例行巡邏、巡檢需求、火警、入侵、人工指派（M1 驗收）；狗：fake（方塊）、bt（伯宇的 BT＋假 Nav2）、nav2（B 模式）
 python3 docker/itest/itest.py demo --world yard --scenario patrol_events --seed 7 --dog nav2 --kill-existing
 bash docker/itest/run_m1_demo.sh                           # M1 展示三情境：m1_s1_uav、m1_s2_fire、m1_s3_intrusion
+# M3（12/02～04）：同一行換 --scenario；m3_two_persons（旁邊有路人，T1 接手對不對）、m3_dog_spots_intruder（監視器看不到的禁區、
+# 入侵者一直走，E3 每個入侵者一個事件）、m3_uav_absent（沒有無人機）、m3_uav_fails（追到一半電量耗盡），F1 不卡住、Z2 狗之間不重疊
+python3 docker/itest/itest.py demo --world yard --scenario m3_uav_fails --seed 7 --dog nav2 --kill-existing
 python3 docker/itest/itest.py group --dogs 3 --kill-existing         # 團隊 CBBA＋事件流水線（31 項）、group.mp4
 ```
 
