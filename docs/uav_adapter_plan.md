@@ -332,3 +332,27 @@ dog52 看到目標 → 交接、return_to_dock → 回到巡邏（D5 PASS）。T
 測試：`test_step_executor` +1 `TrackHandoverNeedsUniqueMatchNearCameraPosition`（兩個人分不出 → 不跟；路人走開 → 1 s 後接手 7；改版移 2 m → 沿用；
 改版離目標 20 m → 重新接手）、`test_skeleton` +1 `TrackRevisionDoesNotRepeatLocalize`、`test_incident_manager` +1、`test_expander`（改期望）。
 
+### 5.5 狗看得到彼此、狗的前方相機看人（12/03 寫好、待測）
+
+`m3_two_persons` 的影片裡 dog1、dog2 重疊（最近 0.15 m）：dog1 做完 observer 回到巡邏，A1 剛好是 dog2 站著的 front 觀察點 (-10, 7.5)，
+B 模式的 Nav2 看不到別隻狗。照 `docs/reference` 伯宇 `v60_sim` 的 `others_cloud.py` 的想法補上（細節 `docs/dog_nav2_b_mode.md` 已知限制）；
+同時加狗的前方相機看人（伯宇那邊沒有），新情境 `m3_dog_spots_intruder`：入侵者走進兩台監視器都看不到的 Z_HV_B 西半段，
+由巡邏的 dog1 發現。itest 新檢查：**Z2** 狗之間機身不重疊（中心距離 ≥ 0.9 m）、**E3** 每個入侵者第一筆偵測的來源（`found_by: dog` 時要是狗）。
+
+**第一次 itest（12/03）**：`20261203_152047_demo`（m3_dog_spots_intruder）9／10——狗的前方相機有用（三隻都看到 P1、偵測進閘道），
+但 **E3 FAIL：uav1 的例行巡邏經過 B 排西半段，比狗早 4.6 s 看到**（情境位置沒算到無人機巡邏，待決定：換位置或放寬 E3）；
+另外**同一個入侵者成立了兩個事件**（ev_1 用 uav1 的機上編號 8001，無人機交接離開後狗的 9001 進來，編號不同又超過 dt_s → 開了 ev_2，
+派了兩組角色）。修：事件記下 track_id 的來源（`EventRecord::track_source`），**只有同一個來源的編號不同才算另一個目標**，不同來源照位置併
+（`test_incident_manager` +1 `DifferentSourceTrackIdsStillAssociateByPosition`，29 項全過）。`20261203_153355_demo`（m3_two_persons）8／8，
+dog52 在無人機跟上前就拍到 → 交接不報里程碑那條路有走到；Z2 兩輪都過（10.4、13.4 m），但都沒有兩隻狗走到同一點，避開彼此還沒實際驗到。
+
+**第二次 itest（12/03，`20261203_171454_demo`）**：E3 PASS（這次 dog1 比無人機早看到），但**同一個入侵者三個事件**——track_source 的修正有生效，
+是位置關聯過不了：dog1 在 (-25, 2.5) 看到後轉身，7 s 後 uav1 在 3.6 m 外看到（> r_m 3 m）→ ev_2；再 16 s 後 dog2 在 8 m 外 → ev_3。
+之前都有固定監視器一直看著、事件位置持續更新，所以沒遇到。修：註冊表 `associate` 加 `speed_mps`、`max_gap_s`（可省略，預設 0、10），
+關聯半徑 = r_m ＋ speed_mps ×（離事件上一筆偵測的秒數，最多 max_gap_s）；perimeter_intrusion 1.5 m/s（最大 18 m），火等不動的照舊。
+`test_incident_manager` +1 `MovingPersonSeenIntermittentlyStaysOneEvent`（30 項）、`test_registry` 16、`test_expander` 18 全過，隔離編譯零警告。
+
+**12/04 使用者**：E3 原本要求「狗先看到」，要挑只有狗看得到的位置才會過——那是為了測而測（無人機剛好巡過就先發現是對的）。
+改成 **E3 每個入侵者只成立一個事件**（兩個以上 FAIL，前兩輪的重複派遣會在這裡抓到），誰先看到、還有誰看到只列出；拿掉 `found_by`。
+入侵者改成一直走動（Z_HV_B 北側 x −30 → 5 → −20，約 120 s，不出禁區），讓不同機器人斷斷續續看到、測事件位置的關聯。
+

@@ -68,7 +68,7 @@ approach_needs_approval、high_voltage_zone）、`findings`、`note`。
 ## event_types.yaml
 
 格式照原文第七節：`event_types:` 底下「名稱 → 內容」，欄位 `category`（template／open）、`detectors`、`trigger`（zone_attr、
-time_rule）、`accumulate`（lambda、theta_on、theta_off、min_duration_s）、`associate`（dt_s、r_m；2026-11-27 起 dt_s 只用在雙方 track_id 不同時）、`vlm`（prompt_id、samples、
+time_rule）、`accumulate`（lambda、theta_on、theta_off、min_duration_s）、`associate`（dt_s、r_m；2026-11-27 起 dt_s 只用在雙方 track_id 不同、而且是同一個來源時；speed_mps、max_gap_s〔2026-12-03，可省略〕：會動的目標半徑 = r_m ＋ speed_mps × 離上一筆偵測的秒數〔最多 max_gap_s〕）、`vlm`（prompt_id、samples、
 timeout_s）、`cost`（miss、false）、`locate`、`default_rule`、`priority`（P0～P3）、`requires_approval`。
 我們加的：最上面的 `detectors:` 表（每個偵測器的 labels、source_kinds、min_score、status），事件的 `object_class`、`expires_s`、`status`。
 

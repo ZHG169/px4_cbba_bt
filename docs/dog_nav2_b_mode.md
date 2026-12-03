@@ -46,7 +46,14 @@ python3 docker/itest/itest.py demo --world yard --scenario patrol_events --seed 
   B 模式只有伯宇的 BT 和 Nav2 是真的，身體是我們的 Python 替身。所以這裡踩到的 TF 延遲（下面「第一次跑踩過的」第三列）
   是替身自己的問題，不代表他們的系統會有或不會有；狗本身的表現要 C 模式才測得到。
 - 身體沒有腿、沒有物理：步態、轉彎半徑、站不站得穩，要 C 模式（伯宇的腿式模擬）才驗得到。
-- 別隻狗不當障礙（沒有感測器）：兩隻狗可能重疊穿過，和方塊時一樣。
+- ~~別隻狗不當障礙~~（2026-12-03 補上）：身體依別隻狗的 `/<ns>/odom` 發模擬光達 `/<ns>/others_scan`（LaserScan、720 束、8 m，
+  別隻狗是半徑 0.45 m 的圓，`fake_nav_body.py --others`），local／global costmap 加 `others_layer`（ObstacleLayer，inf 的那束沿路清掉
+  舊位置）。照伯宇 `v60_sim/scripts/others_cloud.py` 的想法（他用 STVL＋環形點雲；我們的 Nav2 沒有 STVL）。起因：
+  `20261203_130045_demo` dog1 巡邏回 A1 時開進站在同一點（入侵範本的 front 觀察點）的 dog2，最近 0.15 m。itest 加 Z2（狗之間機身不重疊）。
+- 狗的前方相機看人（2026-12-03）：`fake_nav_body.py --persons <world_now.json>`，身體朝向 ±43°、10 m（V60 的 camera.xacro：
+  水平 1.50 rad、640 px）內的人 → `/<ns>/detection`（source `robot_camera:<ns>/front_cam`、track_id 2000＋人的編號），
+  狗的 cbba_node 轉閘道。只看角度、距離，不算遮蔽。伯宇的 bt_ws 沒有狗相機的人員偵測（他的 `intruder_watch.py` 只用固定監視器，
+  還把狗本身過濾掉）。
 - 參數是第一版（速度照 `dog.speed`、inflation 0.7 m、robot_radius 0.45 m），跑過再調。
 
 ## 第一次跑踩過的（2026-11-29，最後 `docker/itest/out/20261129_154917_demo` 全過、三隻狗各約 30 次導航 0 失敗）
