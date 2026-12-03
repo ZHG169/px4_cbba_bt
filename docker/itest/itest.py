@@ -3792,9 +3792,14 @@ class DemoSuite(UavSuite):
                            for t in [self.manual_done_t(m)] if t]
         # 做完任務後要時間回到巡邏（2026-12-03：入侵範本的空中角色做完 return_to_dock 會降落，自動起飛、爬升約 30 s 再飛回巡邏點；
         # 測試迴圈在任務都做完時就結束，馬上判會判成「沒有回到巡邏」）→ 最多再等 120 s
-        run.until(lambda: all(not ends_of(v) or visits(v, max(ends_of(v))) for v in self.env.ids), 120.0)
+        failed_uav = (plan.get("uav_fail") or {}).get("uav")
+        run.until(lambda: all(v == failed_uav or not ends_of(v) or visits(v, max(ends_of(v))) for v in self.env.ids), 120.0)
         rows, ok = [], True
+        failed = (plan.get("uav_fail") or {}).get("uav")
         for v in self.env.ids:
+            if v == failed:   # 情境故意讓它電量耗盡、返航（uav_fail，2026-12-04）：不會再巡
+                rows.append(f"{self.env.name(v)} 模擬電量耗盡、返航（不算）")
+                continue
             seen = visits(v, t0)
             ends = ends_of(v)
             back = visits(v, max(ends)) if ends else seen
@@ -4043,6 +4048,58 @@ class DemoSuite(UavSuite):
                         (f"；降級 → {', '.join(e.get('children'))}" if e.get("children") else "") +
                         ("" if good else "【沒處理好】"))
         self.res.add("E2", "處置：每個事件照規劃器選的範本派出角色、做完", "PASS" if ok else "FAIL", "；".join(rows))
+
+    def uav_fail_watch(self, plan, t0, sc):
+        """uav_fail（2026-12-04，M3 第 5 項：追到一半出事）：情境檔 {"after_s": 秒} —— 第一台拿到 track 任務（空中監看角色）的無人機，
+        拿到後 after_s 秒把它的 PX4 模擬電池改成幾秒內耗盡（SIM_BAT_DRAIN 5 s、最低 5%）→ 電量 ≤ min_battery（20%）→ adapter 返航、
+        手上的步驟回 E_LOW_BATTERY → 任務交回 CBBA；沒有別台能做時 optional 角色由閘道略過，狗的 wait_for 照 skip_satisfies 放行"""
+        cfg = sc.get("uav_fail")
+        if not cfg or plan.get("uav_fail"):
+            return
+        f_id = self.cfg["fields"]["task_id"]
+        for e in self.run.events:
+            if e["kind"] != "assigned" or not e["msg"].get(f_id) or '"track"' not in str(e["msg"].get("spec", "")):
+                continue
+            if time.time() - e["t"] < float(cfg.get("after_s", 15.0)):
+                return
+            vid = e["uav"]
+            binp = "/opt/PX4-Autopilot/build/px4_sitl_default/bin/px4-param"
+            self.env.exec(self.env.sim(), f"{binp} --instance {vid} set SIM_BAT_MIN_PCT 5 ; "
+                                          f"{binp} --instance {vid} set SIM_BAT_DRAIN 5")
+            plan["uav_fail"] = dict(uav=vid, t=time.time(), task_id=int(e["msg"][f_id]))
+            self.reply(f"  {time.time() - t0:5.1f} s  {self.env.name(vid)} 追蹤中出事：模擬電池耗盡 → 應該返航、交回任務")
+            return
+
+    def check_degrade(self, plan):
+        """F1（2026-12-04，M3 第 5 項：UAV 缺席降級）：情境有 uav_absent／uav_fail 時，入侵事件不能因為沒有無人機卡住——
+        optional 的空中角色可以略過、取消，必要角色（狗）都要做完。列出缺席的、出事的那台的回報、空中角色最後的狀態"""
+        absent, fail = plan.get("uav_absent") or [], plan.get("uav_fail")
+        if not absent and not fail:
+            return
+        rows = []
+        if absent:
+            rows.append(f"不參與 CBBA：{', '.join(self.env.name(v) for v in absent)}")
+        if fail:
+            res = [e for e in self.run.events if e["kind"] == "result" and e["uav"] == fail["uav"] and
+                   int(e["msg"].get(self.cfg["fields"]["task_id"]) or 0) == fail["task_id"] and e["t"] >= fail["t"]]
+            rows.append(f"{self.env.name(fail['uav'])} 電量耗盡後回報：" +
+                        (f"{'成功' if res[0]['msg'].get('success') else '失敗'}「{res[0]['msg'].get('detail', '')}」" if res
+                         else "沒有回報"))
+        optional = self.optional_roles()
+        ok = True
+        for eid, e in sorted(self.gcs.events_now().items()):
+            if e.get("event_type") != "perimeter_intrusion" or "-fb" in eid:
+                continue
+            roles = list(zip(e.get("roles") or [], [int(t) for t in e.get("task_ids") or []], e.get("role_states") or []))
+            air = [f"{r} {s}" + ("（做完）" if t and self.role_done(t) else "") for r, t, s in roles
+                   if r in optional.get(e.get("rule"), set())]
+            must = [(r, t, s) for r, t, s in roles if r not in optional.get(e.get("rule"), set())]
+            done = all(s == "DONE" or (t and self.role_done(t)) for r, t, s in must)
+            ok = ok and done and e.get("state") in ("AWAITING_REVIEW", "RESOLVED")
+            rows.append(f"{eid} {e.get('state')}：空中 {', '.join(air) or '—'}；必要角色 " +
+                        ("都做完" if done else "沒做完：" + ", ".join(f"{r} {s}" for r, t, s in must
+                                                                  if not (s == "DONE" or (t and self.role_done(t))))))
+        self.res.add("F1", "UAV 缺席降級：沒有無人機也不卡住", "PASS" if ok else "FAIL", "；".join(rows))
 
     def check_track_handover(self, plan):
         """T1（2026-12-02，M3 第 4 項）：無人機 track 接手的機上目標是入侵者，不是路人（bystander）。
@@ -5376,9 +5433,16 @@ class DemoSuite(UavSuite):
                   "、".join(f"{u['ns']}（{u['id']}）在 ({u['start_xy'][0]:g}, {u['start_xy'][1]:g})" for u in units))
         print("  全部起飛到巡檢高度；懸停 3 s 後同時啟動三台的 cbba_node" + ("和假狗" if plan["dog"] else ""))
         run.sleep(3.0)
-        for vid in ids:
+        # uav_absent（2026-12-04，M3 第 5 項：UAV 缺席降級）：這些無人機照常起飛、巡邏，但 cbba_node 不啟動＝不在機隊裡
+        # （不出價、不收任務、機上偵測也送不出去），入侵範本的 optional 空中角色沒有能做的載具
+        absent = {int(v) for v in sc.get("uav_absent") or []}
+        plan["uav_absent"] = sorted(absent)
+        present = [v for v in ids if v not in absent]
+        for vid in present:
             env.exec(env.uav(vid), f"touch {gate}")
-        up = run.until(lambda: all(v in run.assigned for v in ids), 20.0)
+        if absent:
+            print(f"  不參與 CBBA（缺席）：{', '.join(env.name(v) for v in sorted(absent))}")
+        up = run.until(lambda: all(v in run.assigned for v in present), 20.0)
         print(f"  CBBA {'上線' if up else '20 s 內沒有全部上線'}；等 {d['start_delay']:.0f} s（互相連上）後建立固定任務")
         run.sleep(d["start_delay"])
         recording = rec["on"]
@@ -5469,6 +5533,7 @@ class DemoSuite(UavSuite):
             run.read()
             self.pipeline_watch(plan, t0)
             self.dog_watch(plan, t0)
+            self.uav_fail_watch(plan, t0, sc)
             self.dog_restart_watch(plan, t0)
             self.marker_watch(plan, t0)
             self.blackout_watch(plan, t0)
@@ -5586,6 +5651,7 @@ class DemoSuite(UavSuite):
         self.check_detection(plan, t0)     # E1、E2（2026-11-30）取代 D2～D4、D8、D9：照實際的事件判斷
         self.check_track_handover(plan)    # T1（2026-12-02，M3 第 4 項）
         self.check_first_seen(plan)        # E3（2026-12-03；12/04 改成「每個入侵者一個事件」）
+        self.check_degrade(plan)           # F1（2026-12-04，M3 第 5 項）
         self.check_events(plan, t0)
         self.check_dog_zones()
         self.check_dog_spacing(t0)

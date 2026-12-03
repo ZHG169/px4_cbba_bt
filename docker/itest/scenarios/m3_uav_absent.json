@@ -1,0 +1,27 @@
+{
+  "_說明": "M3 第 5 項（2026-12-04）：UAV 缺席降級①——一開始就沒有無人機。python3 docker/itest/itest.py demo --world yard --scenario m3_uav_absent --seed 7 --dog nav2。入侵同 m1_s3_intrusion（P1 在 Z_HV_A 北側沿 y = 17.5 從 x −20 走到 0，cam_n 看得到）；三台無人機照常起飛、巡邏，但 cbba_node 不啟動（uav_absent）＝不在機隊裡。入侵範本的空中監看是 optional：沒有能做的載具 → 閘道略過（O1）；front／rear 的 wait_for target_localized 照 skip_satisfies 放行，狗照樣包夾。F1：事件不卡住、必要角色都做完。",
+  "uav_absent": [
+    1,
+    2,
+    3
+  ],
+  "intruders": [
+    {
+      "name": "P1",
+      "path": [
+        [
+          -20.0,
+          17.5
+        ],
+        [
+          0.0,
+          17.5
+        ]
+      ],
+      "speed": 0.5,
+      "stay": 20,
+      "at": 30
+    }
+  ],
+  "timeout": 600
+}

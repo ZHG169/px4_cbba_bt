@@ -48,9 +48,10 @@ rules:
         steps:
           - {action: go_to}
           # duration_s 是上限（2026-12-02，M3 追蹤交接）：跟到在等它的 front／rear 看到目標（has_observation）就交接結束；
-          # 狗一直沒到才跟滿。交接後照 2-1b 的範本回起降點（return_to_dock：飛回 → 降落）。
+          # 狗一直沒到才跟滿。值照 2-1b 範本的 30 s（2026-12-04 使用者：照任務規劃 PDF；12/02～03 曾用 90）。
+          # 交接後照 2-1b 的範本回起降點（return_to_dock：飛回 → 降落）。
           # object 照 2-1b 寫 person:{incident.track_id}（第一棒監視器的追蹤編號，例如 person:trk_3；沒有編號時是 person）
-          - {action: track, object: "person:{incident.track_id}", params: {duration_s: 90}}
+          - {action: track, object: "person:{incident.track_id}", params: {duration_s: 30}}
           - {action: return_to_dock}
       - role: front
         platform: quadruped

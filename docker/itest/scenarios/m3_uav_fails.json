@@ -1,0 +1,29 @@
+{
+  "_說明": "M3 第 5 項（2026-12-04）：UAV 缺席降級②——追到一半出事。python3 docker/itest/itest.py demo --world yard --scenario m3_uav_fails --seed 7 --dog nav2。入侵同 m1_s3_intrusion；機隊只有 uav1（uav2、uav3 uav_absent），uav1 拿到空中監看後 15 s（uav_fail.after_s）模擬電池耗盡 → 返航、手上的步驟 E_LOW_BATTERY、任務交回 CBBA；沒有別台能做 → optional 角色由閘道略過，狗照樣做完。F1：事件不卡住、必要角色都做完，列出 uav1 的回報；D5 不算 uav1。",
+  "uav_absent": [
+    2,
+    3
+  ],
+  "uav_fail": {
+    "after_s": 15
+  },
+  "intruders": [
+    {
+      "name": "P1",
+      "path": [
+        [
+          -20.0,
+          17.5
+        ],
+        [
+          0.0,
+          17.5
+        ]
+      ],
+      "speed": 0.5,
+      "stay": 20,
+      "at": 30
+    }
+  ],
+  "timeout": 600
+}
