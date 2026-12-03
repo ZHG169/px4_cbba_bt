@@ -222,7 +222,7 @@ optional 角色由執行者結束、站位由規劃器算），驗收要看改�
 | 1 | **track 跟會動的目標**：機上相機的偵測 | ✅ 12/02 單元（5.1） |
 | 2 | 鎖定期間送 `incident_update`（目標移動 ≥ 3 m、最短 1 s）→ 事件改版、狗的目標跟著換 | ✅ 12/02 單元（5.2） |
 | 3 | 追蹤交接：後一棒（狗）的角色到 `has_observation`／`target_locked` 才結束 track | 12/02 寫好、待測（5.3） |
-| 4 | 監視器 → 無人機：機上目標對上事件位置（監視器的 track_id）才算接手 | 還沒做 |
+| 4 | 監視器 → 無人機：機上目標對上事件位置（監視器的 track_id）才算接手 | 12/02 寫好、待測（5.4） |
 | 5 | UAV 缺席降級的情境（一開始沒有無人機、追到一半出事） | 還沒做 |
 
 ### 5.1 第 1 項：track 跟機上相機看到的目標（12/02）
@@ -285,3 +285,50 @@ optional 角色由執行者結束、站位由規劃器算），驗收要看改�
   單獨重跑 `20261202_171449_uav` U6 PASS（uav1 斷線 → uav2，2.4 s，完成）。
 - **測試**：`test_skeleton` 的 `TrackHandsOverWhenSuccessorObservesTarget`；整合照 5.1 的 `m1_s3_intrusion`：`stack_uavN.log` 的
   「追蹤交接：同組角色 1 或 2（機號 5x）已看到目標」「交接、結束追蹤」、之後 return_to_dock 降落；閘道 log 的「incident 接受」。
+
+### 5.4 第 4 項：監視器 → 無人機的接手（12/02 寫好、待測）
+
+交接鏈「固定攝影機 → UAV → 狗」的第一棒。原本：無人機挑「同類、離事件位置最近、8 m 內」的機上目標**馬上**跟，沒有確認是不是監視器在追的那個；
+aerial_overwatch 是 `retarget: false`，派出後監視器看到人走了，無人機拿到的還是派遣當下的位置；事件的 `track_id` 被任何偵測覆蓋（無人機機上的
+8001 會蓋掉監視器的編號），範本的 `person:{incident.track_id}` 也跟著換。
+
+| 改哪裡 | 內容 |
+|---|---|
+| event_manager（`IncidentManager::onDetection`） | 事件的 `track_id` 是第一棒（固定攝影機、VMS）的編號：`robot_camera:` 來源的偵測在事件已經有編號時不覆蓋（`test_incident_manager` +1 `RobotCameraKeepsTheFixedCameraTrack`） |
+| 範本（`event_rules.yaml` 的 aerial_overwatch） | `retarget: true`：監視器看到人走了 > 3 m 就改版、參考位置送到無人機（itest group 的 G6、`test_expander` 的 `RevisionChangesOnlyMovedRoles` 跟著改：空中也改版、observer 不改）；track 的 object 照 2-1b 寫 `person:{incident.track_id}`（例如 `person:trk_7001`） |
+| adapter：接手（`UavStepExecutor::trackTarget`） | 還沒跟上時：候選 = 同類、新鮮、離參考位置（goal 的 location＝監視器看到的最新位置）`track_handover_radius` 4 m 內；兩個以上、最近兩個離參考位置的差 < `track_ambiguity_m` 1.5 m → 分不出來，先不跟、在參考位置上空等（log「分不出」）；唯一的候選、同一個機上編號連續 `track_confirm_s` 1 s → 接手（log「track：接手 trk_N：機上相機的 person（機上編號 K）離參考位置 d m」）。接手後照舊跟同一個機上編號、換號時 8 m 內找最近的 |
+| adapter：改版沿用（`UavStepExecutor::start`） | 手上是同一個任務、同一步的 track，新的 goal（BT 因改版重送）→ 舊的 goal 照樣結束（CANCELED），但接手、鎖定、逾時沿用，只換參考位置；新的參考位置離正在跟的目標 > `track_assoc_radius` 8 m → 跟錯了，重新接手（log「跟錯了」）。參數都開成 adapter 的 ROS 參數 |
+| BT（`ExecuteStep`） | 同一個 track 改版重送時沿用回報狀態（`TrackMemo`）：不重報 target_locked、目標沒再動 3 m 不重送 incident_update（否則每次改版閘道都多改一版） |
+| itest | 情境 `m3_two_persons`（P1 入侵者＋W1 路人 `bystander: true`，禁區外 1.5 m 並排走 7 m 再往北離開；Gazebo 灰藍色方塊）；入侵者的 `bystander` 不算進 E1；新檢查 **T1**：從 `stack_uavN.log` 的「接手」讀機上編號（= 1000 + 人的 track），跟到路人就 FAIL |
+
+**第一次 itest（12/02）**：`20261202_180840_demo`（m3_two_persons）全 PASS、**T1：uav1 接手 P1（機上 8001），沒跟到路人**；
+`20261202_182011_group` 31／31（G6 照新期望）；`20261202_183630_demo`（m1_s3_intrusion）8／8。log 裡兩個問題，已修、待測：
+1. **改版時沒有沿用追蹤狀態**（uav1 15 s 內「接手」3 次、沒有「改版，參考位置」）：BT 改版時哨兵**先 halt、取消舊的 goal** 才送新的，
+   adapter 拿到新 goal 時手上已經沒有 track（單元測試直接送新 goal，沒抓到）→ adapter 記下被取消的 track（任務、步驟、時刻），
+   `track_resume_s` 3 s 內又來同一步就沿用（`test_step_executor` 補「先取消再送」、超過 3 s 當新的一步）。
+2. **E2「aerial_overwatch DONE，事件紀錄停在 ACTIVE」**：空中角色交接後要回起降點降落，比狗晚約 25 s 完成，那時事件已經 AWAITING_REVIEW，
+   event_manager 不看角色狀態 → 等值班時照樣記下角色的結束（DONE／CANCELLED／SKIPPED），事件狀態不變（`test_incident_manager`
+   `AwaitingReviewWaitsForOperator` 補一段）。
+
+**第二次 itest（12/03，`20261203_115507_demo`，m3_two_persons）**：上面兩點都生效——「接手」只一次，之後兩次改版都是
+「改版，參考位置更新」；E2 的空中角色記成 DONE；T1 PASS。D5 FAIL 是**檢查太早**：uav3 交接後 return_to_dock 降落，
+自動起飛（爬升 27 s）再飛回 N2 要約 54 s，測試迴圈在任務都做完時就打分數 → `check_routine` 先等（最多 120 s）做過任務的每台回到巡邏點再判。
+
+**第三次 itest（12/03，`20261203_124521_demo`，7／7）**：第一次碰到「分不出」——uav3 到場時 P1、W1 並排，log「參考位置附近有 2 個
+person（8001、8002），分不出…先在參考位置上空等」，T1 INFO（沒有接手）。不到 1 s 後 dog50（狗的 BT 不看 gate，沒等定位就拍）先看到
+目標 → 無人機交接結束。兩個問題，已修、待測：
+1. **沒跟上卻報了 target_locked、has_observation**：交接時 BT 照樣補報 → 改成自己沒跟上過（沒報過鎖定、最後的 feedback 也不是鎖定）
+   就不報里程碑、不送 incident_update，只結束這一步（`trackDone` 的 `claim`；`test_skeleton` +1 `TrackHandOverBeforeLockClaimsNothing`）。
+2. **Gazebo 的入侵者、路人方塊都沒生出來**：`intruder_actor.py` 加顏色時寫錯變數（`args` → `a`），NameError。偵測不受影響
+   （監視器、機上相機的模擬讀 itest 寫的人員位置）。
+
+**第四次 itest（12/03，`20261203_130045_demo`，8／8）**：整條「監視器 → 無人機」照設計走完：uav3 到場兩個人並排 →「分不出」先等 →
+監視器位置改版（-12.3, 17.5）→ 路人走開，1 s 後接手 P1（機上 8001，離參考位置 0.5 m）→ 之後兩次改版沿用追蹤狀態（-8.5、-5.2）→
+dog52 看到目標 → 交接、return_to_dock → 回到巡邏（D5 PASS）。T1 PASS。
+
+已知限制（合理就好，先不做）：參考位置只在監視器看到人走了 > 3 m 才更新（event_manager 的 retarget_m），路人剛好站在舊的參考位置上、入侵者已經走遠時，
+無人機還是可能接手到路人；之後要更準就讓 event_manager 把監視器 track 的位置（不改版）直接送到無人機。
+
+測試：`test_step_executor` +1 `TrackHandoverNeedsUniqueMatchNearCameraPosition`（兩個人分不出 → 不跟；路人走開 → 1 s 後接手 7；改版移 2 m → 沿用；
+改版離目標 20 m → 重新接手）、`test_skeleton` +1 `TrackRevisionDoesNotRepeatLocalize`、`test_incident_manager` +1、`test_expander`（改期望）。
+
