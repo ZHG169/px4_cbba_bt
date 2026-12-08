@@ -20,8 +20,9 @@
 | [`gazebo_view_guide.md`](gazebo_view_guide.md) | 自己 | **Gazebo 視角調整**：錄影鏡頭（`gen_patrol_site.py`）和視窗鏡頭（`px4_sitl.sh`）、pose 怎麼算、從視窗讀出鏡頭位置、錄一段確認 | 2026-10-19 |
 | [`cbf_nonlinear_report.html`](cbf_nonlinear_report.html) → `reports/cbf_nonlinear_control_20261025.pdf` | 自己、老師 | **無人機避碰（非線性控制觀點）**：系統模型、安全集合與 CBF、二階 CBF（剎車距離）、責任分配 ρ、CBF-QP、延遲餘量、路權＋VO 的監督式名目控制、參數、單元測試與 SITL 結果、限制；文獻依記憶整理，引用前要核對 | 2026-10-25；改 HTML 後用 Chrome 重新轉 PDF |
 | [`event_pipeline_unification.md`](event_pipeline_unification.md) | 狗端（伯宇） | **事件流水線統一**：event_bridge → swarm_events；保留伯宇的 BT、相機 L1、底層、Nav2、警戒台；他要改的（A 接上、B 換版、C BT 協同、D 實機安全）、我們要先做的 R1～R8、要一起決定的 Q1～Q5 | 2026-11-23 提案 |
-| [`uav_adapter_plan.md`](uav_adapter_plan.md) | 無人機端 | **uav_adapter 與 BT 改走 Action**（2-1b M1 第二步，做法 A）：第一步 adapter 的介面、動作、平台狀態、SITL 測法；第二步 BT 的改法、要決定的事、對 itest 的影響；第三步 patrol、track | 2026-11-26 |
-| [`dog_nav2_b_mode.md`](dog_nav2_b_mode.md) | 狗端 | **狗的 B 模式**：真 Nav2（地圖、keepout、RPP）＋運動學身體，取代方塊的假 Nav2；`--dog nav2` | 2026-11-29 |
+| [`uav_adapter_plan.md`](uav_adapter_plan.md) | 無人機端 | **uav_adapter 與 BT 改走 Action**（2-1b M1 第二步，做法 A）：第一步 adapter 的介面、動作、平台狀態、SITL 測法；第二步 BT 的改法、要決定的事、對 itest 的影響；第三步 patrol、track；**第 5 節 M3**（跟會動的目標、追蹤交接、監視器 → 無人機接手、UAV 缺席降級、狗看得到彼此、Nav2 監看、任務點太近） | 2026-12-08 |
+| [`dog_nav2_b_mode.md`](dog_nav2_b_mode.md) | 狗端 | **狗的 B 模式**：真 Nav2（地圖、keepout、RPP）＋運動學身體，取代方塊的假 Nav2；`--dog nav2`；Nav2 啟動與監看 `nav2_up.sh`、狗看得到彼此、前方相機看人 | 2026-12-08 |
+| [`gr_sim_integration.md`](gr_sim_integration.md) | 狗端 | **gr_sim（V60 真實步態模擬）**：是什麼、現況的問題（放在我們 repo、兩套同時開、和我們的環境沒連接）、建議的三步整合 | 2026-12-08 |
 | [`dog_side_guide.md`](dog_side_guide.md) | 狗端（伯宇） | **狗端怎麼接上這一套**：四個接點、換版（協定 5、介面 2.16.0、BT 的 patch）、地面站與每隻狗的啟動、Nav2 禁區、警戒台要改的、驗收步驟、常見問題 | 2026-12-01 |
 | [`l5_l6_plan.md`](l5_l6_plan.md) | 自己 | **事件流水線 L2～L6**的規劃、決定與實作細節；使用方法在 `ros2_ws/src/swarm_events/README.md` | 已實作 |
 | [`reports/`](reports/) | 對外 | 某一天的進度快照（PDF），不再修改 | 快照 |

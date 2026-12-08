@@ -376,3 +376,60 @@ front dog51、observer dog50、rear dog52 都做完，事件 AWAITING_REVIEW。`
 49.9 s 模擬電池耗盡 → 回報「E_LOW_BATTERY 低電量返航」，空中監看 CANCELLED，狗三個角色都做完。
 限制：狗的 BT 現在不看 gate，所以「狗靠 skip_satisfies 放行」這段沒有真的被驗到（狗本來就不等）；換共用 BT 後再驗。
 
+### 5.7 Nav2 啟動與監看、任務點太近（12/07～08）
+
+**Nav2 啟動搬出 itest**：`docker/dog/nav2_up.sh <ns> <參數檔>`——啟動、等「Managed nodes are active」、失敗或 45 s 沒好就重開（最多 3 次）；
+好了之後每 2 s 看 launch 和 8 個節點，少了就整套重開（最多 5 次）。itest（config 的 `dog.nav2_start`）、手動都用它；itest 的
+`nav2_bringup` 只等「Nav2 好了」；結束時先停 `nav2_up.sh` 再停 Nav2（不然會被它重開）。說明在 `docs/dog_nav2_b_mode.md`。
+
+**任務點不同但太近 → agent 反覆避讓、晃動**（使用者 12/07：照任務規劃 PDF）。PDF 的依據：2-1 驗收情境 8「目標在禁區或牆內 → 移到可達觀察點」
+（Planner 重新配置站位）、情境 5「兩事件同時 → 依優先級分配，P0 先處理」（挪不開時排先後）；**agent 之間的間距 PDF 沒有**，使用者定 2 m
+（無人機、狗都是；沿用避碰參數：無人機 miss_clearance 1.5 m、狗機身 0.9 m＋膨脹 0.7 m）。
+
+| 哪裡 | 做法 |
+|---|---|
+| 展開器（`expander.cpp`） | `ExpandOptions::occupied`（別的事件還開著的角色站位）＋同一組前面的角色：同平台（任一邊是 any 也算）的站位要隔 `station_separation_m` 2 m。有 standoff 的角色在目標周圍找（`standPoint` 多一個條件）；沒有 standoff 的（站位＝觀察點）往外繞圈找，最遠 5 m（`kStationShiftMax`，再遠就看不到要看的東西）。挪不開 → 照原本的站位，`PlannedRole::blocked_by／blocked_task／blocked_priority` |
+| event_manager（Planner，在 GCS 和閘道一起） | 展開時帶 `occupied`（已送出注入的都算，回覆還沒回來的也算；暫緩的、結束的不算）。被擋住的角色：優先級比擋住它的高 → 照常注入（交給 CBBA 搶占）；同級或比較低、還沒注入過 → 先不注入（log「排在它後面」），擋住它的角色的任務結束（task_closed）→ 這個事件重新展開、注入。參數 `station_separation_m`（0 = 不檢查） |
+| itest | 情境 `m3_close_tasks`（三個巡檢需求同時、相距 1.5 m）；檢查 S1（列出「站位挪開」「排在它後面」；`expect_spacing` 而且什麼都沒發生 → FAIL） |
+| 測試 | `test_expander` +2（`StationsKeepApartFromOtherIncidents`、`StationBlockedWhenNoRoomToMove`），20 項、`test_incident_manager` 30 項，隔離編譯零警告 |
+
+限制：「排先後」由 event_manager 做（它在地面站、和閘道一起，注入前決定），不是閘道的 cbba_node 本身；event_manager 重開時暫緩的角色不會存檔。
+「挪不開」只在很擠的地方才會發生（空地繞 5 m 一定找得到），itest 的 m3_close_tasks 只測得到「挪開」，排先後靠單元測試的 blocked 標記，
+節點裡的暫緩、放行還沒有整合測試。
+
+**itest（12/07～08）**：
+- 第一批三輪的狗全部沒有導航：`nav2_up.sh` 的 `set -u` 讓 source `setup.bash`（讀沒定義的 COLCON_TRACE）直接中止，Nav2 沒啟動 → source 時先關 `set -u`。
+- 重跑：`20261207_211254_demo`（m3_close_tasks）9／9——ev_2 站位 (13.5, 22) → (14.00, 22.00)、ev_3 (12.75, 23.3) → (13.25, 24.17)，三個都做完（uav3、dog52…），無人機最近 1.78 m；
+  `20261207_212236_demo`（m3_dog_spots_intruder＋砍 v60 的 controller_server）：腳本 2 s 內發現、整套重開，導航斷約 5 s 後照常成功；
+  `20261207_213708_demo`（m3_two_persons）10／10。
+- 另外兩個修正：itest 結束時先停 `nav2_up.sh` 再停 Nav2（原本它留著，下一輪開始時又重開一套）；E3 只算有派遣過的事件
+  （212236 的 ev_2 是入侵者走離 18 m 以上成立的候選，證據消退 REJECTED、沒有派人，原本被算成重複）。
+
+
+### 5.8 情境模擬的調整（12/08，使用者看完四段影片後的意見；✅ 測過）
+
+| 意見 | 原因（查到的） | 改法 |
+|---|---|---|
+| 所有 agent 的標籤慢很多格 | Gazebo 錄影器收到開始指令後約 3 s 才真的開始錄（四輪都是影片比 t0～t1 的模擬時間短 3.0 s），`label_gazebo.py` 照開始指令對齊 → 標籤落後 3 s（45 格）。用狗起步時影片像素的變化驗證：照結束對齊差 0.5～1 s、照開始對齊差 3.5～4 s | `label_gazebo.py` 改成對齊**結束**（停止指令 t1～回覆 t1_stop 的中間），印出估到的開始延遲；itest 記 `record.t1_stop`；`demo_cameras.mp4` 的下視相機也用同一個開頭（`video_start`） |
+| 禁狗區太大、沒有禁飛區 | 變壓器三排、TC6、儲槽、控制室整區都是禁狗區（47 × 6 m 一排） | 使用者定：禁狗區＝起降區 Z_PADS＋中間那排隨機兩個相鄰設備（抽到 TB3、TB4 → `Z_NODOG_TB34`）；禁飛區＝中間那排另外兩個（TB1、TB2 → `Z_NOFLY_TB12`）＋儲槽（`Z_NOFLY_TANKS`）＋控制室（`Z_NOFLY_CONTROL`）；都是設備外加 1.5 m。zones.geojson **version 2**；原本的命名區域照舊（restricted、high_voltage 給入侵判定），只拿掉禁狗；新的小區域標 `keep_out: true`（只是平台禁入範圍，`zoneAt` 跳過，事件的所在區域照舊是 Z_HV_B 等；registry 檢查 keep_out 要有 no_entry、不能 restricted）。devices.csv：TB1、TB2、儲槽的無人機觀察點移到禁飛區外 |
+| （禁飛區要真的繞） | CBBA、展開器、TaskSpec 檢查只管目的地 | `uav_px4_bt/nofly.hpp/.cpp`：所有移動經過 `UavContext::moveTo` 時，直線穿過禁飛區 → 角落（外加 1 m）可視圖＋Dijkstra，飛路上第一個點；目標在禁飛區裡（track 的人走進去）→ 停在邊線外最近的點；自己在裡面 → 直接飛出去。adapter 讀 `zones_file`（`CBBA_SITE_DIR`）裡 no_entry 含 uav 的區域，參數 `nofly_clearance` 1 m。itest 給無人機 `CBBA_SITE_DIR`、`CBBA_REGISTRY_DIR`（cbba_node 照區域出價、adapter 繞行）；uav1 的巡邏 W3 → G1 會穿過 TB1、TB2，影片看得到繞行。Gazebo 禁飛區鋪藍色（`zone_overlay.py`），標籤、動畫的圖例同色。測試 `test_nofly`（6 項） |
+| 無人機全部起飛才開始出價，狗做得到嗎 | 無人機的 cbba_node 本來就等狗都好了才開（gate 檔），但每隻狗的 cbba_node 是自己 Nav2、BT 好了就先開，先好的先出價 | 狗的 cbba_node 改成全部狗都就緒後，和無人機的同一刻開始 |
+| 任務點太近：放大視角 | — | 情境檔 `zoom {x, y, width}`：跑完從 `gazebo.mp4` 裁出那一塊放大（`label_gazebo.py --crop`）→ `gazebo_zoom_labeled.mp4`。不另加鏡頭（使用者 12/08：第二台鏡頭讓 Gazebo 負擔變大）；原鏡頭 1 m 約 9 px，寬 24 m 放大約 6 倍會糊。M3 五個情境都加了 |
+| 任務點太近：右邊 agent 狀態只記到一台 | 三個巡檢需求都是 P2，P0～P3 每級只畫一張卡；Agent 表只認目前聚焦的那個事件，其他台顯示 Busy | 同一級同時開著多個事件 → 併成一張卡（「3 events: I1, I2, I3」）；Agent 表只要手上有任務就顯示角色與狀態 |
+| 監視器任務轉換看不到想表達的 | 狗的 BT 不看 gate：front／rear 到點就拍，一拍到無人機就交接（uav3 分不出 → 鎖定 → 交接只有 2.5 s） | ① **狗 BT 加 `WaitGate`**（`docker/dog/task_manager_1120.patch` 第 4 項，改在伯宇 11/20 版上）：CBBA 任務的步驟有 gate（spec 的 wait_for／sync，`teammates`）就先等、回報 BLOCKED／ARRIVED_WAITING——front／rear 到點後等無人機定位、兩隻都到才拍；UAV 缺席時空中角色略過＋`skip_satisfies` 放行。② 字幕（`build_story`：從 log 抓分不出、鎖定、交接、返航、略過、繞禁飛區、狗等 gate、派遣）進 `gazebo_labeled.mp4`（左上，藍色）與 `demo.mp4`（右下那行，6 s）。③ 路人 W1 標「路人」（原本標成入侵者）、畫固定監視器的範圍 |
+| 狗看到入侵者：是不是沒有 gate 所以任務不會放出來 | 任務有放出來（偵測後 2.1 s 注入 4 個角色、27 s 做完）；看不出來是因為狗不等 gate，直接做完 | 同上（WaitGate） |
+| UAV 降級看不到情境 | 缺席的 uav2、uav3 照樣起飛巡邏，只是 cbba_node 沒開，畫面上看起來三台都在 | 缺席的停在起降板、不起飛、不巡邏（`launch` 的 `grounded`；沒有路線檔 cbba_uav.sh 就不巡），標「缺席」、動畫的 Agent 表 Absent；返航、空中角色略過進字幕 |
+
+「空中角色略過」：入侵範本的 aerial_overwatch 是 optional（`optional: true`）。沒有無人機能做（O1，10 s）、或狗都做完了（O3）時，閘道送 TASK_CLOSE reason 4 把它關掉＝「略過」，事件照樣由狗做完；`skip_satisfies: true` 讓等它定位的 front／rear 的 gate 照樣開。
+
+要跑之前：uav 容器重編 7 個套件（cbba_node 讀 keep_out、adapter 的禁飛區）、`dog_bt.sh prepare && dog_bt.sh build`（WaitGate；`dog_src` 會被重建）。
+
+**12/08 的測試**：隔離編譯零警告、單元全過（含 `test_nofly` 6 項）、`zone_iface.sh` 12／12、`watch_iface.sh` 5／5；itest 四個情境
+`20261208_222738_demo`（m3_close_tasks 9／9）、`223925`（m3_two_persons 10／10）、`225256`（m3_dog_spots_intruder 10／10）、
+`230934`（m3_uav_fails 9／9），都看得到想表達的流程（字幕：狗到會合點等 → 無人機鎖定 → 狗開始拍 → 交接；UAV 缺席停在板上、電量耗盡返航、
+閘道略過空中角色後狗放行）。跑的過程修了：itest 結束時等 `nav2_up.sh` 真的退出（連跑時下一輪被擋）；F1 列出 cbba_node 先因電量撤銷指派的情況；
+E1 取最近的事件（I1～I3 原本都寫成 ev_1）；放大視角改成跑完從 gazebo.mp4 裁切（使用者：不加鏡頭）。
+
+**還沒解決**：Nav2 的 bt_navigator 偶爾等不到 controller_server 確認 follow_path（每輪 1～19 次），放寬 `default_server_timeout`
+500、`wait_for_service_timeout` 5000 ms 後只剩巡邏點跳過、沒有 CBBA 任務失敗（放寬前曾讓入侵的 rear 沒人接、整組降級：
+`20261208_211321_demo`）；controller_server 為什麼偶爾超過 1 s 才確認，還沒查。

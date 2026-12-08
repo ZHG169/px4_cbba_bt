@@ -16,6 +16,7 @@ B 模式介於兩者之間：**Nav2 是真的，身體是運動學的**（積分
 |---|---|---|
 | 地圖 | `docker/scripts/gen_nav2_map.py` | 從 `docker/gz/worlds/<場景>_env.sdf.inc` 把**底部低於 1 m、頂部高於 0.15 m** 的設備畫成占用格，`--obstacle` 指定的一律畫。yard 照伯宇 `v60_sim` 的 `yard_layout.yaml`／`make_yard.py`（config 的 `worlds.yard.nav2_map`）：0.05 m、圍牆內 100 × 80 m 外加 2 m（原點 (−52, −42)）、起降板畫成障礙——2026-11-29 用他的規則逐點比對（0.05 m、320 萬點）**完全一樣**（他的直立 tag 102 除外：我們的世界 10/24 拿掉了固定的 tag） |
 | 禁區 | `ros2_ws/src/swarm_events/scripts/zones_to_keepout.py`（11/23 就有） | `no_entry` 含 quadruped 的區域 → KeepoutFilter 的遮罩（往外 0.3 m），和地圖同一個網格 |
+| 啟動與監看 | `docker/dog/nav2_up.sh <ns> <參數檔>`（2026-12-07，從 itest 搬出來） | 啟動 → 等「Managed nodes are active」→ 「Aborting bringup」或 45 s 沒好就停掉重開（最多 3 次）；好了之後每 2 s 看 launch 和 8 個 Nav2 節點還在不在，少了就整套重開（最多 5 次，印「=== nav2 重開（執行中…）===」）。itest、手動都用它（config 的 `dog.nav2_start`）；itest 的 `nav2_bringup` 只等它的「Nav2 好了」 |
 | Nav2 | `docker/dog/nav2_dog.launch.py`、`docker/dog/nav2_dog_params.yaml`（範本） | 每隻狗一套、在 `/<ns>` 底下：map_server、filter_mask_server＋costmap_filter_info_server（keepout）、planner（NavFn A*）、controller（Regulated Pure Pursuit，可原地轉）、behavior_server（spin、backup、wait）、bt_navigator、lifecycle_manager（autostart）。沒有 AMCL、沒有感測器（障礙都在靜態地圖；別隻狗不當障礙，和方塊一樣）。TF 用全域 `/tf`，frame 帶 `<ns>/` 前綴 |
 | 身體 | `docker/scripts/fake_nav_body.py --nav2` | 不提供 `navigate_to_pose`；訂 `/<ns>/cmd_vel`（base 座標 vx、vy、wz）積分，速度上限 `--speed`、0.5 s 沒指令就停；發 `/<ns>/odom`、TF `map → <ns>/odom`（恆等）`→ <ns>/base_link`；照舊移動 Gazebo 方塊、假雲台 |
 | 映像 | `docker/sim.Dockerfile` | 加裝 Nav2 要用的套件（不裝 navigation2 全套）。**要重建 sim 映像** |

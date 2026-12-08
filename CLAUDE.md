@@ -628,9 +628,23 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 - 注意：容器的主程序是 `sleep infinity`，**不要 `pkill -f "sleep infinity"`**（會把容器停掉，10/13 停過 sim 一次）；
   `px4_start` 改用 `tail -f /dev/null | px4_sitl.sh`，itest 結束時清掉。
 
-## 目前狀態（2026-11-26）
+## 目前狀態（2026-12-08）
 
-### 11/26 摘要（先看這裡）
+### 12/08 摘要（先看這裡）
+
+| 部分 | 狀態 |
+|---|---|
+| **M3 無人機部分**（12/02～04，`docs/uav_adapter_plan.md` 第 5 節） | ✅ 第 1～5 項全部完成：track 跟機上相機看到的會動目標、鎖定期間回報（incident_update）、追蹤交接（等 `depends_on_me` 的角色看到目標，swarm_interfaces 2.18.0）、監視器 → 無人機接手（對上監視器位置、分不出先等、改版沿用追蹤狀態）、UAV 缺席降級（optional 空中角色略過）。照 2-1b 定：track 上限 30 s；無人機機上直接跑 cbba_node |
+| 狗看得到彼此、狗的前方相機看人、走動目標的事件關聯（12/03～04） | ✅ B 模式模擬光達＋Nav2 `others_layer`；`fake_nav_body.py --persons`（V60 86°、10 m）；事件 `track_source`、`associate.speed_mps` |
+| **問題 1：Nav2 啟動與監看**（12/07～08，5.7） | ✅ 測過、**還沒 commit**：`docker/dog/nav2_up.sh`（啟動、失敗重開、執行中監看 8 個節點，少了就整套重開），itest、手動都用它；itest 結束先停它再停 Nav2。砍 controller_server 的測試：2 s 內發現、整套重開、導航斷約 5 s |
+| **問題 2：任務點太近 → agent 晃動**（12/07～08，5.7） | ✅ 測過、**還沒 commit**：照 2-1 驗收情境 8（Planner 移到可達觀察點）、5（依優先級排先後）；站位間距 2 m（使用者定，PDF 沒有）。展開器 `ExpandOptions::occupied`、`station_separation_m`；挪不開時 event_manager 依優先級照常注入或暫緩；itest `m3_close_tasks`、S1 |
+| **情境模擬的調整**（12/08 使用者看完影片的意見，`docs/uav_adapter_plan.md` 5.8；✅ 測過、commit：單元全過、`zone_iface` 12／12、`watch_iface` 5／5、itest `20261208_222738`（close_tasks 9／9）、`223925`（two_persons 10／10）、`225256`（dog_spots 10／10）、`230934`（uav_fails 9／9）） | 標籤落後 3 s → `label_gazebo.py` 對齊錄影結束；禁區縮小（zones.geojson v2：禁狗區＝Z_PADS＋`Z_NODOG_TB34`，禁飛區＝`Z_NOFLY_TB12`、`_TANKS`、`_CONTROL`，`keep_out: true` 的小區域，命名區域只留 restricted）＋ adapter 繞禁飛區（`nofly.hpp`、`test_nofly`）；狗的 cbba_node 等全部狗就緒、和無人機同時開；放大視角（情境檔 `zoom`，跑完從 gazebo.mp4 裁切放大，`label_gazebo.py --crop`）；同級多事件併卡；**狗 BT 加 WaitGate**（patch 第 4 項：等 teammates 的 gate）；字幕（`build_story`）；缺席的無人機停在起降板 |
+| **影片**（12/08，等使用者確認後 commit） | 四個情境全過：`20261208_001312_demo`（m3_close_tasks 9／9）、`002350`（m3_two_persons 9／9）、`003504`（m3_dog_spots_intruder 9／9）、`004907`（m3_uav_fails 11／11）。兩個情境的影片看不太到無人機追蹤（狗不看 gate、先拍到 → 無人機一到就交接），要秀追蹤用 `004907` 或 `20261207_213708_demo` |
+| **gr_sim**（V60 真實步態模擬，`docs/gr_sim_integration.md`） | 12/08 只分析：放在 `docker/gr_sim/`，它的 compose 把 `CBBA_BT/docker/` 掛成容器的 `/root`，root 擁有的 `.cache`、`.ros`、`gr_ros2_ws/`…都寫進我們的 repo；單機、多機兩套同時開著 8 天；和我們的 domain、網路、世界都沒連接。建議三步（搬位置＋統一啟停 → cmd_vel／odom 轉接節點 → 畫面與世界），**還沒做** |
+| 等伯宇 | dog_adapter：狗跑共用 BT（`ExecuteStep`、看 gate）後才驗得到交接時機、狗靠 skip_satisfies 放行；對接清單 4～6 |
+| commit | 12/08 問題 1、2 與情境模擬的調整一起 commit（程式、文件各一個）；12/02 起都沒 push（push 由使用者做） |
+
+### 11/26 摘要（舊）
 
 | 部分 | 狀態 |
 |---|---|
@@ -655,9 +669,9 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 | CBBA 出價 | **11/15 起時間折扣報酬（TDR，`cbba_core/doc/formula/tdr_design.md`）**：①篩選（平台、能力、電量返航、硬期限、bundle 上限、鎖定、排除、搶占規則）→ ②路徑報酬 S = Σ 成功率 × 價值 × 2^(−到達時間 / half_life) − `energy_weight` 50 × 耗電 / 可用電量，出價 = 插入後 S 增加多少（≤ 0 不出價）；half_life 任務帶的或依優先級 [60, 120, 300, 600] s → ③先比優先級、同級比分數、同分比機號 → CBBA 共識。耗電：無人機照續航 900 s 換算、狗每公尺 0.1 %＋每秒 0.05 %（佔位）；平台參數有 `registry_dir` 時讀 `platforms.yaml`。速度：無人機 0.5 m/s（照 BT）、狗 1.0 m/s。bundle 上限：UAV 2、狗 5。**能力只定義有沒有**（11/16，不分品質）；`distinct_agent_set` 是可行性條件（CB-4）。**還沒定**：`energy_weight` 50、預設 half_life（第八節實驗）、狗的速度與耗電（佔位，等實測） |
 | CBBA 搶占 | 舊型：只有地面處置任務是火警（10/09 定案）；搶占時不算被搶占任務的延後、出價不受 bundle 上限 → 巡檢中、離火點近的 V60 搶得到。新型（11/13）：照任務的 `can_preempt` 遮罩（`mayPreempt`）、commit_radius 內不可被搶 |
 | 閘道（GCS） | 11/13：非競標的 CBBA 協定節點（`participate: never`、機號 200、`cbba_gateway.yaml`）；`inject_task`（冪等、角色組、改版）、`assignments`、過期與 optional 角色的關閉。規劃器、範本、偵測接入還沒做 |
-| cbba_node ↔ BT 介面 | 照機器狗端（伯宇）：`swarm_cbba`、swarm_interfaces v1.6、current_task／mode／reason、不握手、assign_hold 0.4 s。**11/12 起 task_id uint64、Task.msg 加 `revision`、`spec`**。我們加的話題：`task_closed`、`task_announced`（預設只有 UAV；參數 `publish_announced`）、`task_orphaned`、`cbba_path`（UInt64MultiArray）、`cbba_tx`（11/09，送出位元組累計）、`agent_conflict`（11/12）、`task_spec_missing`（11/12）；閘道才有的 `inject_task`（service）、`assignments`（11/12）；**CB-4（11/16，swarm_interfaces 2.1.0）**：`task_progress`（BT → CBBA）、`teammates`（CBBA → BT）。**`current_task.spec` 是 2-1b 的通用 steps**（`{"steps": [{action, location, object, params}]}`，狗和無人機同一套動作名稱，11/13） |
+| cbba_node ↔ BT 介面 | 照機器狗端（伯宇）：`swarm_cbba`、swarm_interfaces（12/02 起 2.18.0；原本 v1.6）、current_task／mode／reason、不握手、assign_hold 0.4 s。**11/12 起 task_id uint64、Task.msg 加 `revision`、`spec`**。我們加的話題：`task_closed`、`task_announced`（預設只有 UAV；參數 `publish_announced`）、`task_orphaned`、`cbba_path`（UInt64MultiArray）、`cbba_tx`（11/09，送出位元組累計）、`agent_conflict`（11/12）、`task_spec_missing`（11/12）；閘道才有的 `inject_task`（service）、`assignments`（11/12）；**CB-4（11/16，swarm_interfaces 2.1.0）**：`task_progress`（BT → CBBA）、`teammates`（CBBA → BT）。**`current_task.spec` 是 2-1b 的通用 steps**（`{"steps": [{action, location, object, params}]}`，狗和無人機同一套動作名稱，11/13） |
 | 註冊表 | `registry/` 六份照 2-1b 原文（11/16）＋ `site-config/yard`（區域、設備、觀察點、起降點）＋ `registry/api.md`（`/registry`、`/validate`、`/test_run`、TaskSpec、ExecuteStep 的格式）；cbba_node 給 `registry_dir` 時讀 fleet、platforms（預設不用） |
-| 無人機 BT | 正式：`uav_task_manager_node`（伯宇骨架）；備用 `uav_bt_node`（`EXECUTOR=bt`）；避碰、運動平滑層兩者共用 |
+| 無人機 BT | `uav_task_manager_node`（伯宇骨架，11/26 起只呼叫 `/uavN/execute_step`）＋`uav_adapter`（唯一碰 PX4 的節點：避碰、運動平滑、track／patrol…）；備用 `uav_bt_node` 11/26 刪掉 |
 | 無人機避碰 | 預測衝突 → 路權 → VO 繞行 → 二階 CBF 保底 → 緊急退讓（10/24 定案）；**路權 11/07 最終規格**：只看移動意圖與機號（一台動一台停住 → 動的讓；都在動 → 機號大的讓；都停住 → 只靠 CBF），見「無人機避碰」一節 |
 | `px4_state_bridge` | 發 robot_state；mode 照正式 BT 的 `bt_mode`；備用 BT 時自己判斷 |
 | AprilTag 火警 | 到達後 1.2～1.9 s 判定 tag 101、誤差 < 0.5 m、誘餌不觸發；巡檢點火警 → 懸停監控 → 狗處理完 → 完成；路過、待命時發現也會處理 |
@@ -706,6 +720,15 @@ yard 座標〔無人機在 PAD_1～3、狗在 DOCK_1～3〕、UAV 5／狗 3 m/s�
 共用的 `ros2_ws/install` 改 C++ 後要在 uav 容器重新編譯 6 個套件；改了 `docker/.env`、`gen_compose.py`、Fast DDS 範本後要 `./stop.sh && ./start.sh`。
 
 ### 還沒做的（依建議順序）
+
+**12/08 起的待辦**（依順序）：
+1. 使用者看完 12/08 的四段影片 → commit 問題 1（`nav2_up.sh`）、問題 2（站位間距）、E3 只算有派遣過的事件、文件（程式、文件分開）
+2. gr_sim 第 1 步：搬出 repo、清 `docker/` 底下 root 擁有的檔案（先列清單給使用者確認）、統一啟停（`docs/gr_sim_integration.md`）
+3. gr_sim 第 2 步：cmd_vel／odom 轉接節點（先確認 `/state/*` 有沒有里程計）
+4. 等伯宇的 dog_adapter：狗跑共用 BT、看 gate；之後驗交接時機、skip_satisfies、狗的 track
+5. M4 實機（Node-RED 的 `/MAV1/api/*`、室內 3 m）
+
+以下是 11/16 起的舊清單：
 
 **使用者 11/16 的範圍**：完成 CB-4＋TDR → 用「指令注入＋假 BT／假 Planner」測試，先測到這裡；真的 BT、人機介面（Node-RED）之後再對接。
 
