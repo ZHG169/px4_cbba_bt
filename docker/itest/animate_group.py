@@ -187,7 +187,7 @@ def in_polygon(x, y, ring):
 
 
 # 禁入區的顏色與圖例（2026-11-20 使用者：不是只有狗，無人機也有禁飛區）
-ZONE_STYLE = {"quadruped": (FAIL_RED, "No-dog zone"), "uav": ("#7c3aed", "No-fly zone")}
+ZONE_STYLE = {"quadruped": (FAIL_RED, "No-dog zone"), "uav": ("#2f6fe0", "No-fly zone")}   # 禁飛區藍色（同 Gazebo，2026-12-08）
 
 
 def zone_style(no_entry):
@@ -263,7 +263,7 @@ class State:
             if e.get("timer"):
                 self.timer = (e["t"], e["timer"], e.get("limit", ""))
             if e.get("key"):
-                self.key = (e["t"], e["text"], e["key"])
+                self.key = (e["t"], e["text"], e["key"], float(e.get("show", KEY_SHOW)))   # show：顯示多久（情境字幕 6 s）
 
     def gate_text(self, vid, tid):
         msg = self.gates.get(vid) or {}
@@ -465,7 +465,7 @@ BLUE = "#2563eb"
 ORANGE = "#e07b00"
 GREY = "#6b7280"
 STATUS_COLOR = {"Executing": ORANGE, "En route": BLUE, "Waiting": "#d69e00", "Blocked": FAIL_RED, "Outbid": GREY,
-                "Busy": GREY, "Manual": FAIL_RED, "Offline": FAIL_RED, "Idle": "#9ca3af", "Winner": PASS_GREEN}
+                "Busy": GREY, "Manual": FAIL_RED, "Offline": FAIL_RED, "Absent": GREY, "Idle": "#9ca3af", "Winner": PASS_GREEN}
 BLOCKING = {"platform", "capability", "distinct", "zone_forbidden", "infeasible", "unsupported_action", "inactive"}
 FAKE_BATTERY = 90.0      # 假身體的 robot_state 固定送 90 %（config.json 的 messages.robot_state）
 
@@ -597,10 +597,14 @@ def incident_title(inc, members=()):
 def agent_view(st, tasks, vid, focus, group, latest, t):
     """相關 Agent 表的一列：(角色, 狀態, 原因／進度, 原因是不是紅字)"""
     v = st.vehicles[vid]
+    if v.get("absent"):   # 缺席（demo 的 uav_absent，2026-12-08）：停在起降板、不在機隊裡
+        return "-", "Absent", "not in fleet", True
     if vid in st.offline:
         return "-", "Offline", "OFFLINE", True
     cur = st.cur.get(vid, 0)
-    if cur in group:
+    # 2026-12-08（使用者：右邊只記到一台，有接到巡檢任務的 agent 都要顯示）：手上的任務不在目前看的事件裡也照樣顯示
+    # 角色與狀態（原本只看目前聚焦的那個事件，其他的都是 Busy）
+    if cur in group or cur in tasks:
         f = tasks[cur]
         gate = st.gate_text(vid, cur)
         if gate == "WAITING":
@@ -889,12 +893,20 @@ def draw(fig, plan, report, bids, zones, st, tasks, scene, stage, seg, t, info, 
                       color="#b6bcc6")
             continue
         inc, members = cand[0]
+        # 同一級同時開著好幾個事件（2026-12-08：任務點太近的三個巡檢需求都是 P2，原本只畫最新的一個）→ 併成一張卡，
+        # 角色一起列
+        open_inc = [kv for kv in cand if not all(tid in st.closed for tid, _ in kv[1])]
+        merged = len(open_inc) > 1
+        if merged:
+            members = [m for _, ms in open_inc for m in ms]
+            inc = focus_inc if any(k == focus_inc for k, _ in open_inc) else open_inc[0][0]
         sel = inc == focus_inc
         box(side, 0.04, y, 0.92, h - 0.012, fc="#eff6ff" if sel else "white", ec=NAVY if sel else CARD_EDGE,
             lw=1.6 if sel else 1.0)
         prio = min(f["priority"] for _, f in members)
-        side.text(0.07, y + h - 0.032, f"P{prio} · {incident_title(inc, members)}", fontsize=10.5, va="center",
-                  color="#111827")
+        title = f"{len(open_inc)} events: " + ", ".join(dict.fromkeys(
+            f["label"].split(" ")[0] for _, f in members)) if merged else incident_title(inc, members)
+        side.text(0.07, y + h - 0.032, f"P{prio} · {title}"[:46], fontsize=10.5, va="center", color="#111827")
         n_ok = sum(1 for tid, _ in members if holder_of[tid] or st.closed.get(tid, (0,))[0] == 1)
         side.text(0.07, y + h - 0.057, f"{short_id(members[0][0])} · {n_ok}/{len(members)} roles assigned",
                   fontsize=7.5, va="center", color=GREY)
@@ -903,8 +915,10 @@ def draw(fig, plan, report, bids, zones, st, tasks, scene, stage, seg, t, info, 
         for tid, f in members:
             hs = holder_of[tid]
             closed = st.closed.get(tid)
+            # 併成一張卡時字要短（I1 inspector → I1），三個事件的角色才排得下
+            lab = f["label"].split(" ")[0] if merged else f["label"]
             if closed:
-                txt, c = f"{f['label']} " + ("DONE" if closed[0] == 1 else "SKIPPED" if f["optional"] else "CANCELLED"), \
+                txt, c = f"{lab} " + ("DONE" if closed[0] == 1 else "SKIPPED" if f["optional"] else "CANCELLED"), \
                     (GREY if closed[0] == 1 else FAIL_RED)
                 states.append("done" if closed[0] == 1 else "cancel")
             elif hs:
@@ -912,10 +926,10 @@ def draw(fig, plan, report, bids, zones, st, tasks, scene, stage, seg, t, info, 
                 g = st.gate_text(vid, tid)
                 ex = (vid, tid) in st.arrived
                 c = "#d69e00" if g == "WAITING" else PASS_GREEN if ex else BLUE
-                txt = f"{st.vehicles[vid]['name']} {f['label']}"
+                txt = f"{st.vehicles[vid]['name']} {lab}"
                 states.append("wait" if g == "WAITING" else "exec" if ex else "route")
             else:
-                txt, c = f"{f['label']} —", GREY
+                txt, c = f"{lab} —", GREY
                 states.append("open")
             txt = txt[:26]
             w = 0.02 + 0.0152 * len(txt)
@@ -965,7 +979,7 @@ def draw(fig, plan, report, bids, zones, st, tasks, scene, stage, seg, t, info, 
 
     # ---------- 右下：預期／證據 ----------
     key = info.get("text") if info["kind"] == "key" else \
-        (st.key[1] if st.key and st.key[2] == seg["id"] and 0 <= t - st.key[0] < KEY_SHOW else None)
+        (st.key[1] if st.key and st.key[2] == seg["id"] and 0 <= t - st.key[0] < st.key[3] else None)
     if key:
         ok = result in ("PASS", "")
         fc, tc, txt = (PASS_GREEN if ok else FAIL_RED), "white", (result + "  " if result else "") + key

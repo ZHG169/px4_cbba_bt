@@ -445,9 +445,11 @@ void UavStepExecutor::watchFire(double now)
   }
 }
 
-bool UavStepExecutor::flyTo(const Vec3 & target, double now)
+bool UavStepExecutor::flyTo(const Vec3 & goal, double now)
 {
-  const double d = ctx_.moveTo(target);
+  // 目標在禁飛區裡（2026-12-08）：飛到邊線外最近的點就算到（moveTo 也是飛去那裡）
+  const Vec3 target = ctx_.reachable(goal);
+  const double d = ctx_.moveTo(goal);
   const double speed = std::max(ctx_.config.cbf.max_speed, 0.1);
   ctx_.setExec(ExecMode::NAVIGATING, d / speed, nullptr);
   feedback_.phase = "moving";
@@ -575,7 +577,8 @@ void UavStepExecutor::tick(FlightEvent event)
         dx /= d;
         dy /= d;
       }
-      const Vec3 follow{target->x + dx * dist, target->y + dy * dist, altitude()};
+      // 目標走進禁飛區（2026-12-08）：停在邊線外最近的點（看得到就繼續跟，看不到 track_lost_s 後 E_TARGET_LOST）
+      const Vec3 follow = ctx_.reachable({target->x + dx * dist, target->y + dy * dist, altitude()});
       ctx_.moveTo(follow);
       ctx_.setExec(ExecMode::EXECUTING, -1.0, nullptr);
       feedback_.phase = "tracking";

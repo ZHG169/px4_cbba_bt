@@ -1305,6 +1305,7 @@ Site loadSite(const std::string & dir)
       }
       z.floor_id = static_cast<std::uint8_t>(floor_id);
       z.indoor = optionalField<bool>(props, "indoor", false, w);
+      z.keep_out = optionalField<bool>(props, "keep_out", false, w);
       if (need<std::string>(geom, "type", w) != "Polygon") {
         fail(w, "geometry 要是 Polygon");
       }
@@ -1413,6 +1414,9 @@ std::vector<std::string> checkSite(const Site & site, const Registry & reg)
     }
     if (z.indoor && !z.no_entry.empty() && contains(z.no_entry, "uav")) {
       errors.push_back("zones.geojson：" + z.id + " 是室內又禁飛：indoor 沒有意義（要嘛拿掉 uav 的 no_entry）");
+    }
+    if (z.keep_out && (z.no_entry.empty() || z.restricted)) {
+      errors.push_back("zones.geojson：" + z.id + " 是 keep_out（只是禁入範圍）：要有 no_entry、不能是 restricted");
     }
     for (const std::string & p : z.no_entry) {
       if (!platformOk(p)) {

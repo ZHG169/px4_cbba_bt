@@ -223,9 +223,11 @@ SpecValidation full(const std::string & spec, std::uint8_t platform, ValidateOpt
   return validateSpec(spec, reg(), &site(), platform, 0, 0, o);
 }
 
-// (0, 8) 在 Z_HV_A（y 12～18）和 Z_HV_B（y −3～3）之間，誰都能去；(−10, 0) 在 Z_HV_B 裡（狗的禁入區）
+// (0, 8) 在 Z_HV_A（y 12～18）和 Z_HV_B（y −3～3）之間，誰都能去；(−10, 0) 在禁狗區 Z_NODOG_TB34 裡
+// （2026-12-08 起高壓區本身不禁狗，禁入只放在設備的小區域）；(−25, 0) 在禁飛區 Z_NOFLY_TB12 裡
 const char * kGoSafe = R"({"action": "go_to", "location": {"x": 0.0, "y": 8.0}})";
 const char * kGoHvB = R"({"action": "go_to", "location": {"x": -10.0, "y": 0.0}})";
+const char * kGoNoFly = R"({"action": "go_to", "location": {"x": -25.0, "y": 0.0}})";
 }  // namespace
 
 TEST(SpecValidatorPln2, OffByDefaultForTheGateway)
@@ -275,17 +277,22 @@ TEST(SpecValidatorPln2, UavTakesOffAutomaticallyAndShouldLandAtEnd)
 
 TEST(SpecValidatorPln2, MovingIntoForbiddenZones)
 {
-  // 狗 go_to 進高壓區 → NO_ENTRY_ZONE（錯誤）；UAV 可以；不限平台 → 只警告（無人機能接）；區域參照、patrol 航點一樣
+  // 狗 go_to 進禁狗區 → NO_ENTRY_ZONE（錯誤）；UAV 可以；不限平台 → 只警告（無人機能接）；區域參照、patrol 航點一樣；
+  // UAV go_to 進禁飛區 → NO_FLY_ZONE
   const std::string into = std::string("{\"steps\": [") + kGoHvB + "]}";
   EXPECT_TRUE(hasCode(full(into, kDog).errors, "NO_ENTRY_ZONE"));
   EXPECT_TRUE(full(into, kUav).ok());
   const auto any = full(into, kAny);
   EXPECT_TRUE(any.ok()) << first(any);
   EXPECT_TRUE(hasCode(any.warnings, "NO_ENTRY_ZONE"));
-  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "go_to", "location": {"zone": "Z_HV_B"}}]})", kDog).errors,
+  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "go_to", "location": {"zone": "Z_PADS"}}]})", kDog).errors,
     "NO_ENTRY_ZONE"));
-  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "patrol", "params": {"area": "Z_HV_C"}}]})", kDog).errors,
+  EXPECT_TRUE(hasCode(full(R"({"steps": [{"action": "patrol", "params": {"area": "Z_NODOG_TB34"}}]})", kDog).errors,
     "NO_ENTRY_ZONE"));
+  EXPECT_TRUE(full(R"({"steps": [{"action": "go_to", "location": {"zone": "Z_HV_B"}}]})", kDog).ok());
+  const std::string nofly = std::string("{\"steps\": [") + kGoNoFly + "]}";
+  EXPECT_TRUE(hasCode(full(nofly, kUav).errors, "NO_FLY_ZONE")) << first(full(nofly, kUav));
+  EXPECT_TRUE(full(nofly, kDog).ok());
   // inspect 的 location 是要看的目標（站在禁區外看裡面的設備），不檢查
   const auto look = full(std::string("{\"steps\": [") + kGoSafe +
       R"(, {"action": "inspect", "location": {"x": -10.0, "y": 0.0}}]})", kDog);

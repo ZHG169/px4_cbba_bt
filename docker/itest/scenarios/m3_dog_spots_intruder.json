@@ -22,5 +22,11 @@
       "at": 30
     }
   ],
-  "timeout": 600
+  "timeout": 600,
+  "zoom": {
+    "x": -12.0,
+    "y": 4.0,
+    "width": 44
+  },
+  "_zoom說明": "2026-12-08：放大視角（跑完從 gazebo.mp4 裁出這一塊放大 → gazebo_zoom_labeled.mp4，不另加鏡頭）：入侵者走的那排變壓器（B 排），寬 44 m"
 }

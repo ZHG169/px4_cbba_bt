@@ -20,7 +20,7 @@ find_package(swarm_interfaces REQUIRED)
 
 # 飛行（UavContext）、CBF、避碰、位置廣播、步驟執行：不依賴 ROS（PX4 的介面由 UavPlatform 注入），可以不開模擬器測
 add_library(${PROJECT_NAME}_core src/cbf.cpp src/avoidance.cpp src/motion.cpp src/flight_beacon.cpp src/bt_nodes.cpp
-  src/step_executor.cpp)
+  src/step_executor.cpp src/nofly.cpp)
 target_include_directories(${PROJECT_NAME}_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -48,7 +48,7 @@ install(DIRECTORY trees config DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  foreach(test_name test_cbf test_avoidance test_motion test_flight_beacon)
+  foreach(test_name test_cbf test_avoidance test_motion test_flight_beacon test_nofly)
     ament_add_gtest(${test_name} test/${test_name}.cpp TIMEOUT 120)
     target_link_libraries(${test_name} ${PROJECT_NAME}_core)
   endforeach()

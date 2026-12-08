@@ -227,19 +227,20 @@ TEST(Expander, PoiInIncidentZone)
 
 TEST(Expander, PreflightMovesRestrictedRoleOutOfZone)
 {
-  // 限狗的角色的觀察點落在禁狗區（Z_HV_B）→ 移到最近的可達點；不限平台的照原位置
+  // 限狗的角色的觀察點落在禁狗區（Z_NODOG_TB34：TB3、TB4 外加 1.5 m；2026-12-08 起高壓區本身不禁狗）→ 移到最近的可達點；
+  // 不限平台的照原位置
   const Plan plan = swarm_events::expand(incident("left_object", -10.0, 0.0), fx().rules, fx().registry, fx().site);
   ASSERT_TRUE(plan.ok) << plan.reason;
   const auto & r = plan.roles.front();
   EXPECT_NE(r.location_source.find("anchor"), std::string::npos) << r.location_source;
-  EXPECT_NE(r.location_source.find("Z_HV_B"), std::string::npos);
+  EXPECT_NE(r.location_source.find("Z_NODOG_TB34"), std::string::npos) << r.location_source;
   EXPECT_TRUE(swarm_events::forbiddenZone(fx().site, "quadruped", r.x, r.y).empty());
-  // 最近的可達點：觀察點（事件位置＋範本的偏移 = (−7, 0)）在 Z_HV_B 裡（只有 6 m 寬，y −3～3）→ 移到離它 ≤ 半寬 3 m
+  // 最近的可達點：觀察點（事件位置＋範本的偏移 = (−7, 0)）在禁狗區裡（只有 6 m 寬，y −3～3）→ 移到離它 ≤ 半寬 3 m
   // ＋離邊線 kZoneClearance＋找點的間隔 0.5 m（2026-11-30 離邊線從 0.5 改成 0.8 m）
   EXPECT_LE(std::hypot(r.x - -7.0, r.y - 0.0), 3.0 + swarm_events::kZoneClearance + 0.5 + 1e-6) << r.x << ", " << r.y;
   EXPECT_DOUBLE_EQ(steps(r)[0]["location"]["x"].as<double>(), r.x);   // go_to 填的是移過的點
-  // 入侵的 observer（any）在 Z_HV_B 裡照原位置
-  const Plan intr = swarm_events::expand(incident("perimeter_intrusion", -20.0, 6.0), fx().rules, fx().registry,
+  // 入侵的 observer（any，事件位置往南 6 m）在禁狗區裡照原位置
+  const Plan intr = swarm_events::expand(incident("perimeter_intrusion", -5.0, 6.0), fx().rules, fx().registry,
       fx().site);
   ASSERT_TRUE(intr.ok);
   EXPECT_FALSE(swarm_events::forbiddenZone(fx().site, "quadruped", role(intr, "observer").x,
@@ -396,9 +397,10 @@ TEST(Expander, InspectLooksAtTheTargetNotTheStandPoint)
 TEST(Expander, StandPointStaysOutOfNoDogZones)
 {
   // 2026-11-28（itest demo：F_T2 在中間的高壓區 Z_HV_B 裡，狗 BT 依自己過來的方向往後退 2.5 m，退回禁區）：
-  // 火在禁狗區裡 → 狗的站位離火 ≥ 2.5 m、在禁狗區外、離邊線 ≥ kZoneClearance（0.8 m）；任務位置（出價用）照舊是禁區外的觀察點
-  for (const auto & xy : {std::array<double, 2>{{9.9, 0.8}}, std::array<double, 2>{{-5.2, -19.5}},
-      std::array<double, 2>{{0.0, 14.0}}})
+  // 火在禁狗區裡 → 狗的站位離火 ≥ 2.5 m、在禁狗區外、離邊線 ≥ kZoneClearance（0.8 m）；任務位置（出價用）照舊是禁區外的觀察點。
+  // 2026-12-08 起禁狗區是 Z_NODOG_TB34（x −13.5～3.5、y −3～3）：靠東邊線、中間、靠西邊線各一個
+  for (const auto & xy : {std::array<double, 2>{{2.9, 0.8}}, std::array<double, 2>{{-5.2, -0.5}},
+      std::array<double, 2>{{-12.0, 2.0}}})
   {
     const Plan plan = swarm_events::expand(incident("fire", xy[0], xy[1]), fx().rules, fx().registry, fx().site);
     ASSERT_TRUE(plan.ok) << plan.reason;
@@ -463,7 +465,7 @@ TEST(Expander, BoyuRulesAreOneDogEach)
 TEST(Expander, ZoneClearanceIsConfigurable)
 {
   // 站位離禁區邊線的距離可以設（2026-11-30，原本寫死 0.5 m）：0.8 m（預設）比 0.5 m 離邊線遠
-  const std::array<double, 2> fire{{0.0, 14.0}};   // Z_HV_A 裡
+  const std::array<double, 2> fire{{-5.0, 0.0}};   // 禁狗區 Z_NODOG_TB34 裡
   auto edge = [](const Plan & plan) {
       const auto st = steps(role(plan, "ground_fire_verify"));
       const double sx = st[0]["location"]["x"].as<double>(), sy = st[0]["location"]["y"].as<double>();
@@ -489,4 +491,51 @@ TEST(Expander, ZoneClearanceIsConfigurable)
   ASSERT_TRUE(a.ok && b.ok);
   EXPECT_GE(edge(a), 0.5 - 0.05);
   EXPECT_GE(edge(b), 0.8 - 0.05);
+}
+
+TEST(Expander, StationsKeepApartFromOtherIncidents)
+{
+  // 2026-12-07（任務點不同但很近 → 兩台在相鄰的目標間反覆避讓、晃動）：別的事件還開著的角色站位（occupied），
+  // 同平台的站位要隔 2 m —— Planner 挪開（2-1 驗收情境 8 的做法）；不同平台不互相影響
+  const Incident inc = incident("perimeter_intrusion", -20.0, 8.0);
+  ExpandOptions opt;
+  opt.occupied.push_back(swarm_events::Station{"quadruped", -17.0, 8.0, "ev_9 front", 77, 0});
+  const Plan plan = swarm_events::expand(inc, fx().rules, fx().registry, fx().site, opt);
+  ASSERT_TRUE(plan.ok) << plan.code << " " << plan.reason;
+  const auto & front = role(plan, "front");
+  EXPECT_GE(std::hypot(front.station_x + 17.0, front.station_y - 8.0), 1.99);   // 座標取到 0.01 m
+  EXPECT_LE(std::hypot(front.station_x + 17.0, front.station_y - 8.0), 2.51);   // 由近往遠、每圈 0.5 m
+  EXPECT_TRUE(front.blocked_by.empty());
+  EXPECT_NE(front.location_source.find("spaced"), std::string::npos) << front.location_source;
+  // 無人機在同一點：狗的站位不用挪
+  ExpandOptions uav;
+  uav.occupied.push_back(swarm_events::Station{"uav", -17.0, 8.0, "ev_9 air", 78, 0});
+  const Plan p2 = swarm_events::expand(inc, fx().rules, fx().registry, fx().site, uav);
+  ASSERT_TRUE(p2.ok);
+  EXPECT_DOUBLE_EQ(role(p2, "front").station_x, -17.0);
+  EXPECT_TRUE(role(p2, "front").blocked_by.empty());
+}
+
+TEST(Expander, StationBlockedWhenNoRoomToMove)
+{
+  // 挪 5 m 內都找不到離別的站位 2 m 的點 → 照原本的站位，標記擋住它的任務（event_manager 依優先級排先後）
+  const Incident inc = incident("perimeter_intrusion", -20.0, 8.0);
+  ExpandOptions opt;
+  for (double dx = -8.0; dx <= 8.0; dx += 1.5) {
+    for (double dy = -8.0; dy <= 8.0; dy += 1.5) {
+      opt.occupied.push_back(swarm_events::Station{"quadruped", -17.0 + dx, 8.0 + dy, "ev_9 grid", 99, 2});
+    }
+  }
+  const Plan plan = swarm_events::expand(inc, fx().rules, fx().registry, fx().site, opt);
+  ASSERT_TRUE(plan.ok) << plan.code << " " << plan.reason;
+  const auto & front = role(plan, "front");
+  EXPECT_DOUBLE_EQ(front.station_x, -17.0);
+  EXPECT_EQ(front.blocked_by, "ev_9 grid");
+  EXPECT_EQ(front.blocked_task, 99u);
+  EXPECT_EQ(front.blocked_priority, 2);
+  // 間距 0 = 不檢查
+  opt.station_separation_m = 0.0;
+  const Plan off = swarm_events::expand(inc, fx().rules, fx().registry, fx().site, opt);
+  ASSERT_TRUE(off.ok);
+  EXPECT_TRUE(role(off, "front").blocked_by.empty());
 }

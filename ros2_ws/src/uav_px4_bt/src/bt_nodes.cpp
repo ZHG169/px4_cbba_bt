@@ -30,17 +30,48 @@ double UavContext::moveTo(const Vec3 & goal, bool yield_to_busy)
 {
   (void)yield_to_busy;   // 2026-10-24 起由路權決定（見 bt_nodes.hpp）
   const VehicleState v = platform.vehicle();
+  // 禁飛區（2026-12-08）：目標在裡面 → 邊線外最近的點；路上穿過 → 先飛繞行的角落（aim）
+  std::string clamped_by;
+  const Vec3 target = nofly.empty() ? goal : nofly.clamp(goal, &clamped_by);
+  NoFlyRoute route;
+  route.next = target;
+  if (!nofly.empty()) {
+    route = nofly.route(v.position, target);
+  }
+  const Vec3 aim = route.next;
+  {
+    char b[200] = "";
+    if (!clamped_by.empty()) {
+      std::snprintf(b, sizeof(b), "禁飛區：目標 (%.1f, %.1f) 在 %s 裡，改停在邊線外 (%.1f, %.1f)", goal.x, goal.y,
+        clamped_by.c_str(), target.x, target.y);
+    } else if (route.detour) {
+      std::snprintf(b, sizeof(b), "禁飛區：直線會穿過 %s，繞行（往 (%.1f, %.1f)）", route.zone.c_str(), aim.x, aim.y);
+    } else if (route.blocked) {
+      std::snprintf(b, sizeof(b), "警告：禁飛區 %s 繞不過去，照直線飛", route.zone.c_str());
+    }
+    // 同一件事只印一次（繞行的角落換了也算同一件：只看區域）
+    const std::string key = !clamped_by.empty() ? "clamp " + clamped_by : route.detour ? "detour " + route.zone :
+      route.blocked ? "blocked " + route.zone : "";
+    if (key != nofly_log_) {
+      if (!key.empty()) {
+        platform.log(b);
+      } else if (!nofly_log_.empty() && nofly_log_.rfind("detour", 0) == 0) {
+        platform.log("禁飛區：繞過了，直飛目標");
+      }
+      nofly_log_ = key;
+    }
+  }
   // 路權（2026-11-07）：只看移動意圖——已經到目標（還在修正幾公分也算）＝停住，否則在動（不看瞬間速度、busy）。
   // 停住放進位置廣播 flags bit 3（Px4Platform 另外把 BT 沒在控制的時候也當停住）
   const double hover_radius = std::max(2.0 * config.reach_tolerance, 0.5);
-  const bool stopped = std::hypot(goal.x - v.position.x, goal.y - v.position.y) < hover_radius;
+  const bool stopped = std::hypot(target.x - v.position.x, target.y - v.position.y) < hover_radius;
   platform.setTaskHover(stopped);
   const double now = platform.timeNow();
-  const AvoidOutput out = avoider_.step({v.position, goal, {stopped, platform.agentId()}, v.velocity,
+  const AvoidOutput out = avoider_.step({v.position, aim, {stopped, platform.agentId()}, v.velocity,
       motion_.referenceVelocity(now, v.velocity), motion_.sinceLast(now, 0.05)}, platform.neighbors(), config.cbf);
   logAvoidEvents(out.events);
   platform.setIntentVelocity(out.intent);
-  const Setpoint sp = motion_.step(platform.timeNow(), v.position, v.velocity, out.velocity, goal,
+  const Setpoint sp = motion_.step(platform.timeNow(), v.position, v.velocity, out.velocity, aim,
       out.active_neighbors > 0);
   platform.setSetpoint(sp.position, sp.velocity);
   // 一次「接近」（最近鄰機 < 1.5 × safe_radius）結束時印這次的最近距離：懸停時鄰機在影響範圍內、
@@ -52,7 +83,7 @@ double UavContext::moveTo(const Vec3 & goal, bool yield_to_busy)
     platform.log(fmt("避碰：這次最接近鄰機 %.2f m（安全距離 %.1f m）", encounter_min_, config.cbf.safe_radius, 0));
     encounter_min_ = -1.0;
   }
-  return norm(goal - v.position);
+  return norm(target - v.position);
 }
 
 bool UavContext::fireReported(const Vec3 & p) const

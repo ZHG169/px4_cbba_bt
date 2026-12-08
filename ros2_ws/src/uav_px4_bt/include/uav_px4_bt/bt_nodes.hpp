@@ -16,6 +16,7 @@
 #include "uav_px4_bt/avoidance.hpp"
 #include "uav_px4_bt/cbf.hpp"
 #include "uav_px4_bt/motion.hpp"
+#include "uav_px4_bt/nofly.hpp"
 #include "uav_px4_bt/uav_platform.hpp"
 
 namespace uav_px4_bt
@@ -53,7 +54,11 @@ public:
   // 路權（avoidance.hpp）：執行中 = 目前的 ExecMode 是 NAVIGATING／EXECUTING（和位置廣播的 busy 同一個來源）；
   // 任務中懸停 = 執行中而且已經到 goal（水平 < kTaskHoverRadius）——BT 正在任務點停留、辨識或監控，不是看速度猜
   // yield_to_busy：2026-10-24 起不用（待命讓執行中的由路權決定），留著參數讓呼叫的地方不用改
+  // 禁飛區（2026-12-08，nofly.hpp）：goal 在禁飛區裡 → 改成禁飛區外最近的點（回傳的距離是到那個點）；直線穿過禁飛區 →
+  // 先飛繞行的角落。避碰、運動平滑層都照繞行的點算
   double moveTo(const Vec3 & goal, bool yield_to_busy = false);
+  // goal 改到禁飛區外之後的點（到達判斷要用它，不然目標在禁飛區裡時永遠到不了）
+  Vec3 reachable(const Vec3 & goal) const {return nofly.clamp(goal);}
   // 運動平滑層從目前位置重新開始（被接管後切回 offboard：參考位置不要停在接管前的點）
   void resetMotion() {motion_.reset();}
   void setExec(ExecMode mode, double remaining, const AssignedTask * active);
@@ -62,6 +67,7 @@ public:
 
   UavPlatform & platform;
   UavContextConfig config;
+  NoFlyRouter nofly;                  // 禁飛區（節點讀 zones_file；空的 = 沒有）
 
   bool airborne{false};               // TakeOff 完成（解鎖狀態不見了就重來）
   bool battery_critical{false};       // 一旦觸發就不再恢復
@@ -86,6 +92,7 @@ private:
 
   std::set<std::pair<TaskId, std::uint64_t>> reported_;
   double encounter_min_{-1.0};       // 這次接近的最近距離；< 0 沒有在接近
+  std::string nofly_log_;            // 最後印過的禁飛區狀態（變了才印）
   MotionShaper motion_;              // CBF 的速度 → 平順的位置＋速度 setpoint
   CollisionAvoider avoider_;         // 避碰：每台鄰機的交會狀態（誰讓、往哪邊）
   ExecMode exec_mode_{ExecMode::IDLE};   // setExec 最後一次的狀態（路權的 busy）

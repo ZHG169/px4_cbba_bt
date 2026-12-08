@@ -197,6 +197,15 @@ TEST(Registry, RepoSiteConfigIsConsistent)
   EXPECT_TRUE(hv->high_voltage);
   EXPECT_TRUE(hv->contains(-10.0, 0.0));
   EXPECT_FALSE(hv->contains(-10.0, 7.5));
+  // 2026-12-08：禁入只放在 keep_out 的小區域（禁狗區 TB3、TB4；禁飛區 TB1、TB2、儲槽、控制室），高壓區本身不再禁狗
+  EXPECT_TRUE(hv->no_entry.empty());
+  const Zone * nodog = site.zone("Z_NODOG_TB34");
+  ASSERT_NE(nodog, nullptr);
+  EXPECT_TRUE(nodog->keep_out);
+  EXPECT_TRUE(nodog->contains(-5.0, 0.0));
+  EXPECT_FALSE(nodog->contains(-20.0, 0.0));
+  ASSERT_NE(site.zone("Z_NOFLY_TB12"), nullptr);
+  EXPECT_EQ(site.zone("Z_NOFLY_TB12")->no_entry, std::vector<std::string>{"uav"});
   ASSERT_NE(site.dock("PAD_1"), nullptr);
   EXPECT_EQ(site.dock("PAD_1")->kind, "pad");
   EXPECT_EQ(site.pois.size(), 9u);
@@ -561,9 +570,10 @@ TEST(Registry, SiteErrors)
     "bag:B1,machine,0,40,1,1F,,1.0,,,,,,,,前綴和類別不同\n"
     "ufo:U1,ufo,0,40,1,1F,Z_NOWHERE,,,,,,,,,不認得的類別\n"
     "machine:TX,machine,0,40,1,1F,,,,,,,,,,沒填安全距離\n"
-    "machine:TA1,machine,-30,15,1.5,1F,Z_HV_A,1.5,3.0,-30,15,90,,,,重複、狗站在高壓區裡\n");
+    "machine:TA1,machine,-30,15,1.5,1F,Z_HV_A,1.5,3.0,-5,0,90,,,,重複、狗站在禁狗區裡\n"
+    "machine:TY,machine,-25,0,1.5,1F,Z_HV_B,1.5,3.0,,,,-25,0,8,無人機觀察點在禁飛區\n");
   tmp.append("site/pois.csv",
-    "OBS_BAD,Z_HV_A,front,quadruped,-10.0,15.0,0.0,90,1F\n"
+    "OBS_BAD,Z_HV_B,front,quadruped,-5.0,0.0,0.0,90,1F\n"
     "OBS_HIGH,Z_INDOOR,overwatch,uav,100.0,100.0,5.0,,1F\n");
   tmp.append("site/docks.csv", "PAD_9,helipad,uav,-40.0,-35.0,0.0,1F\n");
   std::string zones = readFile(fs::path(SITE_DIR) / "zones.geojson");
@@ -571,7 +581,9 @@ TEST(Registry, SiteErrors)
   ASSERT_NE(last, std::string::npos);
   zones.insert(last,
     ",{\"type\": \"Feature\", \"properties\": {\"id\": \"Z_INDOOR\", \"ceiling_m\": 3.0, \"no_entry\": [\"boat\"]},"
-    " \"geometry\": {\"type\": \"Polygon\", \"coordinates\": [[[90, 90], [110, 90], [110, 110], [90, 110], [90, 90]]]}}");
+    " \"geometry\": {\"type\": \"Polygon\", \"coordinates\": [[[90, 90], [110, 90], [110, 110], [90, 110], [90, 90]]]}}"
+    ",{\"type\": \"Feature\", \"properties\": {\"id\": \"Z_KO\", \"keep_out\": true},"
+    " \"geometry\": {\"type\": \"Polygon\", \"coordinates\": [[[90, -90], [95, -90], [95, -85], [90, -85], [90, -90]]]}}");
   tmp.write("site/zones.geojson", zones);
   std::string fleet = readFile(fs::path(REGISTRY_DIR) / "fleet.yaml");
   const auto pad = fleet.find("landing_pads: [PAD_1]");
@@ -586,8 +598,10 @@ TEST(Registry, SiteErrors)
   EXPECT_TRUE(hasError(errors, "ufo:U1 的 zone Z_NOWHERE 不在 zones.geojson"));
   EXPECT_TRUE(hasError(errors, "machine:TX：machine 的安全距離是 per_instance"));
   EXPECT_TRUE(hasError(errors, "machine:TA1 重複"));
-  EXPECT_TRUE(hasError(errors, "machine:TA1 的狗觀察姿態在狗的禁入區 Z_HV_A"));
-  EXPECT_TRUE(hasError(errors, "OBS_BAD 在 quadruped 的禁入區 Z_HV_A"));
+  EXPECT_TRUE(hasError(errors, "machine:TA1 的狗觀察姿態在狗的禁入區 Z_NODOG_TB34"));
+  EXPECT_TRUE(hasError(errors, "machine:TY 的無人機觀察點在禁飛區 Z_NOFLY_TB12"));
+  EXPECT_TRUE(hasError(errors, "OBS_BAD 在 quadruped 的禁入區 Z_NODOG_TB34"));
+  EXPECT_TRUE(hasError(errors, "Z_KO 是 keep_out"));
   EXPECT_TRUE(hasError(errors, "OBS_HIGH 的高度 5 m 超過 Z_INDOOR 的天花板 3 m"));
   EXPECT_TRUE(hasError(errors, "Z_INDOOR 的 no_entry 平台 boat"));
   EXPECT_TRUE(hasError(errors, "PAD_9 的 kind helipad"));
@@ -647,13 +661,13 @@ TEST(Registry, SiteZonesForCbba)
   const Registry reg = loadRegistry(REGISTRY_DIR);
   const Site site = loadSite(SITE_DIR);
   EXPECT_TRUE(checkSite(site, reg).empty()) << firstOf(checkSite(site, reg));
-  EXPECT_EQ(site.version, 1);
+  EXPECT_EQ(site.version, 2);
   ASSERT_EQ(site.policies.size(), 2u);
   EXPECT_EQ(reg.robot(50)->floor, 1);
   EXPECT_EQ(reg.robot(1)->floor, 1);
 
   const cbba_core::ZoneRegistry zones = toZoneRegistry(site, &reg);
-  EXPECT_EQ(zones.version, 1);
+  EXPECT_EQ(zones.version, 2);
   ASSERT_EQ(zones.zones.size(), site.zones.size());
   const auto index = [&site](const std::string & id) {
       for (std::size_t i = 0; i < site.zones.size(); ++i) {
@@ -665,7 +679,9 @@ TEST(Registry, SiteZonesForCbba)
     };
   const cbba_core::ZoneArea & hv = zones.zones[index("Z_HV_A")];
   EXPECT_EQ(hv.floor, 1);
-  EXPECT_EQ(hv.no_entry, 1u << 2);   // quadruped 的代碼 2
+  EXPECT_EQ(hv.no_entry, 0u);         // 2026-12-08 起高壓區本身不禁狗
+  EXPECT_EQ(zones.zones[index("Z_NODOG_TB34")].no_entry, 1u << 2);   // quadruped 的代碼 2
+  EXPECT_EQ(zones.zones[index("Z_NOFLY_TB12")].no_entry, 1u << 1);   // uav
   EXPECT_TRUE(zones.zones[index("Z_CONTROL")].indoor);
   const cbba_core::ZonePolicy * p1 = zones.policy(1);
   ASSERT_NE(p1, nullptr);

@@ -175,7 +175,7 @@
     "bt_stop_pattern": "lib/task_manager/task_manager_node",
     "bt_check": "test -f /home/ncrl/CBBA_BT/dog_ws/install/setup.bash",
     "bt_sim_start": "source {repo}/dog_ws/install/setup.bash && exec python3 {repo}/docker/scripts/fake_nav_body.py --world {world} --ns {ns} --model {ns}_standin --start {x} {y} --speed {speed} --ptz-sec {ptz}",
-    "nav2_start": "source {repo}/dog_ws/install/setup.bash && exec ros2 launch {repo}/docker/dog/nav2_dog.launch.py ns:={ns} params:={params}",
+    "nav2_start": "exec bash {repo}/docker/dog/nav2_up.sh {ns} {params}",
     "nav2_stop_pattern": "nav2_dog.launch.py",
     "nav2_node_pattern": "lib/nav2_",
     "_nav2說明": "--dog nav2（2026-11-29，B 模式，docs/dog_nav2_b_mode.md）：伯宇的狗 BT＋真的 Nav2（sim 容器，每隻一套 nav2_dog.launch.py，地圖 gen_nav2_map.py、禁區遮罩 zones_to_keepout.py，itest 每次產生在輸出目錄的 nav2/）＋運動學身體（bt_sim_start 加 --nav2：積分 cmd_vel）。sim 映像要有 Nav2（sim.Dockerfile 2026-11-29 加的）",

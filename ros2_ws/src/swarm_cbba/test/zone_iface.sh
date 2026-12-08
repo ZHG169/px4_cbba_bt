@@ -2,9 +2,9 @@
 # 任務欄位補齊第二批（2026-11-18：05 區域、08 能力、07 搶占；協定版本 5）的節點測試：閘道＋狗（50）的 cbba_node，
 # 都給 registry_dir、site_dir（yard），不用 BT，約 1 分鐘
 #   Z1 載入區域註冊表（版本、區域、政策）；狗從 fleet.yaml 讀到樓層 1
-#   Z2 狗的任務、觀察點在高壓區（Z_HV_A，狗 no_entry）→ 閘道拒絕
+#   Z2 狗的任務、觀察點在禁狗區（Z_NODOG_TB34，2026-12-08 起高壓區本身不禁狗）→ 閘道拒絕
 #   Z3 不認得的 zone_policy_id → 閘道拒絕
-#   Z4 狗的區域註冊表版本不同（2 vs 1）：zone_warning＋log，照常出價、拿到任務
+#   Z4 狗的區域註冊表版本不同（3 vs 2）：zone_warning＋log，照常出價、拿到任務
 #   Z5 E_HW 拿掉 rgb_camera → capability_restored 放回來（log）
 #   Z6 單獨 P0、在 2 樓（狗在 1 樓 → WRONG_FLOOR，沒人接）：10 s 後閘道的看門狗 → task_orphaned P0_UNASSIGNED、
 #      FallbackRequest P0_UNASSIGNED（有 fallback_template）
@@ -18,8 +18,8 @@ L=${OUT:-/tmp/cbba_zone}; rm -rf "$L" "$CBBA_LOCK_DIR"; mkdir -p "$L/state" "$CB
 CFG=$(ros2 pkg prefix swarm_cbba)/share/swarm_cbba/config
 REG=$REPO/registry
 SITE=$REPO/site-config/yard
-SITE2=$L/site_v2   # 狗用：版本 2（內容一樣）
-cp -r $SITE $SITE2 && sed -i 's/"version": 1,/"version": 2,/' $SITE2/zones.geojson
+SITE2=$L/site_v3   # 狗用：版本 3（內容一樣）
+cp -r $SITE $SITE2 && sed -i 's/"version": 2,/"version": 3,/' $SITE2/zones.geojson
 COMMON=(-p udp_port:=14684 -p state_dir:=$L/state -p registry_dir:=$REG)
 PASS=0; FAIL=0
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
@@ -51,13 +51,13 @@ inject() {
 field() { grep -o "$2=[^,)]*" $L/inject_$1.log | head -1 | cut -d= -f2; }
 
 # ---------- Z1 ----------
-has $L/gcs.log "區域註冊表 $SITE：版本 1、8 個區域、2 個政策" && ok "Z1 閘道載入區域註冊表（版本 1、8 區、2 政策）" ||
+has $L/gcs.log "區域註冊表 $SITE：版本 2、12 個區域、2 個政策" && ok "Z1 閘道載入區域註冊表（版本 2、12 區、2 政策）" ||
   bad "Z1 閘道（看 $L/gcs.log）"
-has $L/dog.log "版本 2、8 個區域、2 個政策；樓層 1" && ok "Z1 狗載入（版本 2）、fleet.yaml 的樓層 1" || bad "Z1 狗（看 $L/dog.log）"
+has $L/dog.log "版本 3、12 個區域、2 個政策；樓層 1" && ok "Z1 狗載入（版本 3）、fleet.yaml 的樓層 1" || bad "Z1 狗（看 $L/dog.log）"
 
 # ---------- Z2、Z3 ----------
-inject z2 -10.0 15.0 ""
-[ "$(field z2 accepted)" = "False" ] && grep -q "Z_HV_A" $L/inject_z2.log && ok "Z2 觀察點在 Z_HV_A（狗不能進）：閘道拒絕" ||
+inject z2 -5.0 0.0 ""
+[ "$(field z2 accepted)" = "False" ] && grep -q "Z_NODOG_TB34" $L/inject_z2.log && ok "Z2 觀察點在 Z_NODOG_TB34（狗不能進）：閘道拒絕" ||
   bad "Z2（看 $L/inject_z2.log）"
 inject z3 20.0 20.0 ", zone_policy_id: 9"
 [ "$(field z3 accepted)" = "False" ] && grep -q "zone_policy_id" $L/inject_z3.log && ok "Z3 不認得的 zone_policy_id：拒絕" ||
@@ -66,13 +66,13 @@ inject z3 20.0 20.0 ", zone_policy_id: 9"
 # ---------- Z4 ----------
 inject z4 20.0 22.0 ""
 TID=$(field z4 task_id)
-if [ "$(field z4 accepted)" = "True" ] && wait_has "區域註冊表版本 1（建立者）≠ 本機 2" $L/dog.log 5; then
+if [ "$(field z4 accepted)" = "True" ] && wait_has "區域註冊表版本 2（建立者）≠ 本機 3" $L/dog.log 5; then
   ok "Z4 版本不同：狗告警（log）"
 else
   bad "Z4 告警（看 $L/dog.log、$L/inject_z4.log）"
 fi
 sleep 1
-grep -q "區域註冊表版本 1" $L/zone_warning.txt && ok "Z4 zone_warning 話題" || bad "Z4 zone_warning（看 $L/zone_warning.txt）"
+grep -q "區域註冊表版本 2" $L/zone_warning.txt && ok "Z4 zone_warning 話題" || bad "Z4 zone_warning（看 $L/zone_warning.txt）"
 wait_re "指派給 BT：[0-9A-F]{4}\\." $L/dog.log 5 &&   # 啟動時那行「指派給 BT：無」不算
   ok "Z4 照常出價：狗拿到任務" || bad "Z4 狗沒拿到任務（看 $L/dog.log）"
 

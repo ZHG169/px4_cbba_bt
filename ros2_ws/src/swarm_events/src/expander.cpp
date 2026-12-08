@@ -259,7 +259,8 @@ std::string zoneAt(const swarm_cbba::Site & site, double x, double y)
   const swarm_cbba::Zone * best = nullptr;
   double best_area = 0.0;
   for (const auto & z : site.zones) {
-    if (z.contains(x, y)) {
+    // 只是禁入範圍的（keep_out，2026-12-08）不是事件的所在區域：(−10, 0) 照舊是 Z_HV_B，不是裡面的禁狗區
+    if (!z.keep_out && z.contains(x, y)) {
       const double a = polygonArea(z);
       if (best == nullptr || a < best_area) {
         best = &z;
@@ -326,11 +327,25 @@ std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, c
   return std::nullopt;
 }
 
+const Station * crowdedBy(const std::vector<Station> & stations, const std::string & platform, double x, double y,
+  double separation)
+{
+  const auto any = [](const std::string & p) {return p.empty() || p == "any";};
+  for (const auto & s : stations) {
+    if ((any(platform) || any(s.platform) || s.platform == platform) && std::hypot(s.x - x, s.y - y) < separation) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
 std::optional<std::array<double, 2>> standPoint(const swarm_cbba::Site & site, const std::string & platform,
-  double tx, double ty, double standoff, double clearance)
+  double tx, double ty, double standoff, double clearance, const std::function<bool(double, double)> & extra)
 {
   constexpr double kPi = 3.14159265358979323846;
-  auto clear = [&](double x, double y) {return clearOfZones(site, platform, x, y, clearance);};   // 離邊線 ≥ clearance
+  auto clear = [&](double x, double y) {   // 離邊線 ≥ clearance（＋呼叫者的條件：離別的站位夠遠）
+      return clearOfZones(site, platform, x, y, clearance) && (!extra || extra(x, y));
+    };
   // 偏好的方向：背離最近的禁入區（區域頂點的平均當中心）；附近沒有禁入區 → 南邊（任意，固定才可重現）
   double pref = -kPi / 2.0;
   double best = 1e18;
@@ -515,21 +530,73 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
       x = (*anchor)[0];
       y = (*anchor)[1];
     }
-    p.x = x;
-    p.y = y;
-    p.z = z;
+    // ---- 2c 站位間距（2026-12-07）：別的進行中任務（occupied）和這一組前面的角色，同平台的站位要隔 station_separation_m。
+    //      任務點不同但很近時，兩台在相鄰的目標間反覆避讓、晃動 → 由 Planner 挪開站位；挪不開 → blocked（event_manager 依優先級排先後）
+    std::vector<Station> others = options.occupied;
+    for (const auto & q : plan.roles) {
+      others.push_back(Station{q.platform, q.station_x, q.station_y, plan.event_id + " " + q.role, 0, q.priority});
+    }
+    const double sep = options.station_separation_m;
+    const auto spaced = [&](double sx, double sy) {return sep <= 0.0 || crowdedBy(others, r.platform, sx, sy, sep) == nullptr;};
+    const auto block = [&](double sx, double sy) {
+        const Station * c = crowdedBy(options.occupied, r.platform, sx, sy, sep);
+        if (c != nullptr) {   // 同一組前面的角色擋住的不排先後（整組一起派），只記警告
+          p.blocked_by = c->label;
+          p.blocked_task = c->task_id;
+          p.blocked_priority = c->priority;
+        } else {
+          plan.warnings.push_back(r.role + "：STATION_CROWDED 站位離同一組的角色不到 " + fmt2(sep) + " m");
+        }
+      };
 
     // ---- 2b 站位（2026-11-28）：限平台的角色、第一個 go_to 有 standoff_m → 在目標（看的點）周圍找禁入區外的站位，
     //      寫進 go_to.location（BT 照著站，不再依自己過來的方向往後退）；任務位置（出價用）照舊是觀察點 ----
     std::optional<std::array<double, 2>> stand;
     const double standoff = firstGoToStandoff(r);
     if (standoff > 0.0 && r.platform != "any" && !r.platform.empty()) {
-      stand = standPoint(site, r.platform, look.x, look.y, standoff, options.zone_clearance_m);
+      stand = standPoint(site, r.platform, look.x, look.y, standoff, options.zone_clearance_m, spaced);
+      if (!stand) {   // 離別的站位夠遠的找不到：照舊的站位，標記擋住的
+        stand = standPoint(site, r.platform, look.x, look.y, standoff, options.zone_clearance_m);
+        if (stand) {
+          block((*stand)[0], (*stand)[1]);
+        }
+      }
       if (!stand) {
         return failed(plan, "BAD_LOCATION", "角色 " + r.role + " 在目標旁 " + fmt2(standoff) + "～" +
           fmt2(standoff + 15.0) + " m 內找不到禁入區外的站位");
       }
       p.location_source += " -> stand (" + fmt2((*stand)[0]) + ", " + fmt2((*stand)[1]) + ")";
+    } else if (!spaced(x, y)) {
+      // 沒有 standoff：站位＝觀察點。往外繞圈找（每 0.5 m、最遠 kStationShiftMax），可以進、離別的站位夠遠
+      constexpr double kPi = 3.14159265358979323846;
+      bool moved = false;
+      for (double rr = kAnchorStep; rr <= kStationShiftMax + 1e-9 && !moved; rr += kAnchorStep) {
+        const int n = std::max(8, static_cast<int>(2.0 * kPi * rr / kAnchorStep));
+        for (int k = 0; k < n && !moved; ++k) {
+          const double a = 2.0 * kPi * k / n;
+          const double ox = x + rr * std::cos(a);
+          const double oy = y + rr * std::sin(a);
+          if ((r.platform.empty() || r.platform == "any" || clearOfZones(site, r.platform, ox, oy, options.zone_clearance_m)) &&
+            spaced(ox, oy))
+          {
+            p.location_source += " -> spaced (" + fmt2(ox) + ", " + fmt2(oy) + ")";
+            x = std::round(ox * 100.0) / 100.0;
+            y = std::round(oy * 100.0) / 100.0;
+            moved = true;
+          }
+        }
+      }
+      if (!moved) {
+        block(x, y);
+      }
+    }
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.station_x = stand ? (*stand)[0] : x;
+    p.station_y = stand ? (*stand)[1] : y;
+    if (!p.blocked_by.empty()) {
+      p.location_source += " (blocked by " + p.blocked_by + ")";
     }
 
     // ---- 3 steps ----

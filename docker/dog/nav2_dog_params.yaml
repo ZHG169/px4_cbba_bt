@@ -197,8 +197,11 @@
     robot_base_frame: {ns}/base_link
     odom_topic: /{ns}/odom
     bt_loop_duration: 10
-    default_server_timeout: 20
-    wait_for_service_timeout: 1000
+    # 2026-12-08（itest 20261208_211321_demo）：巡邏中被插單時，取消舊目標後 controller_server 超過 1 s 才確認新的 follow_path，
+    # bt_navigator 就回 FAILURE（狗 BT 報 NAV_FAILED、60 s 不出價，入侵的 rear 沒人接、整組降級）。負載高（3 套 Nav2＋Gazebo
+    # 兩台錄影鏡頭）時常見 → 放寬（原本 20、1000 ms）
+    default_server_timeout: 500
+    wait_for_service_timeout: 5000
     navigators: ["navigate_to_pose", "navigate_through_poses"]
     navigate_to_pose:
       plugin: "nav2_bt_navigator::NavigateToPoseNavigator"

@@ -93,8 +93,8 @@ w, h = map(int, data[1].split()); px = data[3]
 ox, oy = meta["origin"][:2]; res = meta["resolution"]
 def at(x, y):
     return px[(h - 1 - int((y - oy) / res)) * w + int((x - ox) / res)]
-# Z_HV_A 中心、Z_HV_B 中心是禁區；Z_HV_B 邊線外 0.5 m 的任務點、空地是可以走的
-print("ok" if at(-10, 15) == 0 and at(-10, 0) == 0 and at(-14, 3.5) != 0 and at(0, -25) != 0 else "bad")
+# 2026-12-08 起禁狗區只有 Z_PADS、Z_NODOG_TB34：它們的中心是禁區；禁狗區邊線外 0.5 m、高壓區 Z_HV_A（不再禁狗）、空地是可以走的
+print("ok" if at(-40, -25) == 0 and at(-5, 0) == 0 and at(-14, 3.5) != 0 and at(-10, 15) != 0 and at(0, -25) != 0 else "bad")
 EOF
 )
   [ "$PIX" = "ok" ] && ok "K1 keepout 遮罩：禁區中心黑、邊線外 0.5 m 與空地白（$(tail -1 $L/keepout.log | cut -c1-60)…）" ||

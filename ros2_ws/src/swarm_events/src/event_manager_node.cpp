@@ -33,7 +33,7 @@
 //   （swarm_cbba/task_spec_validator）；展開器也打開了前置條件鏈、禁入區、安全距離、天花板的檢查
 // 參數：registry_dir、site_dir（必填，和閘道同一份）、rules_file（預設 <site_dir>/event_rules.yaml）；
 //   auto_dispatch（true；false = 只判斷、不注入，派遣交給值班）、vlm_enabled（false：沒有 VLM 時直接用 L2 的信心）、
-//   on_hours_start／on_hours_end（8／18，time_rule 的上班時段）、retarget_m（3.0）、zone_clearance_m（0.8，站位離禁區邊線）、
+//   on_hours_start／on_hours_end（8／18，time_rule 的上班時段）、retarget_m（3.0）、zone_clearance_m（0.8，站位離禁區邊線）、station_separation_m（2.0，2026-12-07：別的事件的站位要隔多遠，挪不開就依優先級排先後）、
 //   state_dir（空 = 不存檔；有的話存 event_manager_state.yaml、事件日誌 incidents.log，重開沿用）、id_prefix（空 = ev＋啟動時刻）。
 // 註冊表、場域、規則讀不到或不一致就拒絕啟動。
 #include <algorithm>
@@ -138,6 +138,8 @@ public:
     cfg.retarget_m = declare_parameter<double>("retarget_m", 3.0);
     // 站位、安全錨點離禁入區邊線的距離（2026-11-30，原本寫死 0.5 m）：機身半徑＋裕度，要和 Nav2 禁區層的膨脹一致
     zone_clearance_m_ = declare_parameter<double>("zone_clearance_m", swarm_events::kZoneClearance);
+    // 站位間距（2026-12-07）：同平台的站位要隔這麼遠（別的事件還開著的角色）；0 = 不檢查
+    station_separation_m_ = declare_parameter<double>("station_separation_m", swarm_events::kStationSeparation);
     retarget_m_ = cfg.retarget_m;
     cfg.id_prefix = declare_parameter<std::string>("id_prefix", "");
     cfg.storm_max_per_zone = static_cast<int>(declare_parameter<int64_t>("storm_max_per_zone", 3));
@@ -352,7 +354,69 @@ private:
       return;
     }
     const RoleState st = m.status == swarm_interfaces::msg::Task::DONE ? RoleState::DONE : RoleState::CANCELLED;
+    closed_tasks_.insert(m.task_id);
     handle(manager_->onRoleState(it->second.first, it->second.second, st, "", nowSec()));
+    releaseHeld(m.task_id);
+  }
+
+  // 站位被擋住、先不注入的角色（2026-12-07）：擋住它的任務結束 → 這個事件重新展開（站位重算），注入暫緩的角色
+  void releaseHeld(std::uint64_t closed)
+  {
+    const auto who = task_role_.find(closed);
+    if (who == task_role_.end()) {
+      return;
+    }
+    const std::string label = who->second.first + " " + who->second.second;   // 擋住的是「事件 角色」
+    std::set<std::string> events;
+    for (const auto & [event_id, roles] : held_) {
+      for (const auto & [role, blocker] : roles) {
+        if (blocker == label) {
+          RCLCPP_INFO(get_logger(), "%s 角色 %s：擋住它的 %s（任務 %llu）結束了，重新展開、注入", event_id.c_str(),
+            role.c_str(), label.c_str(), static_cast<unsigned long long>(closed));
+          events.insert(event_id);
+        }
+      }
+    }
+    for (const auto & event_id : events) {
+      const auto * rec = manager_->find(event_id);
+      const auto inj = injected_.find(event_id);
+      if (rec == nullptr || inj == injected_.end() || swarm_events::isTerminal(rec->state)) {
+        held_.erase(event_id);
+        continue;
+      }
+      Action a;
+      a.kind = Action::Kind::REPLAN;
+      a.event_id = event_id;
+      a.rule = inj->second.rule;
+      a.incident_revision = rec->incident_revision;
+      a.plan_version = rec->plan_version;
+      expandAndInject(a);
+    }
+  }
+
+  // 別的事件還開著的角色的站位（展開時要隔開）
+  std::vector<swarm_events::Station> occupiedStations(const std::string & except) const
+  {
+    std::vector<swarm_events::Station> out;
+    for (const auto & [event_id, inj] : injected_) {
+      if (event_id == except) {
+        continue;
+      }
+      const auto held = held_.find(event_id);
+      for (const auto & r : inj.plan.roles) {
+        // 已經送出注入的都算（回覆還沒回來、task_id 還是 0 的也算：同時來的幾個事件一個接一個展開）；
+        // 暫緩的（還沒注入）、結束的不算
+        const auto ri = inj.roles.find(r.role);
+        if (ri == inj.roles.end() || closed_tasks_.count(ri->second.task_id) ||
+          (held != held_.end() && held->second.count(r.role)))
+        {
+          continue;
+        }
+        out.push_back(swarm_events::Station{r.platform, r.station_x, r.station_y, event_id + " " + r.role,
+          ri->second.task_id, r.priority});
+      }
+    }
+    return out;
   }
 
   void onTaskReport(const swarm_interfaces::msg::TaskReport & m)
@@ -706,6 +770,8 @@ private:
     swarm_events::ExpandOptions opt;
     opt.zone_clearance_m = zone_clearance_m_;
     opt.rule = a.rule;
+    opt.occupied = occupiedStations(a.event_id);
+    opt.station_separation_m = station_separation_m_;
     const swarm_events::Plan plan = swarm_events::expand(inc, rules_, registry_, site_, opt);
     const double now = nowSec();
     if (!plan.ok) {
@@ -718,6 +784,12 @@ private:
     }
     for (const auto & w : plan.warnings) {
       RCLCPP_INFO(get_logger(), "%s 展開警告：%s", a.event_id.c_str(), w.c_str());
+    }
+    for (const auto & r : plan.roles) {   // 站位挪開（2026-12-07）：itest S1 讀這一行
+      if (r.location_source.find("-> spaced") != std::string::npos) {
+        RCLCPP_INFO(get_logger(), "%s 角色 %s 站位挪開：%s（離別的事件的站位至少 %.1f m）", a.event_id.c_str(), r.role.c_str(),
+          r.location_source.c_str(), station_separation_m_);
+      }
     }
     if (!inject_client_->service_is_ready()) {
       const auto more = manager_->onDispatchResult(a.event_id, false, {}, "閘道的 inject_task 沒有回應", now);
@@ -746,6 +818,14 @@ private:
     } else {
       to_inject = swarm_events::changedRoles(inj.plan, plan, retarget_m_);
     }
+    // 先前因為站位被擋住而暫緩的角色，這次也要注入（擋住的任務結束後由 releaseHeld 進來）
+    auto & held = held_[a.event_id];
+    for (const auto & [role, task] : held) {
+      if (std::find(to_inject.begin(), to_inject.end(), role) == to_inject.end()) {
+        to_inject.push_back(role);
+      }
+    }
+    held.clear();
     inj.rule = a.rule;
     inj.plan = plan;
     std::vector<std::pair<std::string, bool>> roles;
@@ -761,6 +841,20 @@ private:
         continue;
       }
       RoleInj & ri = inj.roles[r.role];
+      // 站位離別的進行中任務太近、Planner 挪不開（2026-12-07；2-1 驗收情境 5「兩事件同時：依優先級，P0 先處理」）：
+      // 優先級比擋住它的高 → 照常注入（CBBA 的搶占處理）；同級或比較低 → 還沒注入過的先不注入，等擋住它的結束再注入
+      // （已經注入過的照常改版：已經有人在做）
+      if (!r.blocked_by.empty()) {
+        if (static_cast<int>(r.priority) < r.blocked_priority) {
+          RCLCPP_INFO(get_logger(), "%s 角色 %s：站位離 %s 不到 %.1f m、挪不開；P%u 比 P%d 高，照常注入（交給搶占）",
+            a.event_id.c_str(), r.role.c_str(), r.blocked_by.c_str(), station_separation_m_, r.priority, r.blocked_priority);
+        } else if (ri.task_id == 0) {
+          held[r.role] = r.blocked_by;
+          RCLCPP_WARN(get_logger(), "%s 角色 %s：站位離 %s 不到 %.1f m、挪不開 → 排在它後面（P%u 不比 P%d 高），先不注入",
+            a.event_id.c_str(), r.role.c_str(), r.blocked_by.c_str(), station_separation_m_, r.priority, r.blocked_priority);
+          continue;
+        }
+      }
       const std::uint16_t revision = static_cast<std::uint16_t>(ri.revision + 1);
       auto req = std::make_shared<InjectTask::Request>();
       req->incident_id = a.event_id;
@@ -965,6 +1059,9 @@ private:
   double retarget_m_{3.0};
   std::string state_dir_;
   std::map<std::string, Injected> injected_;
+  std::set<std::uint64_t> closed_tasks_;                              // 結束的任務（task_closed）
+  std::map<std::string, std::map<std::string, std::string>> held_;   // 事件 → 暫緩的角色 → 擋住它的「事件 角色」
+  double station_separation_m_{swarm_events::kStationSeparation};
   std::map<std::uint64_t, std::pair<std::string, std::string>> task_role_;   // task_id → (事件, 角色)
   std::map<std::uint64_t, RoleState> assign_state_;
   // 到場保留（2026-11-25）：各角色任務最近一筆 assignments、各載具最近的狀態（agent_presence）

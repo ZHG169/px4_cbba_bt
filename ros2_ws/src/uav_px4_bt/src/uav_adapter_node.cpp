@@ -26,7 +26,8 @@
 //   tick_period_ms（50）、min_battery（20）、return_home_delay（2；待命這麼久飛回起降點上空，負值 = 原地）、
 //   takeoff_on_start（true：開機就起飛到巡檢高度，和舊 BT 一樣；false：停在地上，第一個要飛的步驟才起飛）、
 //   inspect_duration（5）、wait_duration（5）、timeout_margin（30）、fire_tag（101；0 = 不看火）、feedback_period（0.5 s）、
-//   zones_file（patrol 的 area 用；預設環境變數 CBBA_SITE_DIR/zones.geojson）、track_lost_s（5）、
+//   zones_file（patrol 的 area、禁飛區〔no_entry 含 uav，2026-12-08：所有移動都繞開〕；預設環境變數 CBBA_SITE_DIR/zones.geojson）、
+//   nofly_clearance（1 m：繞行的角落、目標在禁飛區裡時停的點離邊線多遠）、track_lost_s（5）、
 //   platform_state_period（1 s）、detection_period（0.5 s：看得到的火多久再送一次 Detection）
 #include <algorithm>
 #include <atomic>
@@ -96,6 +97,17 @@ public:
     sc.fire_dedup_radius = cfg.fire_dedup_radius;
     platform_ = std::make_unique<Px4Platform>(*this);
     ctx_ = std::make_unique<UavContext>(*platform_, cfg);
+    // 禁飛區（2026-12-08）：zones_file 裡 no_entry 含 uav 的區域，所有移動都繞開（nofly.hpp）
+    const double nofly_clearance = declare_parameter<double>("nofly_clearance", 1.0);
+    ctx_->nofly.setZones(nofly_, nofly_clearance);
+    if (!nofly_.empty()) {
+      std::string ids;
+      for (const auto & b : nofly_) {
+        ids += (ids.empty() ? "" : "、") + b.id;
+      }
+      RCLCPP_INFO(get_logger(), "禁飛區 %zu 個（%s）：路上繞開、目標在裡面時停在邊線外 %.1f m", nofly_.size(), ids.c_str(),
+        nofly_clearance);
+    }
     flight_ = std::make_unique<UavFlight>(*ctx_, platform_->altitude(), min_battery, return_home_delay);
     flight_->setStayLanded(!takeoff_on_start);
     executor_ = std::make_unique<UavStepExecutor>(*ctx_, *flight_, sc);
@@ -159,6 +171,22 @@ private:
           ring.push_back({pts[i][0].as<double>(), pts[i][1].as<double>(), 0.0});
         }
         zones_[id] = ring;
+        // 禁飛區：no_entry 含 uav（外框矩形）
+        bool nofly = false;
+        const YAML::Node no_entry = f["properties"]["no_entry"];
+        for (std::size_t k = 0; no_entry && no_entry.IsSequence() && k < no_entry.size(); ++k) {
+          nofly = nofly || no_entry[k].as<std::string>() == "uav";
+        }
+        if (nofly && !ring.empty()) {
+          NoFlyBox b{id, ring[0].x, ring[0].x, ring[0].y, ring[0].y};
+          for (const Vec3 & q : ring) {
+            b.x0 = std::min(b.x0, q.x);
+            b.x1 = std::max(b.x1, q.x);
+            b.y0 = std::min(b.y0, q.y);
+            b.y1 = std::max(b.y1, q.y);
+          }
+          nofly_.push_back(b);
+        }
       }
       RCLCPP_INFO(get_logger(), "patrol 的區域：%zu 個（%s）", zones_.size(), file.c_str());
     } catch (const std::exception & e) {
@@ -458,6 +486,7 @@ private:
   rclcpp::Subscription<swarm_interfaces::msg::Detection>::SharedPtr onboard_sub_;
   std::map<std::uint16_t, std::pair<Vec3, double>> presence_;   // 鄰機 → (位置, 那則 AGENT_STATE 的時刻)
   std::map<std::string, std::vector<Vec3>> zones_;
+  std::vector<NoFlyBox> nofly_;     // 禁飛區（loadZones 讀，建立 UavContext 後交給它）
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr patrol_goal_sub_;
   double last_reservations_{0.0};
   rclcpp::TimerBase::SharedPtr timer_;

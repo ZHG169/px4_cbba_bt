@@ -118,6 +118,11 @@ if [ "${EXECUTOR}" = task_manager ]; then
     # PATROL_FILE=<yaml>：例行巡邏的路線（points、dwell_s；沒任務時照路線巡，有任務插隊、做完接著巡；2026-11-26）；
     # 路徑裡的 {id} 換成機號（每台一條自己的路線，2026-11-28）
     PATROL_FILE="${PATROL_FILE:+${PATROL_FILE//\{id\}/${UAV_ID}}}"
+    # 這台沒有路線檔（2026-12-08：itest demo 的缺席無人機不巡邏）→ 不巡
+    if [ -n "${PATROL_FILE}" ] && [ ! -f "${PATROL_FILE}" ]; then
+        echo "[cbba_uav] uav${UAV_ID} 沒有例行巡邏路線（${PATROL_FILE} 不存在），不巡"
+        PATROL_FILE=""
+    fi
     ros2 run uav_px4_bt uav_task_manager_node --ros-args -r __node:="uav${UAV_ID}_task_manager" \
         --params-file "${BT_PARAMS}" -p agent_id:="${UAV_ID}" ${PATROL_FILE:+-p patrol_file:="${PATROL_FILE}"} 2>&1 | prefix bt &
     PIDS+=($!)

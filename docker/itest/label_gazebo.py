@@ -15,6 +15,9 @@
 
 時間對齊：gazebo.mp4 用模擬時間錄，事件是牆上時間。有 clock 事件（ros_bridge 2026-11-05 起記 /clock）時照
 模擬時間換算（模擬快慢會變也對得上）；沒有時用 demo_plan.json 的 record.t0、t1 線性換算（--t0、--t1 可以手動給）。
+2026-12-08（使用者：標籤比載具慢很多格）：錄影器收到開始指令後約 3 s 才真的開始錄（12/08 四輪都是影片比 t0～t1 的模擬時間
+短 3.0 s），照 t0 對齊時標籤落後 3 s（45 格）。改成對齊**結束**：影片最後一格＝停止指令那一刻（record.t1～t1_stop 的中間），
+往前推影片長度就是開頭；印出估到的開始延遲。
 要主機的 ffmpeg、Pillow 和中文字型（Noto Sans CJK；沒有時用預設字型，中文會變方塊）。
 """
 import argparse
@@ -36,8 +39,10 @@ REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 # 顏色：任務同 Gazebo 的地面標記；載具一律黑白（2026-11-05）
 TASK_COLORS = {"G": "#1ab233", "M": "#2666e6", "T": "#f2bf0d", "F": "#d91a14", "P": "#8e44ad",   # P：狗的巡檢點
-               "I": "#7a0000"}   # I：入侵者（Gazebo 的紅色直立方塊，2026-11-30）
+               "I": "#7a0000",   # I：入侵者（Gazebo 的紅色直立方塊，2026-11-30）
+               "W": "#56708a", "S": "#1f6fe0"}   # W：路人（灰藍）；S：情境字幕（2026-12-08）
 ZONE_COLOR = "#e06666"           # 禁狗區（Gazebo 的半透明紅色地面，zone_overlay.py）
+NOFLY_COLOR = "#4a7ff0"          # 禁飛區（藍色，2026-12-08）
 INK, PAPER = "#111111", "#ffffff"
 FONT_FILES = ["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
               "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc"]
@@ -213,9 +218,12 @@ def build(plan, events, out_dir):
                 subs.append((f["reported_t"], f"{who} 發現 {task['label']} → 地面任務", "F"))
             if task["done"]:
                 subs.append((task["done"], f"{task['label']} 處理完", "F"))
-    for q in plan.get("intruders") or []:      # 入侵者（2026-11-30）
+    for q in plan.get("intruders") or []:      # 入侵者（2026-11-30）；路人（bystander）不是入侵者（2026-12-08）
         if q.get("log"):
-            subs.append((q["log"][0][0], f"入侵者 {q['name']} 出現", "I"))
+            subs.append((q["log"][0][0], f"{'路人' if q.get('bystander') else '入侵者'} {q['name']} 出現", "W" if q.get("bystander") else "I"))
+    # 情境的關鍵時刻（2026-12-08，itest 的 build_story：分不出目標、鎖定、交接、返航、略過空中角色、繞禁飛區、狗等 gate…）
+    for it in plan.get("story") or []:
+        subs.append((it["t"], it["zh"], "S"))
     subs.sort(key=lambda s: s[0])
     return uavs, dogs, dog_name, clock, tasks, doing, subs
 
@@ -234,7 +242,12 @@ def wall_clock(plan, clock, duration, t0_arg, t1_arg):
             i = min(max(bisect.bisect_right(ts, t), 1), len(ts) - 1)
             a = (t - ts[i - 1]) / (ts[i] - ts[i - 1]) if ts[i] > ts[i - 1] else 0.0
             return sims[i - 1] + (sims[i] - sims[i - 1]) * a
-        sim0 = sim_at(t0)
+        # 對齊結束（2026-12-08）：停止指令送出（t1）到回覆（t1_stop）之間停的；沒有 t1_stop 時用 t1
+        t_end = t1 if t1 is not None else ts[-1]
+        if rec.get("t1_stop") and t1_arg is None:
+            t_end = 0.5 * (t_end + rec["t1_stop"])
+        sim0 = sim_at(t_end) - duration
+        print(f"錄影開始比指令晚 {sim0 - sim_at(t0):.2f} s（模擬時間；照結束對齊）")
 
         def wall(tv):
             target = sim0 + tv
@@ -264,20 +277,40 @@ def main():
     ap.add_argument("--output", default="gazebo_labeled.mp4")
     ap.add_argument("--t0", type=float, default=None, help="錄影開始的牆上時間（沒有 record.t0 時）")
     ap.add_argument("--t1", type=float, default=None, help="錄影結束的牆上時間（沒有 clock 事件、record.t1 時）")
+    ap.add_argument("--camera", default=None, help="鏡頭「x y 高度 水平視角」（正上方往下看；沒給照場景的俯瞰鏡頭）")
+    ap.add_argument("--crop", default=None, help="放大視角「x y 寬度(m)」：裁出這一塊放大（2026-12-08）")
     args = ap.parse_args()
 
     src = os.path.join(args.out_dir, args.video)
     plan, events = load(args.out_dir)
-    cam = camera(plan.get("world", ""))
+    cam = tuple(float(v) for v in args.camera.split()) if args.camera else camera(plan.get("world", ""))
     if cam is None:
         sys.exit(f"場景 {plan.get('world')} 的俯瞰鏡頭不是正上方往下看，不支援")
     W, H, fps, duration = probe(src)
     cx, cy, ch, fov = cam
     focal = (W / 2) / math.tan(fov / 2)
 
-    def px(x, y, z=0.0):
+    def src_px(x, y, z=0.0):
         s = focal / (ch - z)
         return W / 2 + s * (x - cx), H / 2 - s * (y - cy)
+
+    # 放大視角（--crop，2026-12-08；使用者：不加鏡頭，跑完單純把那一塊放大）：從原影片裁出 (x, y) 為中心、寬 width m 的一塊
+    # （長寬比同原影片），放大成原影片的尺寸；標籤照放大後的比例畫（字的大小不變）
+    vf, ox, oy, k = [], 0.0, 0.0, 1.0
+    if args.crop:
+        zx, zy, zw = (float(v) for v in args.crop.split())
+        cw = max(16, min(W, int(round(zw * focal / ch))) // 2 * 2)
+        chh = max(16, min(H, int(round(cw * H / W))) // 2 * 2)
+        u, v = src_px(zx, zy)
+        ox = min(max(0, int(round(u - cw / 2))), W - cw)
+        oy = min(max(0, int(round(v - chh / 2))), H - chh)
+        k = W / cw
+        vf = ["-vf", f"crop={cw}:{chh}:{ox}:{oy},scale={W}:{H}:flags=lanczos"]
+    ppm = focal / ch * k      # 地面上 1 m 幾個像素（畫偵測範圍、監視器範圍的圓）
+
+    def px(x, y, z=0.0):
+        u, v = src_px(x, y, z)
+        return (u - ox) * k, (v - oy) * k
 
     uavs, dogs, dog_name, clock, tasks, doing, subs = build(plan, events, args.out_dir)
     wall, _, how = wall_clock(plan, clock, duration, args.t0, args.t1)
@@ -302,7 +335,7 @@ def main():
             f = next((x["label"] for x in fire_tasks if math.hypot(x["x"] - pxy["x"], x["y"] - pxy["y"]) <= 1.0), "火")
             dog_seen.setdefault(dog_name[e["dog"]], []).append((e["t"], f))
 
-    dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", src, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+    dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", src, *vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                            stdout=subprocess.PIPE)
     out = os.path.join(args.out_dir, args.output)
     enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
@@ -333,6 +366,15 @@ def main():
             else:
                 draw_tag(d, (u, v + r + 2), task["label"], color, f_tag, anchor="mt")
 
+        # 固定監視器的範圍（2026-12-08，使用者：監視器任務轉換看不出來）：淡灰虛線圓＋名字
+        for c in plan.get("fixed_cameras") or []:
+            u, v = px(c["x"], c["y"])
+            rr = float(c.get("radius", 15.0)) * ppm
+            box = [u - rr, v - rr, u + rr, v + rr]
+            for a in range(0, 360, 12):
+                d.arc(box, a, a + 6, fill="#30303090", width=2)
+            draw_tag(d, (u, v), f"監視器 {c['id']}", "#303030c0", f_small)
+
         # 狗的偵測範圍（在載具底下）
         if det_r > 0:
             for who, tr in tracks.items():
@@ -342,7 +384,7 @@ def main():
                 if p is None:
                     continue
                 u, v = px(*p[:2])
-                rr = det_r * focal / ch
+                rr = det_r * ppm
                 hit = next((f for tr_, f in dog_seen.get(who, []) if tr_ - det_dwell - 1.0 <= t <= tr_ + 4.0), None)
                 box = [u - rr, v - rr, u + rr, v + rr]
                 if hit:
@@ -361,7 +403,9 @@ def main():
             r = 11 if who.startswith("uav") else 9
             d.ellipse([u - r, v - r, u + r, v + r], outline=PAPER, width=4)
             d.ellipse([u - r, v - r, u + r, v + r], outline=INK, width=2)
-            draw_tag(d, (u, v - r - 2), who, PAPER, f_small, fg=INK, border=INK)
+            # 缺席的無人機（uav_absent，2026-12-08）：停在起降板，標「缺席」
+            absent = who.startswith("uav") and who[3:].isdigit() and int(who[3:]) in (plan.get("uav_absent") or [])
+            draw_tag(d, (u, v - r - 2), who + ("（缺席）" if absent else ""), PAPER, f_small, fg=INK, border=INK)
 
         # 入侵者（2026-11-30）：照 itest 記的位置（每 1 s 一筆）內插，標在 Gazebo 的紅色方塊上方
         for q in plan.get("intruders") or []:
@@ -376,9 +420,10 @@ def main():
             else:
                 x_, y_ = log[j][1], log[j][2]
             u, v = px(x_, y_, 1.7)
+            kind = "W" if q.get("bystander") else "I"
             d.rectangle([u - 7, v - 7, u + 7, v + 7], outline=PAPER, width=3)
-            d.rectangle([u - 7, v - 7, u + 7, v + 7], outline=TASK_COLORS["I"], width=2)
-            draw_tag(d, (u, v - 9), f"入侵者 {q['name']}", TASK_COLORS["I"], f_small, fg=PAPER)
+            d.rectangle([u - 7, v - 7, u + 7, v + 7], outline=TASK_COLORS[kind], width=2)
+            draw_tag(d, (u, v - 9), f"{'路人' if kind == 'W' else '入侵者'} {q['name']}", TASK_COLORS[kind], f_small, fg=PAPER)
 
         # 左上：影片時間（影片照模擬時間錄，播放的快慢和這個時間一致）；右上：圖例
         sec = k / fps
@@ -386,7 +431,7 @@ def main():
         # 圖例（2026-11-30 照新的任務形式）：無人機巡邏點、狗巡邏點、巡檢需求、人工指派、火警、入侵者、禁狗區
         legend = [("無人機巡邏點", TASK_COLORS["G"]), ("狗巡邏點", TASK_COLORS["P"]), ("巡檢需求", TASK_COLORS["T"]),
                   ("人工指派", TASK_COLORS["M"]), ("火警", TASK_COLORS["F"]), ("入侵者", TASK_COLORS["I"]),
-                  ("禁狗區", ZONE_COLOR)]
+                  ("禁狗區", ZONE_COLOR), ("禁飛區", NOFLY_COLOR)]
         lx, ly = W - 140, 8
         d.rounded_rectangle([lx - 8, ly - 4, W - 6, ly + 22 * len(legend) + 2], radius=4, fill=PAPER + "d8")
         for j, (text, c) in enumerate(legend):
@@ -396,7 +441,7 @@ def main():
 
         # 左上（時間下方）：最近 8 s 的事件（最多 3 則，最新的在最上面）。2026-11-05 使用者：放在下方會被播放器的
         # 進度列擋住
-        recent = [s for s in subs if t - 8.0 <= s[0] <= t][-3:]
+        recent = [s for s in subs if t - (10.0 if s[2] == "S" else 8.0) <= s[0] <= t][-4:]
         for j, (_, text, kind) in enumerate(reversed(recent)):
             yy = 44 + 28 * j
             l_, t_, r_, b_ = d.textbbox((0, 0), text, font=f_sub)

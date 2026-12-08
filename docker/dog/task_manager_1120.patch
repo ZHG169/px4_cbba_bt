@@ -2,11 +2,25 @@
 #   1 step 參數收 2-1b 的名稱（standoff_m、duration_s、distance_m、severity…），舊名稱當別名
 #   2 第一步 go_to 有 location 又有 standoff_m：location 是目標，從狗目前的位置往它退 standoff_m 再站，面向它
 #   3 BT 直接發 /<ns>/task_progress（走路中、到場 arrived、開始 started、拍完 has_observation）；改版時重讀 current_task.spec
+#   4（2026-12-08）CBBA 任務的步驟有 gate（spec 的 wait_for／sync，cbba_node 經 /<ns>/teammates 給）時先等它開（WaitGate 節點，
+#     回報 task_progress BLOCKED／ARRIVED_WAITING）：入侵的 front／rear 到點後等無人機定位、兩隻都到才拍
 # 套法：dog_bt.sh prepare（從 docs/reference 的快照複製到 dog_src/ 再 patch -p1）
-diff -ruN task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/task_manager/bt_nodes.hpp
---- a/task_manager/include/task_manager/bt_nodes.hpp	2026-11-20 16:36:26.000000000 +0800
-+++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-11-26 00:32:08.830146240 +0800
-@@ -97,6 +97,10 @@
+diff -ruN a/task_manager/bt/mission.xml b/task_manager/bt/mission.xml
+--- a/task_manager/bt/mission.xml	2026-12-08 15:28:34.006012015 +0800
++++ b/task_manager/bt/mission.xml	2026-12-08 15:28:34.007812707 +0800
+@@ -30,6 +30,8 @@
+       <LoopTask queue="{tasks}" value="{task}" if_empty="SUCCESS">
+         <Fallback name="RunOrHandleFailure">
+           <Sequence name="RunOneTaskSeq">
++            <!-- px4_cbba_bt (2026-12-08): a CBBA step with a gate (teammates) waits for it -->
++            <WaitGate task="{task}"/>
+             <SplitTask task="{task}" action="{task_action}"/>
+             <SubTree ID="RunOneTask" _autoremap="true"/>
+           </Sequence>
+diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/task_manager/bt_nodes.hpp
+--- a/task_manager/include/task_manager/bt_nodes.hpp	2026-12-08 15:28:34.006143237 +0800
++++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-12-08 15:28:34.008095335 +0800
+@@ -97,6 +97,13 @@
    int step = 0;                                                // the step in hand: its position in the list it came from, 0 = not from a list
    std::vector<std::string> step_findings;                      // photos of the step in hand, moved into its record
    std::function<void(const std::string&)> step_status_pub;     // /<ns>/step_status (std_msgs/String, JSON): one message per step state change
@@ -14,10 +28,13 @@ diff -ruN task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/
 +  // (TASK_PROGRESS over the mesh): the incident goes ON_SITE / EXECUTING / AWAITING_REVIEW by it. Fed from stepStatus (CBBA tasks only).
 +  // phase: TaskProgress::PHASE_* (2 EN_ROUTE, 3 ARRIVED, 4 EXECUTING); step_index from 0; milestone: one to add ("" = none)
 +  std::function<void(TaskId task_id, std::uint8_t phase, int step_index, const std::string& milestone)> progress_pub;
++  // px4_cbba_bt (2026-12-08): the gate of a step (/<ns>/teammates from cbba_node, CB-4): 0 OPEN, 1 WAITING, 2 UNSATISFIABLE.
++  // sync = the step is a meeting point; waiting = what it still waits for (log). Not set = no gates (every step open)
++  std::function<int(TaskId task_id, int step_index, bool& sync, std::string& waiting)> gate_query;
    struct OpenStep { bool on = false; std::string waypoint, action; int step = 0; } open_step;   // announced `running`, not closed yet
    void record(Record r, bool announce = true);                 // fills step / failure_code / findings, stores it, announces done / failed
    void stepStart(const std::string& wp, const std::string& action, int step_no);   // announces running
-@@ -164,6 +168,16 @@
+@@ -164,6 +171,16 @@
        + ",\"failure_code\":" + jstr(code) + ",\"detail\":" + jstr(detail) + ",\"findings\":[";
    for (size_t i = 0; i < findings.size(); ++i) o += (i ? "," : "") + jstr(findings[i]);
    g_ctx.step_status_pub(o + "]}");
@@ -34,9 +51,63 @@ diff -ruN task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/
  }
  inline void Ctx::record(Record r, bool announce) {
    const bool walk = r.action == "goto" || r.action == "waypoint" || r.action == "report_result";
-diff -ruN task_manager/include/task_manager/external_task.hpp b/task_manager/include/task_manager/external_task.hpp
---- a/task_manager/include/task_manager/external_task.hpp	2026-11-20 17:05:30.000000000 +0800
-+++ b/task_manager/include/task_manager/external_task.hpp	2026-11-26 00:31:31.256442846 +0800
+@@ -563,6 +580,45 @@
+   }
+ };
+ 
++// px4_cbba_bt (2026-12-08): a step of a CBBA task with a gate (the spec's wait_for / sync, worked out by cbba_node and sent in
++// /<ns>/teammates) waits here until it opens: e.g. the front / rear dogs of an intrusion stand at their points until the drone has
++// located the person (target_localized) and both have arrived (sync), and only then look. The task stays assigned; the wait goes
++// out as task_progress BLOCKED (5) or, at a meeting point, ARRIVED_WAITING (6). UNSATISFIABLE also waits: the gateway handles it
++// (cancels the role or the group). Steps without a gate, the tablet's tasks and the yaml's go straight through.
++class WaitGate : public BT::StatefulActionNode {
++public:
++  WaitGate(const std::string& n, const BT::NodeConfig& c) : StatefulActionNode(n, c) {}
++  static BT::PortsList providedPorts() { return { BT::InputPort<Task>("task") }; }
++  BT::NodeStatus onStart() override { shown_ = -1; return onRunning(); }
++  BT::NodeStatus onRunning() override {
++    auto in = getInput<Task>("task");
++    const std::string& wp = g_ctx.current_waypoint;
++    if (!in || !g_ctx.gate_query || !hasPrefix(wp, "cbba_") || in.value().step <= 0) return BT::NodeStatus::SUCCESS;
++    const TaskId id = externalTaskId(wp);
++    const int index = in.value().step - 1;               // steps count from 1 here, from 0 in the spec and the gates
++    bool sync = false;
++    std::string waiting;
++    const int g = g_ctx.gate_query(id, index, sync, waiting);
++    const std::string name = "第 " + std::to_string(index) + " 步 " + in.value().action;
++    if (g == 0) {
++      if (shown_ >= 0) say("WaitGate", "▶ " + name + " 可以開始了");
++      return BT::NodeStatus::SUCCESS;
++    }
++    const int phase = sync ? 6 : 5;
++    if (phase != shown_) {
++      shown_ = phase;
++      if (g_ctx.progress_pub) g_ctx.progress_pub(id, static_cast<std::uint8_t>(phase), index, "");
++      say("WaitGate", "⏸ " + name + (sync ? " 到會合點，等同伴" : " 等前置條件") + (waiting.empty() ? "" : "：" + waiting)
++          + (g == 2 ? "（不會滿足，等閘道處理）" : ""));
++    }
++    return BT::NodeStatus::RUNNING;
++  }
++  void onHalted() override {}
++
++private:
++  int shown_ = -1;
++};
++
+ class HandleTaskFailure : public BT::SyncActionNode {
+ public:
+   HandleTaskFailure(const std::string& n, const BT::NodeConfig& c) : SyncActionNode(n, c) {}
+@@ -1188,6 +1244,7 @@
+   f.registerNodeType<HandleWaypointFailure>("HandleWaypointFailure");
+   f.registerNodeType<LoadTasks>("LoadTasks");
+   f.registerNodeType<SplitTask>("SplitTask");
++  f.registerNodeType<WaitGate>("WaitGate");   // px4_cbba_bt (2026-12-08)
+   f.registerNodeType<HandleTaskFailure>("HandleTaskFailure");
+   f.registerNodeType<MarkMissionAborted>("MarkMissionAborted");
+   f.registerNodeType<ReportTaskResult>("ReportTaskResult");
+diff -ruN a/task_manager/include/task_manager/external_task.hpp b/task_manager/include/task_manager/external_task.hpp
+--- a/task_manager/include/task_manager/external_task.hpp	2026-12-08 15:28:34.006162382 +0800
++++ b/task_manager/include/task_manager/external_task.hpp	2026-12-08 15:28:34.008035489 +0800
 @@ -17,6 +17,9 @@
  // `tasks` is what to do there (config/external_tasks.yaml, by task kind); empty = one photo. report_result always closes the point.
  // `from_steps`: the list came in the task (Task.spec). Its first step being a go_to with a location names where to stand:
@@ -58,9 +129,9 @@ diff -ruN task_manager/include/task_manager/external_task.hpp b/task_manager/inc
      w.x = (*stand)[0]; w.y = (*stand)[1];
      w.yaw = tasks[0].get("yaw").empty() ? std::atan2(ty - w.y, tx - w.x) : (*stand)[2];
    }
-diff -ruN task_manager/include/task_manager/step_format.hpp b/task_manager/include/task_manager/step_format.hpp
---- a/task_manager/include/task_manager/step_format.hpp	2026-11-20 17:05:30.000000000 +0800
-+++ b/task_manager/include/task_manager/step_format.hpp	2026-11-26 00:31:21.990477275 +0800
+diff -ruN a/task_manager/include/task_manager/step_format.hpp b/task_manager/include/task_manager/step_format.hpp
+--- a/task_manager/include/task_manager/step_format.hpp	2026-12-08 15:28:34.006181004 +0800
++++ b/task_manager/include/task_manager/step_format.hpp	2026-12-08 15:28:34.008054291 +0800
 @@ -74,6 +74,9 @@
    const YAML::Node loc = s["location"] && !s["location"].IsNull() ? s["location"] : YAML::Node();
    auto get  = [&](const char* k) -> std::string { return p.IsMap() && p[k] && p[k].IsScalar() ? p[k].as<std::string>() : ""; };
@@ -136,18 +207,19 @@ diff -ruN task_manager/include/task_manager/step_format.hpp b/task_manager/inclu
      if (const auto pat = get("pattern"); !pat.empty() && pat != "waypoints") { err = "patrol 的 pattern「" + pat + "」還沒做（square 也是），只有 waypoints"; return false; }
      if (p.IsMap() && p["size"]) { err = "patrol 的 size 是 square 用的，square 還沒做"; return false; }
      const YAML::Node pts = p.IsMap() && p["waypoints"] ? p["waypoints"] : YAML::Node();
-diff -ruN task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager_node.cpp
---- a/task_manager/src/task_manager_node.cpp	2026-11-17 20:10:01.000000000 +0800
-+++ b/task_manager/src/task_manager_node.cpp	2026-11-26 00:32:14.263962602 +0800
-@@ -13,6 +13,7 @@
+diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager_node.cpp
+--- a/task_manager/src/task_manager_node.cpp	2026-12-08 15:28:34.006264737 +0800
++++ b/task_manager/src/task_manager_node.cpp	2026-12-08 15:28:34.008248068 +0800
+@@ -13,6 +13,8 @@
  #include <sensor_msgs/msg/battery_state.hpp>
  #include <swarm_interfaces/msg/robot_state.hpp>
  #include <swarm_interfaces/msg/task.hpp>
 +#include <swarm_interfaces/msg/task_progress.hpp>
++#include <swarm_interfaces/msg/teammates.hpp>
  #include <swarm_interfaces/msg/task_result.hpp>
  #include <swarm_interfaces/srv/manual_override.hpp>
  #include <tf2/exceptions.h>
-@@ -140,6 +141,24 @@
+@@ -140,6 +142,39 @@
          rclcpp::QoS(20).reliable().transient_local(), [this](std_msgs::msg::String::SharedPtr m) { onTaskKind(m->data); });
      step_status_pub_ = create_publisher<std_msgs::msg::String>("step_status", rclcpp::QoS(50).reliable());
      g_ctx.step_status_pub = [this](const std::string& json) { std_msgs::msg::String m; m.data = json; step_status_pub_->publish(m); };
@@ -169,10 +241,25 @@ diff -ruN task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager
 +      m.milestones = progress_milestones_;
 +      progress_pub_->publish(m);
 +    };
++    // px4_cbba_bt (2026-12-08): the gates of the task in hand (/<ns>/teammates from cbba_node, CB-4) for WaitGate. A task without a
++    // group has no gates; one in a group waits until its teammates message has come (cbba_node sends it with the assignment)
++    teammates_sub_ = create_subscription<swarm_interfaces::msg::Teammates>("teammates", rclcpp::QoS(1).reliable().transient_local(),
++        [this](swarm_interfaces::msg::Teammates::SharedPtr m) { teammates_ = *m; });
++    g_ctx.gate_query = [this](TaskId id, int step_index, bool& sync, std::string& waiting) -> int {
++      if (last_task_.task_id != id || last_task_.group_id == 0) return 0;
++      if (teammates_.task_id != id) { waiting = "還沒收到這個任務的 teammates"; return 1; }
++      for (const auto& g : teammates_.gates) {
++        if (static_cast<int>(g.step_index) != step_index) continue;
++        sync = !g.sync.empty();
++        for (size_t i = 0; i < g.waiting_for.size(); ++i) waiting += (i ? "、" : "") + g.waiting_for[i];
++        return static_cast<int>(g.state);
++      }
++      return 0;   // not listed = this step does not wait
++    };
      speak_pub_ = create_publisher<std_msgs::msg::String>("speak", 10);
      g_ctx.speak_pub = [this](const std::string& text) { std_msgs::msg::String m; m.data = text; speak_pub_->publish(m); };
      alert_pub_ = create_publisher<std_msgs::msg::String>("/operator_alerts", rclcpp::QoS(10).reliable());   // fleet-wide: one list for the person on duty
-@@ -370,7 +389,13 @@
+@@ -370,7 +405,13 @@
      }
      if (t.task_id == cur) {   // resend / transient_local replay; a newer revision of the task in hand is its target having moved
        // ponytail: only the position of a new revision is taken; its spec is not re-read (the bridge never changes the steps of a card)
@@ -187,11 +274,13 @@ diff -ruN task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager
        return;
      }
      if (g_ctx.emergency) {
-@@ -622,6 +647,9 @@
+@@ -622,6 +663,11 @@
    rclcpp::Subscription<SwarmTask>::SharedPtr task_update_sub_;
    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr task_kind_sub_;
    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr speak_pub_, alert_pub_, action_pub_, step_status_pub_;
 +  rclcpp::Publisher<swarm_interfaces::msg::TaskProgress>::SharedPtr progress_pub_;   // px4_cbba_bt (2026-11-26)
++  rclcpp::Subscription<swarm_interfaces::msg::Teammates>::SharedPtr teammates_sub_;   // px4_cbba_bt (2026-12-08)
++  swarm_interfaces::msg::Teammates teammates_;                                          // the latest, for WaitGate
 +  TaskId progress_task_ = 0;
 +  std::vector<std::string> progress_milestones_;
    StepTables step_tables_;

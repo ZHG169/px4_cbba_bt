@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <set>
 #include <string>
@@ -68,6 +69,22 @@ struct PlannedRole
   double service_time_s{30.0};
   bool retarget{true};            // false：changedRoles 不看位置的變化（規則的 retarget）
   std::string spec;               // 角色 TaskSpec（JSON）：{"template", "role", "steps", "report_policy"?}
+  // 站位（2026-12-07）：agent 真正站的地方＝第一個 go_to 的位置（有 standoff 的是 stand，否則是 x, y）
+  double station_x{0.0}, station_y{0.0};
+  // 站位離別的進行中任務太近、又挪不開（ExpandOptions::occupied）：擋住它的那一個；空 = 沒有
+  std::string blocked_by;         // 標籤（事件 角色）
+  std::uint64_t blocked_task{0};
+  int blocked_priority{-1};
+};
+
+// 別的進行中任務的站位（2026-12-07，任務點太近 → agent 互相避讓、晃動）：event_manager 展開時帶進來
+struct Station
+{
+  std::string platform;           // uav、quadruped、any
+  double x{0.0}, y{0.0};
+  std::string label;              // 「事件 角色」，log 用
+  std::uint64_t task_id{0};
+  int priority{3};
 };
 
 struct Plan
@@ -89,9 +106,19 @@ struct Plan
 // 0.5 m 時站位落在膨脹的高代價區，狗到不了）。event_manager 參數 zone_clearance_m 可以改
 constexpr double kZoneClearance = 0.8;
 
+// 站位之間的間距（2026-12-07，使用者定）：無人機、狗都 2 m。PDF 只定義 agent 和物件的安全距離（2-1b 第三節），
+// agent 之間沿用避碰參數：無人機 miss_clearance 1.5 m、狗機身 0.9 m＋Nav2 膨脹 0.7 m
+constexpr double kStationSeparation = 2.0;
+// 沒有 standoff 的角色（站位＝觀察點）最多挪這麼遠，再遠就看不到原本要看的東西
+constexpr double kStationShiftMax = 5.0;
+
 struct ExpandOptions
 {
   double zone_clearance_m{kZoneClearance};   // 站位、安全錨點離禁入區邊線至少這麼遠
+  // 別的進行中任務的站位：同平台（或任一邊是 any）的站位要隔 station_separation_m；挪不開 → PlannedRole::blocked_*
+  // （2-1 驗收情境 8「移到可達觀察點」、情境 5「兩事件同時：依優先級，P0 先處理」）
+  std::vector<Station> occupied;
+  double station_separation_m{kStationSeparation};
   std::string rule;               // 空 = 事件類型的 default_rule
   std::vector<cbba_core::AgentId> available;   // 機隊可行性只看這些（空 = fleet.yaml 全部）
 };
@@ -114,7 +141,12 @@ std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, c
 // 0.5 m、多找 15 m），同一個半徑先找「背離最近的禁入區」的方向；找不到 → nullopt。狗 BT 不看禁區，原本由它依自己過來的
 // 方向往後退 standoff，會退回禁區裡（itest demo：F_T2、F_M1 都走進高壓區）
 std::optional<std::array<double, 2>> standPoint(const swarm_cbba::Site & site, const std::string & platform,
-  double tx, double ty, double standoff, double clearance = kZoneClearance);
+  double tx, double ty, double standoff, double clearance = kZoneClearance,
+  const std::function<bool(double, double)> & extra = nullptr);
+
+// (x, y) 太靠近哪一個站位（同平台、或任一邊是 any，距離 < separation）；沒有 → nullptr
+const Station * crowdedBy(const std::vector<Station> & stations, const std::string & platform, double x, double y,
+  double separation);
 
 // 改版時要重新注入的角色：TaskSpec、位置（超過 retarget_m）或任務欄位不同的角色名稱（只動改了的角色，itest G6）。
 // 規則寫 retarget: false 的角色不看位置與 go_to 座標的變化（追蹤目標的 UAV 靠 track_id 跟著走）

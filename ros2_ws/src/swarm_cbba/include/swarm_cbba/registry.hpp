@@ -291,6 +291,9 @@ struct Zone
   std::optional<double> ceiling_m;
   std::uint8_t floor_id{0};    // 樓層編號（任務、fleet.yaml 的 floor 用它）；0 = 不分（2026-11-18）
   bool indoor{false};          // 室內：UAV 要 indoor_flight 才能接（2026-11-18）
+  // 只是平台的禁入範圍（2026-12-08：禁狗區、禁飛區縮到個別設備）：不是事件用的區域——事件、觀察點的「所在區域」
+  // （swarm_events 的 zoneAt）跳過它；一定要有 no_entry、不能是 restricted
+  bool keep_out{false};
   std::vector<std::array<double, 2>> polygon;   // map ENU，頭尾同一點
 
   bool contains(double x, double y) const;
