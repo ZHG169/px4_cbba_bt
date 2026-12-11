@@ -95,7 +95,7 @@ task_executor 沒有避碰：同高度會撞機，可以每台 `EXEC_ARGS="-p al
 
 1. `uav1`～`uavN`：`cbba_uav.sh`（預設 BT；輸出 `[bt]`、`[tag]`、`[state]`、`[cbba]`）
 2. `sim`：`CBBA_WORLD=fire_site px4_sitl.sh 1`；之後 `px4_sitl.sh 2`、`3`…
-3. `sim`（另一個 terminal）：`gz_bridge.sh`（`/clock`＋每台的 `/uavN/camera/image_raw`、`camera_info`）
+3. `sim`（另一個 terminal）：`gz_bridge.sh`（`/clock`）。相機 2026-12-11 起由各台 `cbba_uav.sh` 的 `gz_camera_bridge.sh` 在 uav 容器橋（`/uavN/camera/image_raw`、`camera_info`，世界名稱給 `CBBA_WORLD`，預設 yard；docs/sim_architecture_plan.md 3.2）
 
 Gazebo 視窗（`px4_sitl.sh` 開的）用 `docker/gz/gui/cbba_gui.config`：地面網格（分得出地面和空中）、沒有陰影、
 依場景的俯瞰鏡頭、工具列有錄影按鈕（存成 MP4）。

@@ -65,14 +65,22 @@
 | `layer_ab.sh` | Nav2 與壓測（代替 BT）在狗容器 |
 | 驗收 | `test.sh full`：sim、dog 的 RcvbufErrors、Nav2 等不到接單、CBBA 降級都 0；6 個情境回歸 |
 
-### 3.2 無人機的相機（第二：影像不出機上）
+### 3.2 無人機的相機（第二：影像不出機上）——2026-12-11 完成
 
-| 項目 | 內容 |
+| 項目 | 做法 |
 |---|---|
-| 做法 | `gz_bridge.sh` 拆開：sim 只橋 `/clock`（itest 用）；uavK 容器橋自己的 `/uavK/camera/*`（Gazebo → gz-transport → uavK，DDS 影像只在 uavK 內） |
-| QoS | 影像 `BEST_EFFORT + KEEP_LAST(1)`（`ros_gz_bridge` 的 `qos_overrides`、設定檔 `publisher_queue: 1`；`fire_detector_node` 訂閱端同樣） |
-| 映像 | uav 容器加 ros_gz_bridge、gz-transport |
-| 錄影 | `record_cameras.py` 改直接訂 gz-transport，或只在要做影片時開 |
+| 網路 | 新增 `sim_gz_net`（`<base>.30.0/24`：sim .30.2、uavK .30.(10+K)）給 Gazebo 的 gz-transport；`GZ_IP` 設成這條網路的位址（sim 原本 127.0.0.1）、全部容器 `GZ_PARTITION=cbba`。不放進 DDS 白名單，DDS 照舊只走線材（`gen_compose.py`）。每台的線材是不同網段、Gazebo 只公告一個位址，所以要一條大家都在的網路 |
+| 相機橋接 | `docker/scripts/gz_camera_bridge.sh`（uavK 容器，`cbba_uav.sh` 一起開，`CBBA_WORLD` 給世界名稱、`CAMERA_BRIDGE=0` 不開）；sim 的 `gz_bridge.sh` 預設只送 `/clock`（`CAMERA=1` 是舊做法） |
+| QoS | 影像 `BEST_EFFORT＋KEEP_LAST(1)`：橋接用 `qos_overrides`＋`publisher_queue: 1`；`fire_detector_node` 訂閱 `SensorDataQoS().keep_last(1)` |
+| 映像 | robot 映像加 `ros-jazzy-ros-gz-bridge`、`python3-pil`、`python3-numpy` |
+| 錄影（itest 的 `record_cameras.py`，`demo_cameras.mp4`） | **各台 uav 容器錄自己的相機**。試過在 sim 直接訂 Gazebo 的相機（gz-transport）：一開始收影像，sim 裡 PX4 的 XRCE socket 每秒丟約 40 包、PX4 ↔ agent 的連線壞掉，無人機位置斷掉、飛不動（`20261211_151001_demo` D5 失敗；同情境不錄影 11／11）。機制沒查清楚，改成不在 sim 訂影像。Gazebo 的俯瞰錄影（`gazebo.mp4`）在 Gazebo 內部、不受影響 |
+
+**結果**（`patrol_events`、錄影開著、600 s；`20261211_153821_demo`，11／11）：sim 丟包 0.48 %、全是開場的 discovery，影像資料丟包 0；
+sim ↔ uavK 的線材從每條 54 MB/s 降到約 0.3 MB/s（影像改走 sim_gz_net，約 13 MB/s、TCP）；無人機容器 0.06～0.08 %（容器內影像交給
+fire_detector、錄影時每台每秒約 2 包，BEST_EFFORT 丟一張就少一張）；PX4 的 XRCE 丟包 0；Nav2 等不到接單 0；Gazebo RTF 0.93。
+
+回歸（6 個情境，不錄影，`test_20261211_154925`）：**63／63 全過**；Nav2 等不到接單 0、NAV_FAILED(0) 0；Gazebo RTF 0.92～1.00；
+sim 丟包 0.2～1.6 %（開場的 discovery）、無人機容器 0.25～0.48 %（容器內的影像）。
 
 ### 3.3 PX4（第三：更像實機，對丟包影響小）
 
