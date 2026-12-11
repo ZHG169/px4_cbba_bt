@@ -22,7 +22,7 @@ B 模式介於兩者之間：**Nav2 是真的，身體是運動學的**（積分
 | 映像 | `docker/sim.Dockerfile` | 加裝 Nav2 要用的套件（不裝 navigation2 全套）。**要重建 sim 映像** |
 | itest | `docker/itest/itest.py --dog nav2`、`config.json` 的 `dog.nav2_*` | 每次在輸出目錄的 `nav2/` 產生地圖、遮罩、每隻狗的參數檔；sim 容器起每隻的 Nav2（`nav2_<ns>.log`）與 `--nav2` 的身體 |
 
-Nav2 跑在 sim 容器（和身體同一處）；狗的 BT 在 dog 容器，經 `sim_dog_net` 的 DDS 呼叫 `/<ns>/navigate_to_pose`（和方塊身體時一樣）。
+Nav2 跑在狗自己的容器（`cbba_dogK`，2026-12-11 起，和狗的 BT 同一處；原本在 sim 容器，見 `docs/sim_architecture_plan.md`）；身體照舊在 sim，cmd_vel、odom、TF、模擬光達經 `sim_dog_net` 的 DDS 跨容器。
 
 ## 怎麼跑
 

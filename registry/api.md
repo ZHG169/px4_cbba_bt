@@ -327,6 +327,7 @@ string failure_code            # 8 個 E_*；成功、取消時空字串；TIMEO
 string failed_capability       # E_HW 時哪個能力壞了
 string findings_json           # 結果（JSON 陣列）：截圖 URI、讀值、偵測結果；沒有時 "[]"
 string detail                  # 說明（只記 log）——提案時沒有，11/19 加（和 TaskResult.detail 一樣）
+string[] attachments           # 2.19.0（伯宇 11/23 加）：這一步存下的所有影像；失敗、被取消也要填；不拍照的 adapter 留空
 ---
 # Feedback
 string state                   # running、blocked
@@ -334,6 +335,7 @@ float32 progress               # 0～1
 string phase                   # 子階段（takeoff、climbing、moving、aiming、capturing、tracking、waiting、landing…）
 string platform_state          # 平台狀態機：UAV 的 LANDED、AIRBORNE、EMERGENCY；狗是 READY、EMERGENCY——11/19 加
 geometry_msgs/PoseStamped pose # 目前位姿（map）
+string attachment              # 2.19.0（伯宇 11/23 加）：每存一張影像送一次（取消時 BT 靠它收已拍的）；其他回饋留空
 bool target_valid              # ↓ 2.17.0（2026-12-02，M3）：track 正在跟的目標（adapter 自己的感測看得到才有）
 geometry_msgs/Point target     # map ENU
 uint32 target_track_id         # adapter 自己的追蹤編號（機上偵測器的）；0 = 沒有

@@ -628,9 +628,49 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 - 注意：容器的主程序是 `sleep infinity`，**不要 `pkill -f "sleep infinity"`**（會把容器停掉，10/13 停過 sim 一次）；
   `px4_start` 改用 `tail -f /dev/null | px4_sitl.sh`，itest 結束時清掉。
 
-## 目前狀態（2026-12-08）
+## 目前狀態（2026-12-11）
 
-### 12/08 摘要（先看這裡）
+### 12/10～11 摘要（先看這裡；12/09 起的工作**都還沒 commit**，最後一個 commit 是 `dfc2ae3`）
+
+測試改成**我寫 `docker/itest/test.sh`、使用者跑**（單元測試也放進去；`test.sh` 的 unit／shared／itest／load／nav2exp）。
+
+| 項目 | 狀態 |
+|---|---|
+| 狗 BT 換伯宇 12/09 版（`docs/reference/bt_ws_src_2026-12-09_d3db09a_wip /bt_ws`，資料夾名稱尾端有空白）＋ `docker/dog/task_manager_1209.patch` | ✅ 7 項：3 task_progress、4 WaitGate、5 看最新位置、6 Nav2 重送（在 `dog_adapter.py`）、7 inspect 的 mode（`inspect_modes`）＋ `test_dog_adapter_retry.py`。`dog_bt.sh prepare` 預設套它（`DOG_PATCH=none` 不套）、`start` 一起開 `dog_adapter.py`（`DOG_DOCK`、`DOG_INSPECT_MODES`、`DOG_TF_TOPIC`）。他的 1、2 項（2-1b 參數名、站開）已經做了 |
+| swarm_interfaces **2.19.0** | ✅ `ExecuteStep` 併伯宇加的 Result `attachments`、Feedback `attachment` |
+| 起飛避碰 | ✅ VO 候選速度方向＋大小一起找、取 argmin ‖v − v_ref‖²（使用者 12/10）；讓路關係「已經通過」的解除要離開 `yield_exit`；yard 停機位改**正三角形邊長 3 m**（PAD_1 (−41.5, −31.3)、PAD_2 (−38.5, −31.3)、PAD_3 (−40, −28.7)）＋ CBF 照使用者的表（safe 1.0 < guard 1.3 < miss 2.1 < exit 2.6 < influence 5.0；yield_radius 2.2；x500 槳尖到槳尖 0.77 m）。6 個情境最近 1.46～1.84 m、0 次緊急退讓 |
+| zones v3 | ✅ Z_PADS 6 × 16 → 6 × 6 m（起降板外加 1 m） |
+| s4（一處三件事、三隻狗各有專長） | ✅ 新範本 `gas_check`（gas_sensor）、`gauge_read`（zoom）、事件 `gas_leak`（10）、`gauge_anomaly`（11）；event_manager 的 `locate: asset`（`nearestAsset`）；itest 的 `fleet_caps`（這一輪專用的註冊表副本）、`alarms`（感測告警）、C1、`expect_assign`；`scenarios/s4_multi_dog.json`。過熱 → dog50、儀表 → dog51、氣體 → dog52 |
+| itest 其他 | ✅ Z3（狗不壓進設備，B 模式）、L1（主機負載、Nav2 等不到接單、Gazebo RTF）、`--headless`、`--no-video`、禁飛區挑點、D5 不算缺席的無人機、`tf_throttle`（照伯宇） |
+| **Nav2 等不到 controller_server 接單** | 根本原因找到：**sim 容器 DDS 的 UDP 接收緩衝區爆掉、丟封包**（RcvbufErrors 23 %），不是 CPU、不是 Nav2 本身。全文 `docs/nav2_udp_drop_analysis.md`。**使用者 12/11：先不加大緩衝區**，先跑分層 A/B（`test.sh layers`＝`layer_ab.sh`：Nav2 → 相機 → 影像辨識 → 閘道＋event_manager＋CBBA → 錄影，每層 600 s，再逐一停掉來源）找出從哪一層開始丟、主要流量；找到後影像改 BEST_EFFORT＋KEEP_LAST(1)、原始影像不出感知容器，`test.sh full`（itest `--soak 600`）確認 RcvbufErrors、Nav2 接單失敗、CBBA 降級都 0。模擬裡固定監視器、狗都沒有影像（直接發 Detection），真的影像只有三台下視相機與錄影 。**12/11 結果**：丟包 92～99.9 % 是 discovery 爆量（程式開關時；sim 約 40 個 DDS 程式、白名單 4 個 IP 一則送 4 份），Nav2 逾時 5 次都對得上（3 次爆量、2 次 controller_server 資料被丟），影像不是原因、CBBA 沒降級。使用者決定改架構：sim 只當世界，狗 Nav2＋身體 → dogK、相機橋接與 PX4 → uavK（`docs/sim_architecture_plan.md`）。**第 1 步（狗的 Nav2 → dogK，robot 映像加 Nav2）12/11 完成**：完整系統 600 s sim 丟包 20 % → 0.33 %、Nav2 等不到接單 5 → 0、Gazebo RTF 0.13 → 0.96；下一步相機橋接 → uavK、影像 QoS |
+| 待決定 | 空中角色被 O3 關掉（CANCELLED）而不是交接後 DONE；錄影改成「先跑、事後重播錄」（Gazebo 的狀態紀錄＋playback，要先試）；commit 的分法 |
+
+### 12/10 摘要（舊）
+
+使用者 12/09 看完 12/08 那批影片後的意見，逐項改、四個情境反覆重跑。細節要補進 `docs/uav_adapter_plan.md`（5.9，還沒寫）。
+
+| 項目 | 狀態 |
+|---|---|
+| **dog_adapter**（使用者 12/10：**已經拿到**） | 使用者還沒把檔案放進來（放好後再分析；先只記錄）。之後：狗改跑共用 BT（ExecuteStep、看 gate、task_progress），我們在伯宇 BT 上的 patch 第 4～6 項（WaitGate、新 revision 換看的目標、GoTo 重送）應該可以拿掉；要重驗交接時機、skip_satisfies、狗的 track |
+| Gazebo 標籤影片（`label_gazebo.py`） | ✅ 標籤消失是 12/08 加裁切時的 bug（放大倍率變數 `k` 和格數計數器撞名）→ 改名 `zk`。使用者 12/09 的六項：拿掉常駐大虛線圓；狗只在偵測時畫半透明橘色扇形（86°、10 m，最近 1 s 有偵測）；橘色視線指向入侵者**現在**的位置（inspect 期間標「拍照中」，或正在偵測時）；入侵者紅色圓環、路人灰藍細圓環；固定監視器淡藍扇形（config `fixed_cameras` 加 `yaw_deg`、`fov_deg` 150，cam_n 朝南、cam_s 朝北，`fixed_camera.py` 也照扇形判斷）；沒在偵測的感測器不畫範圍。資料：itest `build_story` 另外記 `plan["inspections"]`（dog_bt 的 PtzInspect、adapter 的 inspect）、`plan["sightings"]`（閘道收到的偵測，每個來源 0.5 s 一筆）。放大視角改成**跑完裁切**（`--crop`，使用者：不加鏡頭），`zoom_camera.py` 刪掉 |
+| m3_close_tasks 重新設計 | 使用者：一台無人機＋一隻狗去做就不會擠，要同一種平台兩台以上。新增「指定平台的巡檢需求」：偵測器 `operator_request_air`／`_ground` → 事件 `air_inspection_request`（id 8）／`ground_inspection_request`（id 9）→ 範本 `inspection_point_air`／`_ground`；情境改成兩群 K1～K3（只派狗）、H1～H3（只派無人機），每群三點相距 1.5 m。**值班需求不再被當成告警風暴合併**（`absorbIntoStorm`：來源都是 `operator_request*` 不併；`test_incident_manager` +1）。itest 的需求↔事件改成對**最近**的事件（`GcsPipeline.nearest_event`：E1、標記消失時間、動畫命名原本都對到 ev_1）。**待決定**：CBBA 把 K1～K3 全給同一隻狗（三點很近，依序做最省），沒測到多隻狗擠；建議改成「一件事要多隻狗」（一個範本多個狗角色、distinct、站位很近，由規劃器錯開） |
+| 狗看最新位置 | ✅ 展開器 `changedRoles` 也比「看的目標」（`PlannedRole::look_x/look_y`；front／rear 站在固定觀察點，原本入侵者走了也不改版；`test_expander` +1）；狗 BT patch 第 5 項：新 revision 只改看的目標時，還沒開始的 inspect 照最新的看（`g_ctx.look_by_step`）。實測 front／rear 離入侵者 0.5～3 m；observer 照設計（retarget false）拍最初的位置 |
+| 禁飛區 | ✅ 三個 bug：停在邊線外 0.5 m 被當成「在裡面」不擋（只有真的在裡面才不擋）；避碰（VO、CBF）把讓路的那台推進禁飛區角落（`NoFlyRouter::limitVelocity`：1 s 內會進去就拿掉朝那一面的分量）；目標離邊線不到 clearance 也移到邊線外 1 m。`test_nofly` 8 項。最後一批四輪 0 次進入 |
+| 低電量返航 | ✅ adapter 自己飛回（`UavFlight::setOffboardReturn`，參數 `battery_return_offboard` 預設 true）：維持巡檢高度、繞禁飛區、到起降點上空再降落，落地後保持 EMERGENCY 不再起飛（`test_step_executor` +1）。原本交給 PX4 RTL：爬到 30 m、直線穿過禁飛區、110 s 才落地。uav_fail 情境另外把 PX4 的 `COM_LOW_BAT_ACT` 設 0（5 s 耗盡時 PX4 自己的低電量保護會搶走 offboard） |
+| 起降平台 | 使用者 12/09：**只有一塊、維持 4 × 4 m、三台排一直線**。停機位 y −31.5、−30、−28.5（間隔 1.5 m），每個一個淺色標記（`yard_env.sdf.inc`）；`docks.csv` PAD_1～3 跟著改；出生偏移 `UAV_SPAWN_OFFSETS`（`px4_sitl.sh`、`cbba_uav.sh`、`ros_bridge.py`、itest 的 `spawn_offsets`）。yard 的避碰參數（config `worlds.yard.cbf`）：safe_radius 0.8、guard_radius 1.1、miss_clearance 1.3、yield_exit 1.8（都 < 1.5）；**進場限速** `cbf.home_approach_radius` 5 m／`home_approach_speed` 1 m/s（離自己的停機位 5 m 內，像飛機降落前先減速；`approachLimited`，yaml 預設關）。`test_avoidance` +2（一直線回程、同時出發；出發那個重現不了 SITL 的 0.41 m，只證明沒變差）。曾改成依序起飛，使用者：要用參數解決 → 拿掉。**待確認**：同時起飛最近 0.79 m（two_persons，門檻 0.72、安全半徑 0.8） |
+| **狗穿過設備**（重要） | ✅ 改好、**還沒在 itest 驗證**：`nav2_dog_params.yaml` 的 `use_maximum: true` 寫在 keepout_layer 底下沒作用（StaticLayer 從 costmap 那一層讀），禁區遮罩那層覆寫了靜態地圖，設備全不在 costmap 裡（單獨起一套 Nav2 讀 global costmap：TB2、TA5 是 0）→ 移到 local／global costmap 層，重測 TB2、TA5 = 100。11/30 起就錯，禁區縮小後才顯露。另外膨脹半徑 0.7 → 1.2、cost_scaling 3 → 2、RPP 前瞻上限 2.0 → 1.2、lookahead_time 1.5 → 1.0（先前誤判成切角時改的，留著當餘裕） |
+| Nav2 偶發太慢確認路徑 | 狗 BT patch 第 6 項：GoTo 送出 4 s 內、沒有錯誤碼就失敗 → 重送最多 2 次（原本直接交回 CBBA、60 s 不接，入侵的角色組湊不齊就整組降級）。實測生效 2 次。根本原因（負載高時 controller_server 慢）沒解 |
+| itest 其他 | 結束時等 `nav2_up.sh` 真的退出（`pkill_hard`，連跑時下一輪被擋）；F1 列出 cbba_node 先因電量撤銷指派的情況 |
+| 最新一批（12/09 20:57，Nav2 修正**之前**） | 全過：`20261209_205706_demo`（m3_close_tasks 9／9）、`210855`（m3_two_persons 10／10）、`212144`（m3_dog_spots_intruder 10／10）、`213729`（m3_uav_fails 9／9）；單元測試全過、零警告 |
+
+**12/10 起的待辦**（依順序）：
+1. dog_adapter：等使用者把檔案放進來 → 分析 → 狗改跑共用 BT（拿掉 patch 第 4～6 項）
+2. m3_close_tasks 改成「一件事要多隻狗／多台無人機」（等使用者確認）
+3. 重跑四個情境，驗證 Nav2 `use_maximum` 修正（狗不再穿設備）；確認同時起飛的 0.79 m 可不可以
+4. 寫 `docs/uav_adapter_plan.md` 5.9（12/09～10 的內容）、commit（程式、文件分開）
+5. gr_sim（`docs/gr_sim_integration.md`）、M4 實機
+
+### 12/08 摘要（舊）
 
 | 部分 | 狀態 |
 |---|---|
@@ -641,7 +681,7 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 | **情境模擬的調整**（12/08 使用者看完影片的意見，`docs/uav_adapter_plan.md` 5.8；✅ 測過、commit：單元全過、`zone_iface` 12／12、`watch_iface` 5／5、itest `20261208_222738`（close_tasks 9／9）、`223925`（two_persons 10／10）、`225256`（dog_spots 10／10）、`230934`（uav_fails 9／9）） | 標籤落後 3 s → `label_gazebo.py` 對齊錄影結束；禁區縮小（zones.geojson v2：禁狗區＝Z_PADS＋`Z_NODOG_TB34`，禁飛區＝`Z_NOFLY_TB12`、`_TANKS`、`_CONTROL`，`keep_out: true` 的小區域，命名區域只留 restricted）＋ adapter 繞禁飛區（`nofly.hpp`、`test_nofly`）；狗的 cbba_node 等全部狗就緒、和無人機同時開；放大視角（情境檔 `zoom`，跑完從 gazebo.mp4 裁切放大，`label_gazebo.py --crop`）；同級多事件併卡；**狗 BT 加 WaitGate**（patch 第 4 項：等 teammates 的 gate）；字幕（`build_story`）；缺席的無人機停在起降板 |
 | **影片**（12/08，等使用者確認後 commit） | 四個情境全過：`20261208_001312_demo`（m3_close_tasks 9／9）、`002350`（m3_two_persons 9／9）、`003504`（m3_dog_spots_intruder 9／9）、`004907`（m3_uav_fails 11／11）。兩個情境的影片看不太到無人機追蹤（狗不看 gate、先拍到 → 無人機一到就交接），要秀追蹤用 `004907` 或 `20261207_213708_demo` |
 | **gr_sim**（V60 真實步態模擬，`docs/gr_sim_integration.md`） | 12/08 只分析：放在 `docker/gr_sim/`，它的 compose 把 `CBBA_BT/docker/` 掛成容器的 `/root`，root 擁有的 `.cache`、`.ros`、`gr_ros2_ws/`…都寫進我們的 repo；單機、多機兩套同時開著 8 天；和我們的 domain、網路、世界都沒連接。建議三步（搬位置＋統一啟停 → cmd_vel／odom 轉接節點 → 畫面與世界），**還沒做** |
-| 等伯宇 | dog_adapter：狗跑共用 BT（`ExecuteStep`、看 gate）後才驗得到交接時機、狗靠 skip_satisfies 放行；對接清單 4～6 |
+| 等伯宇 | dog_adapter（12/10 已拿到，見 12/10 摘要）：狗跑共用 BT（`ExecuteStep`、看 gate）後才驗得到交接時機、狗靠 skip_satisfies 放行；對接清單 4～6 |
 | commit | 12/08 問題 1、2 與情境模擬的調整一起 commit（程式、文件各一個）；12/02 起都沒 push（push 由使用者做） |
 
 ### 11/26 摘要（舊）
@@ -721,7 +761,7 @@ yard 座標〔無人機在 PAD_1～3、狗在 DOCK_1～3〕、UAV 5／狗 3 m/s�
 
 ### 還沒做的（依建議順序）
 
-**12/08 起的待辦**（依順序）：
+**12/08 起的待辦**（舊，已併入 12/10 的待辦）：
 1. 使用者看完 12/08 的四段影片 → commit 問題 1（`nav2_up.sh`）、問題 2（站位間距）、E3 只算有派遣過的事件、文件（程式、文件分開）
 2. gr_sim 第 1 步：搬出 repo、清 `docker/` 底下 root 擁有的檔案（先列清單給使用者確認）、統一啟停（`docs/gr_sim_integration.md`）
 3. gr_sim 第 2 步：cmd_vel／odom 轉接節點（先確認 `/state/*` 有沒有里程計）

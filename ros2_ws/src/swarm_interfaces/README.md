@@ -1,5 +1,7 @@
 # swarm_interfaces — 空地 CBBA 介面規格 v2.0
 
+> **2.19.0（2026-12-10）**：`ExecuteStep.action` 併入伯宇 11/23 在他 bt_ws 加的 Result `attachments`、Feedback `attachment`（狗的 adapter 拍一張送一張）。他 12/09 的 task_manager 用到這兩個欄位，併進來後兩邊是同一份；我們的無人機 adapter 不拍照，留空。
+>
 > **2.18.0（2026-12-02）**：`Teammate.msg` 加 `depends_on_me`（這個角色在等我：precedence 或 spec 的 wait_for 指到我；2-1b M3 追蹤交接，BT 只看這些角色）。
 >
 > **2.17.0（2026-12-02）**：`ExecuteStep.action` 的 Feedback 加 track 正在跟的目標（`target_valid`、`target`、`target_track_id`、`target_locked`；2-1b M3）。
