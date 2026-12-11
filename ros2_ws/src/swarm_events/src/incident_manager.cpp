@@ -469,6 +469,13 @@ bool IncidentManager::absorbIntoStorm(EventRecord & rec, double now, std::vector
   {
     return false;
   }
+  // 值班自己下的巡檢需求（來源都是 operator_request*）不是告警，不併（2026-12-09：itest m3_close_tasks 同時 6 個需求，
+  // 第 4 個起被併成一次區域巡查，「多台無人機、任務點太近」就測不到了）
+  if (!rec.sources.empty() && std::all_of(rec.sources.begin(), rec.sources.end(),
+    [](const std::string & s) {return s.rfind("operator_request", 0) == 0;}))
+  {
+    return false;
+  }
   EventRecord * storm = nullptr;
   int active = 0;
   for (auto & [id, r] : events_) {

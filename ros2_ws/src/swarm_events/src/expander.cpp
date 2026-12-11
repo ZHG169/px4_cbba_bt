@@ -603,6 +603,8 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     std::vector<std::string> actions;
     std::set<int> waits;
     p.spec = roleSpec(*rule, r, stepsJson(r, *rule, subst, true, x, y, z, look, &actions, &waits, stand));
+    p.look_x = look.x;
+    p.look_y = look.y;
     for (const auto & [a, b] : rule->precedence) {
       if (b == r.role) {
         waits.insert(rule->roleIndex(a));
@@ -656,6 +658,20 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
   return plan;
 }
 
+std::string nearestAsset(const swarm_cbba::Site & site, double x, double y, double max_m)
+{
+  std::string best;
+  double best_d = max_m;
+  for (const auto & d : site.devices) {
+    const double dist = std::hypot(d.x - x, d.y - y);
+    if (dist <= best_d) {
+      best_d = dist;
+      best = d.id;
+    }
+  }
+  return best;
+}
+
 std::vector<std::string> changedRoles(const Plan & before, const Plan & after, double retarget_m)
 {
   // TaskSpec 裡 go_to 的座標是填進去的：小位移（≤ retarget_m）不算改，只看去掉座標後的內容
@@ -680,7 +696,9 @@ std::vector<std::string> changedRoles(const Plan & before, const Plan & after, d
       continue;
     }
     const PlannedRole & b = *it;
-    const bool moved = a.retarget && std::hypot(a.x - b.x, a.y - b.y) > retarget_m;
+    // 任務點移動，或看的目標移動（2026-12-09：front／rear 站在固定觀察點，入侵者走了，原本看的還是派遣時的位置）
+    const bool moved = a.retarget && (std::hypot(a.x - b.x, a.y - b.y) > retarget_m ||
+      std::hypot(a.look_x - b.look_x, a.look_y - b.look_y) > retarget_m);
     const bool fields = a.platform_code != b.platform_code || a.required_capabilities != b.required_capabilities ||
       a.priority != b.priority || a.optional != b.optional || a.precedence != b.precedence ||
       a.distinct_agent_set != b.distinct_agent_set || a.all_or_nothing != b.all_or_nothing;

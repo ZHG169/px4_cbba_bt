@@ -60,8 +60,8 @@
       desired_linear_vel: {speed}
       lookahead_dist: 1.0
       min_lookahead_dist: 0.5
-      max_lookahead_dist: 2.0
-      lookahead_time: 1.5
+      max_lookahead_dist: 1.2              # 2026-12-09：2.0 → 1.2、lookahead_time 1.5 → 1.0：前瞻長時轉角往內切（設備在 costmap 後更要注意）
+      lookahead_time: 1.0
       transform_tolerance: 0.2
       use_velocity_scaled_lookahead_dist: true
       min_approach_linear_velocity: 0.1
@@ -82,6 +82,10 @@
 
 /{ns}/local_costmap/local_costmap:
   ros__parameters:
+    # 2026-12-09：StaticLayer 從 costmap 這一層讀 use_maximum（不是 plugin 底下）。原本寫在 keepout_layer 底下沒作用，
+    # 禁區遮罩那層用預設的覆寫，把靜態地圖的設備整張蓋掉 → 路徑直接穿過 TB2、TA5（itest 實測 global costmap 那格是 0）。
+    # 禁區縮小前整排變壓器都是禁區，看不出來
+    use_maximum: true
     update_frequency: 5.0
     publish_frequency: 2.0
     global_frame: {ns}/odom
@@ -100,11 +104,10 @@
     keepout_layer:
       # 禁區（2026-11-30）：同一張遮罩（filter_mask_server 發 /{ns}/keepout_filter_mask，和地圖同一個格網）用 StaticLayer
       # 載入、排在膨脹層前 → 膨脹層把禁區當致命障礙往外擴，路徑離禁區留機身的距離（KeepoutFilter 在所有層之後才套、
-      # 不會被膨脹，路徑貼邊）。use_maximum：和靜態地圖疊加取較大的，不蓋掉設備
+      # 不會被膨脹，路徑貼邊）。和靜態地圖疊加取較大的：use_maximum 要設在 costmap 這一層（見上面），設在 plugin 底下沒作用
       plugin: "nav2_costmap_2d::StaticLayer"
       map_topic: /{ns}/keepout_filter_mask
       map_subscribe_transient_local: true
-      use_maximum: true
     others_layer:
       # 別隻狗（2026-12-03）：身體依別隻狗的位置發的模擬光達 /{ns}/others_scan（fake_nav_body.py --others）。真狗有光達會看到彼此，
       # 沒有這層時兩隻狗會穿過去（20261203_130045_demo 最近 0.15 m）。沒看到狗的方向回 inf，沿那束清掉舊的位置
@@ -122,11 +125,17 @@
         expected_update_rate: 0.0
     inflation_layer:
       plugin: "nav2_costmap_2d::InflationLayer"
-      cost_scaling_factor: 3.0
-      inflation_radius: 0.7
+      # 2026-12-09：0.7 → 1.2、cost_scaling 3.0 → 2.0，路徑離設備留多一點（狗擦過 TA5、TB2 的真正原因是 use_maximum 設錯層、
+      # 設備不在 costmap 裡，見上面；這個是順便留的餘裕）
+      cost_scaling_factor: 2.0
+      inflation_radius: 1.2
 
 /{ns}/global_costmap/global_costmap:
   ros__parameters:
+    # 2026-12-09：StaticLayer 從 costmap 這一層讀 use_maximum（不是 plugin 底下）。原本寫在 keepout_layer 底下沒作用，
+    # 禁區遮罩那層用預設的覆寫，把靜態地圖的設備整張蓋掉 → 路徑直接穿過 TB2、TA5（itest 實測 global costmap 那格是 0）。
+    # 禁區縮小前整排變壓器都是禁區，看不出來
+    use_maximum: true
     update_frequency: 1.0
     publish_frequency: 1.0
     global_frame: map
@@ -143,11 +152,10 @@
     keepout_layer:
       # 禁區（2026-11-30）：同一張遮罩（filter_mask_server 發 /{ns}/keepout_filter_mask，和地圖同一個格網）用 StaticLayer
       # 載入、排在膨脹層前 → 膨脹層把禁區當致命障礙往外擴，路徑離禁區留機身的距離（KeepoutFilter 在所有層之後才套、
-      # 不會被膨脹，路徑貼邊）。use_maximum：和靜態地圖疊加取較大的，不蓋掉設備
+      # 不會被膨脹，路徑貼邊）。和靜態地圖疊加取較大的：use_maximum 要設在 costmap 這一層（見上面），設在 plugin 底下沒作用
       plugin: "nav2_costmap_2d::StaticLayer"
       map_topic: /{ns}/keepout_filter_mask
       map_subscribe_transient_local: true
-      use_maximum: true
     others_layer:
       # 別隻狗（2026-12-03）：身體依別隻狗的位置發的模擬光達 /{ns}/others_scan（fake_nav_body.py --others）。真狗有光達會看到彼此，
       # 沒有這層時兩隻狗會穿過去（20261203_130045_demo 最近 0.15 m）。沒看到狗的方向回 inf，沿那束清掉舊的位置
@@ -165,8 +173,10 @@
         expected_update_rate: 0.0
     inflation_layer:
       plugin: "nav2_costmap_2d::InflationLayer"
-      cost_scaling_factor: 3.0
-      inflation_radius: 0.7
+      # 2026-12-09：0.7 → 1.2、cost_scaling 3.0 → 2.0，路徑離設備留多一點（狗擦過 TA5、TB2 的真正原因是 use_maximum 設錯層、
+      # 設備不在 costmap 裡，見上面；這個是順便留的餘裕）
+      cost_scaling_factor: 2.0
+      inflation_radius: 1.2
 
 /{ns}/behavior_server:
   ros__parameters:

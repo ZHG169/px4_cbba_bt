@@ -113,6 +113,9 @@ struct AvoidOutput
   std::vector<AvoidEvent> events;
 };
 
+// 進場限速（2026-12-09）：pos 離 home 水平 home_approach_radius 內時，max_speed 降到 home_approach_speed；其他照舊
+CbfParams approachLimited(const CbfParams & params, const Vec3 & pos, const Vec3 & home);
+
 class CollisionAvoider
 {
 public:

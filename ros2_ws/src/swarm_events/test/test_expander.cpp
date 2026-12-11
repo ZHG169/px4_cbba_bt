@@ -248,6 +248,36 @@ TEST(Expander, PreflightMovesRestrictedRoleOutOfZone)
   EXPECT_EQ(role(intr, "observer").location_source, "incident");
 }
 
+TEST(Expander, NearestAssetAndCapabilityTemplates)
+{
+  // 2026-12-10（s4：狗各有專長）：locate: asset 的事件，自動流程用偵測位置找最近的設備（10 m 內）；
+  // gas_check 要 gas_sensor、gauge_read 要 zoom——yard 的機隊沒有 → FLEET_INFEASIBLE；給 dog2（51）zoom、dog3（52）gas_sensor 就能展開
+  EXPECT_EQ(swarm_events::nearestAsset(fx().site, -19.5, 0.8), "machine:TB2");
+  EXPECT_EQ(swarm_events::nearestAsset(fx().site, 0.0, -45.0), "");   // 圍牆邊，10 m 內沒有設備
+  Incident gauge = incident("gauge_anomaly", -19.5, 0.8, "ev_g");
+  gauge.asset = swarm_events::nearestAsset(fx().site, gauge.x, gauge.y);
+  Incident gas = incident("gas_leak", -18.0, 6.0, "ev_s");
+  EXPECT_EQ(swarm_events::expand(gauge, fx().rules, fx().registry, fx().site).code, "FLEET_INFEASIBLE");
+  EXPECT_EQ(swarm_events::expand(gas, fx().rules, fx().registry, fx().site).code, "FLEET_INFEASIBLE");
+  swarm_cbba::Registry reg = fx().registry;
+  for (auto & r : reg.robots) {
+    if (r.id == 51) {
+      r.capabilities.push_back("zoom");
+    }
+    if (r.id == 52) {
+      r.capabilities.push_back("gas_sensor");
+    }
+  }
+  const Plan pg = swarm_events::expand(gauge, fx().rules, reg, fx().site);
+  ASSERT_TRUE(pg.ok) << pg.code << " " << pg.reason;
+  EXPECT_EQ(role(pg, "gauge_reader").location_source, "asset:machine:TB2");
+  EXPECT_NE(role(pg, "gauge_reader").spec.find("\"mode\":\"zoom\""), std::string::npos) << role(pg, "gauge_reader").spec;
+  const Plan ps = swarm_events::expand(gas, fx().rules, reg, fx().site);
+  ASSERT_TRUE(ps.ok) << ps.code << " " << ps.reason;
+  EXPECT_EQ(role(ps, "gas_checker").required_capabilities,
+    (std::vector<std::string>{"mobility_ground", "gas_sensor"}));
+}
+
 TEST(Expander, AssetUsesObservationPose)
 {
   // thermal_check 用設備的觀察姿態；yard 的機隊沒有熱像儀 → 機隊可行性不通過
@@ -321,6 +351,23 @@ TEST(Expander, RevisionChangesOnlyMovedRoles)
   ASSERT_TRUE(before.ok && moved.ok);
   EXPECT_EQ(swarm_events::changedRoles(before, moved), (std::vector<std::string>{"aerial_overwatch", "front", "rear"}));
   inc.x = -19.0;
+  const Plan small = swarm_events::expand(inc, fx().rules, fx().registry, fx().site);
+  EXPECT_TRUE(swarm_events::changedRoles(before, small).empty());
+}
+
+TEST(Expander, FixedPointRolesFollowTheTarget)
+{
+  // 2026-12-09（itest m3_two_persons：rear 狗拍的是派遣時的位置，入侵者早就走了）：front／rear 站在區域的固定觀察點
+  // （Z_HV_A 的 poi，任務點不動），入侵者走了 5 m → 看的目標變了，照樣改版；走 1 m 不改；observer（retarget false）不改
+  Incident inc = incident("perimeter_intrusion", -18.0, 17.5);
+  const Plan before = swarm_events::expand(inc, fx().rules, fx().registry, fx().site);
+  inc.x += 5.0;
+  inc.revision = 1;
+  const Plan moved = swarm_events::expand(inc, fx().rules, fx().registry, fx().site);
+  ASSERT_TRUE(before.ok && moved.ok);
+  EXPECT_DOUBLE_EQ(role(before, "front").x, role(moved, "front").x);   // 觀察點沒動
+  EXPECT_EQ(swarm_events::changedRoles(before, moved), (std::vector<std::string>{"aerial_overwatch", "front", "rear"}));
+  inc.x = -17.0;
   const Plan small = swarm_events::expand(inc, fx().rules, fx().registry, fx().site);
   EXPECT_TRUE(swarm_events::changedRoles(before, small).empty());
 }

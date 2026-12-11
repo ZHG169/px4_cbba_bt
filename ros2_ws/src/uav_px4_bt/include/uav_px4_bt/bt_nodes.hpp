@@ -68,6 +68,9 @@ public:
   UavPlatform & platform;
   UavContextConfig config;
   NoFlyRouter nofly;                  // 禁飛區（節點讀 zones_file；空的 = 沒有）
+  // 起降點（UavFlight 記第一次起飛的位置時設；進場限速 cbf.home_approach_* 用，2026-12-09）
+  bool have_home{false};
+  Vec3 home;
 
   bool airborne{false};               // TakeOff 完成（解鎖狀態不見了就重來）
   bool battery_critical{false};       // 一旦觸發就不再恢復
@@ -93,6 +96,7 @@ private:
   std::set<std::pair<TaskId, std::uint64_t>> reported_;
   double encounter_min_{-1.0};       // 這次接近的最近距離；< 0 沒有在接近
   std::string nofly_log_;            // 最後印過的禁飛區狀態（變了才印）
+  std::string nofly_push_log_;       // 避碰被禁飛區擋住的那一區（印過）
   MotionShaper motion_;              // CBF 的速度 → 平順的位置＋速度 setpoint
   CollisionAvoider avoider_;         // 避碰：每台鄰機的交會狀態（誰讓、往哪邊）
   ExecMode exec_mode_{ExecMode::IDLE};   // setExec 最後一次的狀態（路權的 busy）

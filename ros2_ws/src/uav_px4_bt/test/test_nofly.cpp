@@ -115,3 +115,39 @@ TEST(NoFly, NoZonesNoChange)
   EXPECT_DOUBLE_EQ(q.next.x, 10.0);
   EXPECT_DOUBLE_EQ(r.clamp({1.0, 1.0, 8.0}).x, 1.0);
 }
+
+TEST(NoFly, StartingJustOutsideStillDetours)
+{
+  // 2026-12-09（itest m3_dog_spots_intruder）：observer 停在禁飛區南邊線外 0.5 m (−26.1, −3.5)，下一步 inspect 的人在禁飛區裡，
+  // 改停北邊線外 (−26.1, 4)。原本外加 0.5 m 的那一圈把它當成「在裡面」、那一區不擋，直接穿過整個禁飛區
+  const NoFlyRouter r = yard();
+  const Vec3 goal = r.clamp({-26.1, 2.5, 8.0});
+  EXPECT_NEAR(goal.y, 4.0, 1e-9);
+  const NoFlyRoute q = r.route({-26.1, -3.5, 8.0}, goal);
+  EXPECT_TRUE(q.detour);
+  std::vector<Vec3> path;
+  ASSERT_TRUE(fly(r, {-26.1, -3.5, 8.0}, goal, path));
+  for (const Vec3 & p : path) {
+    EXPECT_TRUE(r.zoneAt(p.x, p.y).empty()) << p.x << ", " << p.y;
+  }
+}
+
+TEST(NoFly, AvoidanceCannotPushIntoZone)
+{
+  // 2026-12-09（itest m3_dog_spots_intruder）：uav3 在禁飛區西邊往北繞，讓路給 uav1 時 VO 往右（東）推 → 進禁飛區角落。
+  // 避碰算完的速度 1 s 內會進去 → 拿掉朝那一面（東）的分量，往北的保留
+  const NoFlyRouter r = yard();
+  std::string zone;
+  const Vec3 v = r.limitVelocity({-34.4, 0.0, 8.0}, {2.0, 2.0, 0.0}, 1.0, 0.3, &zone);
+  EXPECT_EQ(zone, "Z_NOFLY_TB12");
+  EXPECT_DOUBLE_EQ(v.x, 0.0);
+  EXPECT_DOUBLE_EQ(v.y, 2.0);
+  // 離開禁飛區、沿著邊線的不動
+  const Vec3 away = r.limitVelocity({-34.4, 0.0, 8.0}, {-2.0, 1.0, 0.0});
+  EXPECT_DOUBLE_EQ(away.x, -2.0);
+  const Vec3 along = r.limitVelocity({-34.4, 0.0, 8.0}, {0.0, 3.0, 0.0});
+  EXPECT_DOUBLE_EQ(along.y, 3.0);
+  // 已經在裡面：不改（要能飛出去）
+  const Vec3 inside = r.limitVelocity({-25.0, 0.0, 8.0}, {3.0, 0.0, 0.0});
+  EXPECT_DOUBLE_EQ(inside.x, 3.0);
+}

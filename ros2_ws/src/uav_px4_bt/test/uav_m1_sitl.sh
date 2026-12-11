@@ -13,7 +13,7 @@
 #  （/uav1/agent_presence）給 adapter。
 #
 #  P1 patrol waypoints（3 點、1 圈）→ 成功
-#  P2 patrol area Z_PADS（yard 的起降區，6 × 16 m）→ 成功
+#  P2 patrol area Z_PADS（yard 的起降區，6 × 6 m，2026-12-10 起）→ 成功
 #  P3 patrol area 不存在 → E_PRECONDITION
 #  T1 track agent:60 10 s → 成功、findings 有 track
 #  T2 track agent:60，途中停掉假狗 → E_TARGET_LOST

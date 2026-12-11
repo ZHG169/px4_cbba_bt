@@ -39,6 +39,10 @@ UavStepExecutor::UavStepExecutor(UavContext & ctx, UavFlight & flight, StepConfi
 
 PlatformState UavStepExecutor::platformState() const
 {
+  // 低電量返航、降落後停在地上（2026-12-09，UavFlight::setOffboardReturn）：電量不足，照舊是 EMERGENCY、不再起飛
+  if (ctx_.battery_critical && flight_.phase() != FlightPhase::AIRBORNE) {
+    return PlatformState::EMERGENCY;
+  }
   switch (flight_.phase()) {
     case FlightPhase::AIRBORNE: return PlatformState::AIRBORNE;
     case FlightPhase::RTL:
@@ -54,7 +58,7 @@ std::string UavStepExecutor::emergencyCode() const
   if (platformState() != PlatformState::EMERGENCY) {
     return "";
   }
-  return flight_.phase() == FlightPhase::RTL ? "E_LOW_BATTERY" : "E_SAFETY_STOP";
+  return flight_.phase() == FlightPhase::RTL || ctx_.battery_critical ? "E_LOW_BATTERY" : "E_SAFETY_STOP";
 }
 
 std::string UavStepExecutor::emergencyDetail() const
@@ -62,7 +66,7 @@ std::string UavStepExecutor::emergencyDetail() const
   if (platformState() != PlatformState::EMERGENCY) {
     return "";
   }
-  return flight_.phase() == FlightPhase::RTL ? "低電量返航" : flight_.overrideReason();
+  return flight_.phase() == FlightPhase::RTL || ctx_.battery_critical ? "低電量返航" : flight_.overrideReason();
 }
 
 bool UavStepExecutor::needsFlight() const

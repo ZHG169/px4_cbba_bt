@@ -141,6 +141,8 @@ UavContextConfig Px4Platform::declareConfig(rclcpp::Node & node)
   cfg.cbf.brake_vertical_accel = node.declare_parameter<double>("cbf.brake_vertical_accel",
       cfg.cbf.brake_vertical_accel);
   cfg.cbf.safe_radius = node.declare_parameter<double>("cbf.safe_radius", cfg.cbf.safe_radius);
+  cfg.cbf.home_approach_radius = node.declare_parameter<double>("cbf.home_approach_radius", cfg.cbf.home_approach_radius);
+  cfg.cbf.home_approach_speed = node.declare_parameter<double>("cbf.home_approach_speed", cfg.cbf.home_approach_speed);
   cfg.cbf.gamma = node.declare_parameter<double>("cbf.gamma", cfg.cbf.gamma);
   cfg.cbf.influence_radius = node.declare_parameter<double>("cbf.influence_radius", cfg.cbf.influence_radius);
   cfg.cbf.yield_radius = node.declare_parameter<double>("cbf.yield_radius", cfg.cbf.yield_radius);

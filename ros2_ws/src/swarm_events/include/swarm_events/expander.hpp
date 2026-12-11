@@ -71,6 +71,9 @@ struct PlannedRole
   std::string spec;               // 角色 TaskSpec（JSON）：{"template", "role", "steps", "report_policy"?}
   // 站位（2026-12-07）：agent 真正站的地方＝第一個 go_to 的位置（有 standoff 的是 stand，否則是 x, y）
   double station_x{0.0}, station_y{0.0};
+  // 看的目標（inspect 等的 location：事件位置或設備，2026-12-09）：站在固定觀察點的角色（front／rear），任務點不動、
+  // 但入侵者走了，要看的地方跟著變 —— changedRoles 也比它（retarget 時）
+  double look_x{0.0}, look_y{0.0};
   // 站位離別的進行中任務太近、又挪不開（ExpandOptions::occupied）：擋住它的那一個；空 = 沒有
   std::string blocked_by;         // 標籤（事件 角色）
   std::uint64_t blocked_task{0};
@@ -151,5 +154,9 @@ const Station * crowdedBy(const std::vector<Station> & stations, const std::stri
 // 改版時要重新注入的角色：TaskSpec、位置（超過 retarget_m）或任務欄位不同的角色名稱（只動改了的角色，itest G6）。
 // 規則寫 retarget: false 的角色不看位置與 go_to 座標的變化（追蹤目標的 UAV 靠 track_id 跟著走）
 std::vector<std::string> changedRoles(const Plan & before, const Plan & after, double retarget_m = 3.0);
+
+// 事件類型是 locate: asset（熱異常、儀表異常）時，偵測的位置 → 設備清單（devices.csv）裡最近的設備 id；超過 max_m 沒有 → 空字串。
+// 2026-12-10：自動流程（偵測 → IncidentManager → 展開）原本沒填 incident.asset，範本的 {asset: "{incident.asset}"} 展不開
+std::string nearestAsset(const swarm_cbba::Site & site, double x, double y, double max_m = 10.0);
 
 }  // namespace swarm_events

@@ -10,7 +10,9 @@
 //            待命（含飛回起飛點）時也看火（2026-10-19，使用者：原本只有執行任務的 NavigateTo 看，回程清楚看到火也不理）：
 //            看到新的火點（自己、別台都沒報過）→ 發布地面處置任務 → 飛到火點上空懸停監控到地面任務結束（task_closed）
 //            或 fire_monitor_timeout → 回到待命（之後照常飛回起飛點）。監控中 CBBA 派了任務就去做任務（leaveHold 時結束監控）
-//   返航     在空中、電量 ≤ min_battery → 停止 offboard、PX4 RTL（指令可能掉：每 2 s 再送，最多 3 次），之後一直是 RTL
+//   返航     在空中、電量 ≤ min_battery → 停止 offboard、PX4 RTL（指令可能掉：每 2 s 再送，最多 3 次），之後一直是 RTL。
+//            setOffboardReturn(true)（2026-12-09，uav_adapter）：不交給 PX4 的 RTL（會爬到 30 m、直線飛回、不管禁飛區），
+//            自己維持巡檢高度飛回返航點上空（經過 moveTo：避碰、禁飛區繞行）→ PX4 原地降落 → 停在地上；掉了 offboard 才改用 PX4 RTL
 //   不在空中 起飛完成後上鎖或降落 → 回到起飛（和備用 BT 的 TakeOff 一樣會重新起飛）
 //   被接管   起飛完成後 offboard 掉了（不是自己的返航）→ OVERRIDE（2026-10-17，照機器狗端的平板接管）：
 //            PX4 的 failsafe = 0（或失效保護中 user_took_over）＝ 人用遙控器／地面站切了模式 → TAKEOVER
@@ -82,6 +84,8 @@ public:
     stay_landed_ = stay;
   }
   bool stayLanded() const {return stay_landed_;}
+  // 低電量返航自己飛（見開頭「返航」）；預設 false = PX4 RTL
+  void setOffboardReturn(bool on) {offboard_return_ = on;}
 
   // 每個 tick 先呼叫：起飛中、返航中自己下命令；在空中時只檢查電量、是否還在空中
   FlightEvent update()
@@ -91,6 +95,9 @@ public:
     switch (phase_) {
       case FlightPhase::RTL:
         ctx_.setExec(ExecMode::FAULT, -1.0, nullptr);
+        if (offboard_return_ && !rtl_px4_) {
+          return updateOffboardReturn(v, now);
+        }
         if (rtl_sent_ < 3 && now - rtl_last_ >= 2.0) {
           ctx_.platform.requestReturnToLaunch();
           ++rtl_sent_;
@@ -133,11 +140,19 @@ public:
           ctx_.platform.log(b);
           ctx_.battery_critical = true;
           ctx_.setExec(ExecMode::FAULT, -1.0, nullptr);
-          ctx_.platform.stopOffboard();
-          ctx_.platform.requestReturnToLaunch();
           phase_ = FlightPhase::RTL;
-          rtl_sent_ = 1;
           rtl_last_ = now;
+          rtl_px4_ = !offboard_return_ || !have_home_;
+          rtl_landing_ = false;
+          if (rtl_px4_) {
+            ctx_.platform.stopOffboard();
+            ctx_.platform.requestReturnToLaunch();
+            rtl_sent_ = 1;
+          } else {
+            char h[96];
+            std::snprintf(h, sizeof(h), "返航：維持 %.1f m 飛回起降點 (%.1f, %.1f) 上空再降落", altitude_, home_.x, home_.y);
+            ctx_.platform.log(h);
+          }
           return FlightEvent::BATTERY_RTL;
         }
         return FlightEvent::NONE;
@@ -149,6 +164,54 @@ public:
       return FlightEvent::NONE;   // 降落後停在地上：不送 setpoint、不起飛
     }
     return takeOff(v, now) ? FlightEvent::TOOK_OFF : FlightEvent::NONE;
+  }
+
+  // 低電量自己返航（offboard_return_）：飛回返航點上空 → 原地降落 → 落地停在地上（phase 回到 GROUND，battery_critical 留著，
+  // adapter 的平台狀態照舊是 EMERGENCY、不再起飛）
+  FlightEvent updateOffboardReturn(const VehicleState & v, double now)
+  {
+    if (!rtl_landing_ && !v.offboard && v.armed && !v.landed) {
+      // 被接管或 PX4 失效保護：交給 PX4 的 RTL
+      ctx_.platform.log("返航：offboard 掉了，改用 PX4 RTL");
+      ctx_.platform.requestReturnToLaunch();
+      rtl_px4_ = true;
+      rtl_sent_ = 1;
+      rtl_last_ = now;
+      return FlightEvent::NONE;
+    }
+    if (rtl_landing_ && (!v.armed || v.landed)) {
+      ctx_.platform.log("返航：已降落在起降點，停在地上（電量不足，不再起飛）");
+      ctx_.airborne = false;
+      relaunch_ = true;
+      stay_landed_ = true;
+      phase_ = FlightPhase::GROUND;
+      takeoff_start_ = -1.0;
+      return FlightEvent::LANDED;
+    }
+    if (!rtl_landing_) {
+      const Vec3 above{home_.x, home_.y, altitude_};
+      ctx_.moveTo(above);
+      if (std::hypot(v.position.x - home_.x, v.position.y - home_.y) < ctx_.config.reach_tolerance &&
+        std::fabs(v.velocity.x) + std::fabs(v.velocity.y) < 0.3)
+      {
+        ctx_.platform.log("返航：到起降點上空，降落");
+        ctx_.platform.requestLand();
+        rtl_landing_ = true;
+        land_sent_ = 1;
+        land_last_ = now;
+        land_z_ = v.position.z;
+      }
+      return FlightEvent::NONE;
+    }
+    if (now - land_last_ >= 2.0) {   // 同 LANDING：沒在下降才重送
+      if (v.position.z > land_z_ - 0.3 && land_sent_ < 3) {
+        ctx_.platform.requestLand();
+        ++land_sent_;
+      }
+      land_last_ = now;
+      land_z_ = v.position.z;
+    }
+    return FlightEvent::NONE;
   }
 
   // 待命時看火的設定（node 層給 fire_task.monitor_timeout）；tag = 0 不看
@@ -394,6 +457,8 @@ private:
     ctx_.platform.log(b);
     if (!have_home_) {
       home_ = {climb_xy_.x, climb_xy_.y, altitude_};   // 返航點：第一次起飛的位置
+      ctx_.home = home_;                                // 進場限速用（2026-12-09）
+      ctx_.have_home = true;
       have_home_ = true;
     }
     ctx_.airborne = true;
@@ -429,6 +494,9 @@ private:
 
   int rtl_sent_{0};
   double rtl_last_{0.0};
+  bool offboard_return_{false};   // 低電量自己飛回去（2026-12-09）
+  bool rtl_px4_{true};            // 這次返航交給 PX4 的 RTL
+  bool rtl_landing_{false};       // 自己返航：已經在降落
   bool stay_landed_{false};
   int land_sent_{0};
   double land_last_{0.0};

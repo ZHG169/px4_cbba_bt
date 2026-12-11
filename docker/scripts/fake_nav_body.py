@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """狗的身體（2026-10-27）：用 Gazebo 的方塊代替 V60＋Nav2＋雲台，讓伯宇的狗 BT（task_manager）照原樣跑。
 和 fake_dog.py 不同：這裡**沒有 BT 的邏輯**（current_task、task_result、robot_state、manual_override 都由 task_manager 處理），
-只提供它要的三樣東西。在 sim 容器執行（要能呼叫 Gazebo 的服務；DDS 和 uav1 的 task_manager 互通）。
+只提供它要的三樣東西。在 sim 容器執行（要能呼叫 Gazebo 的服務；DDS 和狗容器的 task_manager 互通）。身體是狗在「現實世界」的機體
+（物理、感測器），和 Gazebo 一樣屬於世界；狗的電腦上的 Nav2、BT 在狗自己的容器（2026-12-11，docs/sim_architecture_plan.md）。
 
   NavigateToPose action  /<ns>/navigate_to_pose（task_manager 的 nav_action）：收到目標就走過去（--speed，平地、不繞設備；
                          2026-11-23 起 yard 場景繞開狗的禁入區，和 itest 的假身體同一套 zone_path.py；--no-zones 照舊直線），
@@ -12,7 +13,7 @@
 
 只驗證流程與 BT（中斷、回報、平板接管、急停）；Nav2 的規劃、繞障礙、走路的時間不在這裡（見 docs/nav2_integration_plan.md）。
 
---nav2（2026-11-29，B 模式，docs/dog_nav2_b_mode.md）：導航交給真的 Nav2（docker/dog/nav2_dog.launch.py，同一個 sim 容器），
+--nav2（2026-11-29，B 模式，docs/dog_nav2_b_mode.md）：導航交給真的 Nav2（docker/dog/nav2_dog.launch.py，2026-12-11 起在狗自己的容器；cmd_vel、odom、TF、模擬光達跨容器），
 這裡只當身體——不提供 NavigateToPose，改訂 /<ns>/cmd_vel（Twist，base 座標：vx、vy、wz）積分成位置（速度上限 --speed、
 0.5 s 沒有指令就停），發 /<ns>/odom 與 TF map → <ns>/odom（恆等，沒有定位誤差）→ <ns>/base_link；雲台照舊是假的
 --others（2026-12-03，B 模式）：別隻狗的 /<ns>/odom → 模擬光達 /<ns>/others_scan（LaserScan，<ns>/base_link、720 束、--scan-range），
@@ -103,7 +104,9 @@ class FakeNavBody(Node):
             self.det_pub = self.create_publisher(Detection, ns + "/detection",
                                                  QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
             self.create_timer(1.0 / args.person_hz, self.watch_persons, callback_group=MutuallyExclusiveCallbackGroup())
-        else:
+        # 假 Nav2：只有不是 B 模式時才開（2026-12-10：這個 else 原本接在 `if args.persons` 底下——B 模式又沒給 --persons 時，
+        # 身體也開了 navigate_to_pose，和真的 Nav2 搶同一個名字。itest 一定給 --persons 所以沒踩到，nav2exp.sh 踩到）
+        if not args.nav2:
             self.nav = ActionServer(self, NavigateToPose, ns + "/navigate_to_pose", execute_callback=self.nav_execute,
                                     goal_callback=lambda _: GoalResponse.ACCEPT,
                                     cancel_callback=self.on_cancel, callback_group=cb)

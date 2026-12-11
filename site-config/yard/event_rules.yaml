@@ -182,3 +182,54 @@ rules:
         steps:
           - {action: go_to}
           - {action: inspect, params: {duration_s: 5}}
+
+  # 氣體外洩（2026-12-10，event_types 的 gas_leak）：狗帶氣體偵測器到偵測器附近量測並拍照。要 gas_sensor：機隊沒有時
+  # 機隊可行性不通過、交給值班（smoke_check 不改，冒煙照舊派一般的狗用相機看）
+  gas_check:
+    priority: P1
+    roles:
+      - role: gas_checker
+        platform: quadruped
+        required_capabilities: [mobility_ground, gas_sensor]
+        location: incident
+        service_time_s: 20
+        steps:
+          - {action: go_to, params: {standoff_m: 2.0}}
+          - {action: inspect, params: {duration_s: 10}}
+
+  # 儀表讀值（2026-12-10，event_types 的 gauge_anomaly）：到設備的觀察姿態用變焦讀儀表（2-1b 物件表：gauge 用 zoom）
+  gauge_read:
+    priority: P2
+    roles:
+      - role: gauge_reader
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera, zoom]
+        location: {asset: "{incident.asset}"}
+        service_time_s: 15
+        steps:
+          - {action: go_to}
+          - {action: inspect, object: "{incident.asset}", params: {mode: zoom, duration_s: 5}}
+
+  # 指定平台的巡檢（2026-12-09，air_inspection_request／ground_inspection_request）
+  inspection_point_air:
+    priority: P2
+    roles:
+      - role: inspector
+        platform: uav
+        required_capabilities: [mobility_air, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}
+  inspection_point_ground:
+    priority: P2
+    roles:
+      - role: inspector
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}

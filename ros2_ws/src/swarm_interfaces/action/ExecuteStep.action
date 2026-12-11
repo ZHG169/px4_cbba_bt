@@ -29,6 +29,8 @@ string failure_code            # E_PRECONDITION、E_UNREACHABLE、E_TIMEOUT、E_
 string failed_capability       # E_HW 時哪個能力壞了（tools.yaml 的 name）
 string findings_json           # 結果（JSON 陣列）：截圖 URI、讀值、偵測結果…；沒有時 "[]"
 string detail                  # 說明（只記 log；參數錯在哪、為什麼失敗）
+# 2.19.0（2026-12-10）：伯宇 11/23 在他的 bt_ws 加的（狗的 adapter 拍照），併進來讓兩邊同一份
+string[] attachments           # 這一步存下的所有影像（路徑或 URI）；失敗、被取消也要填。不拍照的 adapter 留空
 ---
 # ===== Feedback =====
 string state                   # running、blocked（等外部條件）
@@ -36,6 +38,8 @@ float32 progress               # 0～1（估計）
 string phase                   # 子階段：takeoff、climbing、moving、aiming、capturing、tracking、waiting、landing…
 string platform_state          # 平台狀態機：UAV 的 LANDED、AIRBORNE、EMERGENCY；狗是 READY、EMERGENCY
 geometry_msgs/PoseStamped pose # 目前位姿（map）
+# 2.19.0（2026-12-10，伯宇 11/23 加的）：每存一張影像送一次；取消時 BT 靠這個收已拍的。其他回饋留空
+string attachment
 # 2.17.0（2026-12-02，2-1b M3）：track 正在跟的目標（adapter 自己的感測看得到才有）。BT 用來在鎖定時回報 target_locked、
 # 目標移動時送 incident_update（事件位置改版，後一棒的目標跟著換）；狗、無人機的 adapter 一樣填
 bool target_valid

@@ -1,5 +1,5 @@
-"""一隻狗的 Nav2（2026-11-29，B 模式：真 Nav2＋運動學身體，docs/dog_nav2_b_mode.md）。在 sim 容器跑，和身體
-（docker/scripts/fake_nav_body.py --nav2）同一處；伯宇的狗 BT（dog 容器）照舊呼叫 /<ns>/navigate_to_pose。
+"""一隻狗的 Nav2（2026-11-29，B 模式：真 Nav2＋運動學身體，docs/dog_nav2_b_mode.md）。2026-12-11 起在狗自己的容器（cbba_dogK）跑，和伯宇的狗 BT 同一處（docs/sim_architecture_plan.md；原本在 sim 容器）；
+身體（docker/scripts/fake_nav_body.py --nav2，狗在「現實世界」的機體）照舊在 sim，cmd_vel、odom、TF 跨容器。
 
     ros2 launch /home/ncrl/CBBA_BT/docker/dog/nav2_dog.launch.py ns:=v60 params:=<itest 寫的 nav2_v60.yaml>
 

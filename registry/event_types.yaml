@@ -54,6 +54,12 @@ detectors:
   # 值班、排程提出的巡檢需求（2026-11-28）：不是感測器，但走同一條事件流程（事件 → 規劃器展開 inspection_point → 閘道注入），
   # 取代 itest 直接注入、steps 寫死的臨時任務
   operator_request:  {labels: [inspection], source_kinds: [operator], min_score: 0.5, status: available}
+  # 指定平台的巡檢需求（2026-12-09，itest m3_close_tasks：太近的任務點要落在同一種平台的多台上）
+  operator_request_air:    {labels: [inspection], source_kinds: [operator], min_score: 0.5, status: available}
+  operator_request_ground: {labels: [inspection], source_kinds: [operator], min_score: 0.5, status: available}
+  # 需要特定能力的事件（2026-12-10，itest s4：三隻狗各有一樣專長，同一處的三件事一定分給不同的狗）
+  gas_detector:      {labels: [gas], source_kinds: [sensor], min_score: 0.5, status: planned}                  # 固定式氣體偵測器
+  gauge_analytics:   {labels: [gauge_abnormal], source_kinds: [scada, vms_analytics], min_score: 0.5, status: planned}   # SCADA／影像分析的儀表異常
 
 event_types:
   # ---- 原文的範例 ----
@@ -172,5 +178,72 @@ event_types:
     locate: projection
     default_rule: inspection_point
     priority: P2
+    expires_s: 1800
+    status: open
+
+  # 指定平台的巡檢需求（2026-12-09）：同 inspection_request，只派無人機／只派狗
+  air_inspection_request:
+    id: 8
+    category: template
+    detectors: [operator_request_air]
+    trigger: {zone_attr: any, time_rule: always}
+    accumulate: {lambda: 0.5, theta_on: 1.0, theta_off: 0.5, min_duration_s: 0.0}
+    associate: {dt_s: 5, r_m: 1}
+    cost: {miss: 2, false: 1}
+    dispatch: {theta_high: 0.5, theta_low: 0.3, auto_promote: true}
+    resolution: {mode: auto}
+    locate: projection
+    default_rule: inspection_point_air
+    priority: P2
+    expires_s: 1800
+    status: open
+  ground_inspection_request:
+    id: 9
+    category: template
+    detectors: [operator_request_ground]
+    trigger: {zone_attr: any, time_rule: always}
+    accumulate: {lambda: 0.5, theta_on: 1.0, theta_off: 0.5, min_duration_s: 0.0}
+    associate: {dt_s: 5, r_m: 1}
+    cost: {miss: 2, false: 1}
+    dispatch: {theta_high: 0.5, theta_low: 0.3, auto_promote: true}
+    resolution: {mode: auto}
+    locate: projection
+    default_rule: inspection_point_ground
+    priority: P2
+    expires_s: 1800
+    status: open
+
+  # ---- 2026-12-10：要特定能力的事件（itest s4：狗各有專長；只加不改，smoke、thermal_anomaly 的範本不動）----
+  gas_leak:
+    id: 10
+    category: template
+    detectors: [gas_detector]
+    trigger: {zone_attr: any, time_rule: always}
+    accumulate: {lambda: 0.9, theta_on: 2.0, theta_off: 1.0, min_duration_s: 3.0}
+    associate: {dt_s: 10, r_m: 3}
+    cost: {miss: 5, false: 1}
+    dispatch: {theta_high: 0.8, theta_low: 0.4, auto_promote: false}
+    resolution: {mode: operator_review, review_timeout_s: 300}
+    locate: projection                  # 偵測器的安裝位置
+    default_rule: gas_check
+    priority: P1
+    object_class: machine
+    expires_s: 1800
+    status: open
+
+  gauge_anomaly:
+    id: 11
+    category: template
+    detectors: [gauge_analytics]
+    trigger: {zone_attr: any, time_rule: always}
+    accumulate: {lambda: 0.9, theta_on: 2.0, theta_off: 1.0, min_duration_s: 3.0}
+    associate: {dt_s: 10, r_m: 2}
+    cost: {miss: 3, false: 1}
+    dispatch: {theta_high: 0.8, theta_low: 0.4, auto_promote: false}
+    resolution: {mode: operator_review, review_timeout_s: 300}
+    locate: asset                       # 儀表所在的設備（設備清單）
+    default_rule: gauge_read
+    priority: P2
+    object_class: gauge
     expires_s: 1800
     status: open

@@ -38,3 +38,14 @@ RUN if [ "${WITH_GUI}" = "1" ]; then \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ros-jazzy-nav2-msgs libyaml-cpp-dev gdb \
  && rm -rf /var/lib/apt/lists/*
+
+# 狗的 Nav2 在狗自己的容器跑（2026-12-11，docs/sim_architecture_plan.md）：原本三套 Nav2 都在 sim 容器，和 Gazebo 等約 40 個
+# DDS 程式擠在一起，程式開關時的 discovery 爆量把 Nav2 的接收緩衝區塞滿（docs/nav2_udp_drop_analysis.md）。
+# 照實機：Nav2 在狗的電腦上；身體模擬（fake_nav_body.py，物理與感測器）照舊在 sim。套件和 sim.Dockerfile 一樣只裝要用的節點
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ros-jazzy-nav2-map-server ros-jazzy-nav2-planner ros-jazzy-nav2-navfn-planner \
+      ros-jazzy-nav2-controller ros-jazzy-nav2-regulated-pure-pursuit-controller \
+      ros-jazzy-nav2-behaviors ros-jazzy-nav2-bt-navigator ros-jazzy-nav2-lifecycle-manager \
+      ros-jazzy-nav2-costmap-2d \
+ && rm -rf /var/lib/apt/lists/*

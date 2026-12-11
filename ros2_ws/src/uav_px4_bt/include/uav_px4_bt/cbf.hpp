@@ -90,6 +90,10 @@ struct CbfParams
   double accel_max{1.5};            // 水平加速度上限（m/s²）＝ motion.max_accel（declareConfig 自動帶入，兩個要一樣）
   double response_delay{0.3};       // 從下命令到真的開始剎的延遲（s：PX4 追 setpoint、位置廣播）；二階的安全距離加上
                                     // 延遲 × 靠近速度（2026-10-24 單元測試：3 m/s 時延遲多飛 0.9 m，靠到 0.57 m）
+  // 進場限速（2026-12-09）：離自己的起降點（home）水平 home_approach_radius 內，巡航速度上限降到 home_approach_speed
+  // （像飛機降落前先減速）——起降平台上三個停機位只隔 1.5 m，3 m/s 經過鄰機旁時剎不住；0 = 不限
+  double home_approach_radius{0.0};
+  double home_approach_speed{1.0};
 };
 
 struct CbfOutput

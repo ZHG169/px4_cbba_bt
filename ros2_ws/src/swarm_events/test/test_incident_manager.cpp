@@ -515,6 +515,25 @@ TEST(Incident, ProgressAggregatesAndFallsBack)
   EXPECT_EQ(f.find(id2)->state, EventState::DISPATCHED);
 }
 
+TEST(Incident, OperatorRequestsAreNotAStorm)
+{
+  // 2026-12-09：值班的巡檢需求（operator_request*）不是告警：同一區同時 5 個也各自派，不併成區域巡查
+  IncidentManager m(fx().registry, fx().site, fx().rules, config());
+  for (int k = 0; k < 5; ++k) {
+    DetectionIn d;
+    d.detector = k < 3 ? "operator_request_ground" : "operator_request_air";
+    d.label = "inspection";
+    d.source = "operator";
+    d.score = 0.99;
+    d.position_valid = true;
+    d.x = 12.0 + 3.0 * k;
+    d.y = -25.0;
+    const auto acts = m.onDetection(d, 10.0 + k);
+    EXPECT_TRUE(has(acts, Action::Kind::DISPATCH, k < 3 ? "inspection_point_ground" : "inspection_point_air")) << k;
+    EXPECT_FALSE(has(acts, Action::Kind::DISPATCH, "zone_patrol")) << k;
+  }
+}
+
 TEST(Incident, AlarmStormMergesIntoZonePatrol)
 {
   // 2-1 案例 9：Z_YARD 同時 3 件派遣中（上限 3）→ 第 4 件起不各自派，合併成一次區域巡查（zone_patrol）、通知值班；

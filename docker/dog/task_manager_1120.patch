@@ -4,10 +4,14 @@
 #   3 BT 直接發 /<ns>/task_progress（走路中、到場 arrived、開始 started、拍完 has_observation）；改版時重讀 current_task.spec
 #   4（2026-12-08）CBBA 任務的步驟有 gate（spec 的 wait_for／sync，cbba_node 經 /<ns>/teammates 給）時先等它開（WaitGate 節點，
 #     回報 task_progress BLOCKED／ARRIVED_WAITING）：入侵的 front／rear 到點後等無人機定位、兩隻都到才拍
+#   5（2026-12-09）同一個 CBBA 任務的新 revision 只改了「看的目標」（front／rear 站在固定觀察點、入侵者走了）：還沒開始的 inspect
+#     照最新 revision 的 location 看（原本只在任務位置移動時才重派，看的仍是派遣時的位置）
+#   6（2026-12-09）GoTo：Nav2 剛送出目標幾秒內、沒有錯誤碼就失敗（負載高時 bt_navigator 等不到 controller_server 確認路徑），
+#     重送最多 2 次才算失敗（原本直接把 CBBA 任務交回、60 s 不接，入侵的角色組湊不齊就整組降級）
 # 套法：dog_bt.sh prepare（從 docs/reference 的快照複製到 dog_src/ 再 patch -p1）
 diff -ruN a/task_manager/bt/mission.xml b/task_manager/bt/mission.xml
---- a/task_manager/bt/mission.xml	2026-12-08 15:28:34.006012015 +0800
-+++ b/task_manager/bt/mission.xml	2026-12-08 15:28:34.007812707 +0800
+--- a/task_manager/bt/mission.xml	2026-12-09 20:55:49.760725885 +0800
++++ b/task_manager/bt/mission.xml	2026-12-09 20:55:49.763845704 +0800
 @@ -30,6 +30,8 @@
        <LoopTask queue="{tasks}" value="{task}" if_empty="SUCCESS">
          <Fallback name="RunOrHandleFailure">
@@ -18,9 +22,9 @@ diff -ruN a/task_manager/bt/mission.xml b/task_manager/bt/mission.xml
              <SubTree ID="RunOneTask" _autoremap="true"/>
            </Sequence>
 diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/task_manager/bt_nodes.hpp
---- a/task_manager/include/task_manager/bt_nodes.hpp	2026-12-08 15:28:34.006143237 +0800
-+++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-12-08 15:28:34.008095335 +0800
-@@ -97,6 +97,13 @@
+--- a/task_manager/include/task_manager/bt_nodes.hpp	2026-12-09 20:55:49.760958242 +0800
++++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-12-09 20:55:49.764623545 +0800
+@@ -97,6 +97,18 @@
    int step = 0;                                                // the step in hand: its position in the list it came from, 0 = not from a list
    std::vector<std::string> step_findings;                      // photos of the step in hand, moved into its record
    std::function<void(const std::string&)> step_status_pub;     // /<ns>/step_status (std_msgs/String, JSON): one message per step state change
@@ -31,10 +35,15 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
 +  // px4_cbba_bt (2026-12-08): the gate of a step (/<ns>/teammates from cbba_node, CB-4): 0 OPEN, 1 WAITING, 2 UNSATISFIABLE.
 +  // sync = the step is a meeting point; waiting = what it still waits for (log). Not set = no gates (every step open)
 +  std::function<int(TaskId task_id, int step_index, bool& sync, std::string& waiting)> gate_query;
++  // px4_cbba_bt (2026-12-09): the latest look target of each step (Task.step) of the CBBA task in hand, from its newest revision.
++  // A front / rear dog stands at a fixed point, so a revision does not move the point (no re-dispatch), but the person it is to look
++  // at has walked on: an inspect not started yet looks where the newest revision says
++  TaskId look_task = 0;
++  std::map<int, std::array<std::string, 3>> look_by_step;
    struct OpenStep { bool on = false; std::string waypoint, action; int step = 0; } open_step;   // announced `running`, not closed yet
    void record(Record r, bool announce = true);                 // fills step / failure_code / findings, stores it, announces done / failed
    void stepStart(const std::string& wp, const std::string& action, int step_no);   // announces running
-@@ -164,6 +171,16 @@
+@@ -164,6 +176,16 @@
        + ",\"failure_code\":" + jstr(code) + ",\"detail\":" + jstr(detail) + ",\"findings\":[";
    for (size_t i = 0; i < findings.size(); ++i) o += (i ? "," : "") + jstr(findings[i]);
    g_ctx.step_status_pub(o + "]}");
@@ -51,7 +60,59 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
  }
  inline void Ctx::record(Record r, bool announce) {
    const bool walk = r.action == "goto" || r.action == "waypoint" || r.action == "report_result";
-@@ -563,6 +580,45 @@
+@@ -228,6 +250,7 @@
+     auto in = getInput<Waypoint>("waypoint");
+     if (!in) { g_ctx.last_error = "BAD_WAYPOINT_DEF"; should_send_goal_ = false; return; }   // 少 port：不送目標，tick() 直接回 FAILURE
+     wp_ = in.value();
++    quick_retries_ = 0;
+     g_ctx.current_waypoint = wp_.id;
+     if (name() == "GoTo") { g_ctx.step = wp_.walk_step; g_ctx.stepStart(wp_.id, "goto", g_ctx.step); }   // the waypoint's own walk; TrackGoTo and friends are legs of their step
+ 
+@@ -257,6 +280,17 @@
+   BT::NodeStatus on_aborted() override {
+     const int code = result_.result ? result_.result->error_code : 0;
+     const std::string msg = result_.result ? result_.result->error_msg : "";
++    // px4_cbba_bt (2026-12-09): Nav2 failing within seconds of the goal with no error code is bt_navigator giving up on
++    // controller_server taking the path (seen under load in the sim, often right after a preemption): sent again, twice at most,
++    // before it counts. Otherwise a CBBA task is handed back for 60 s and a role group can fall apart over it
++    if (code == 0 && quick_retries_ < 2 && std::chrono::steady_clock::now() - time_goal_sent_ < std::chrono::seconds(4)) {
++      ++quick_retries_;
++      say("GoTo", "↻ Nav2 剛送出就失敗（沒有錯誤碼）→ 重送第 " + std::to_string(quick_retries_) + " 次  " + wp_.id);
++      goal_.pose.header.stamp = node_->now();
++      goal_handle_.reset();
++      send_new_goal();
++      return BT::NodeStatus::RUNNING;
++    }
+     g_ctx.last_error = "NAV_FAILED(" + std::to_string(code) + ")";
+     say("GoTo", "✗ Nav2 回報 FAILURE  " + g_ctx.last_error + "  goal=" + goalId()
+                 + (msg.empty() ? "" : "  " + msg));
+@@ -284,6 +318,7 @@
+ 
+ private:
+   Waypoint wp_;
++  int quick_retries_ = 0;   // px4_cbba_bt (2026-12-09): early no-code Nav2 failures sent again for this point
+ };
+ 
+ // Registers the real GoTo under the XML name (extra ctor arg, so no registerNodeType). Tests register the mock instead.
+@@ -349,6 +384,17 @@
+       return;
+     }
+     t_ = in.value();
++    // px4_cbba_bt (2026-12-09): a newer revision of this CBBA task moved what this step looks at
++    if (g_ctx.look_task != 0 && g_ctx.current_waypoint == "cbba_" + std::to_string(g_ctx.look_task)) {
++      const auto it = g_ctx.look_by_step.find(t_.step);
++      if (it != g_ctx.look_by_step.end()) {
++        Task moved = t_;
++        moved.params["target.x"] = it->second[0];
++        moved.params["target.y"] = it->second[1];
++        if (!it->second[2].empty()) moved.params["target.z"] = it->second[2];
++        if (fillPtzGoal(moved, goal_, err)) t_ = moved;
++      }
++    }
+     n_images_ = 0;
+     goal_.target.header.frame_id = g_ctx.frame_id;
+     goal_.target.header.stamp = node_->now();
+@@ -563,6 +609,45 @@
    }
  };
  
@@ -97,7 +158,7 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
  class HandleTaskFailure : public BT::SyncActionNode {
  public:
    HandleTaskFailure(const std::string& n, const BT::NodeConfig& c) : SyncActionNode(n, c) {}
-@@ -1188,6 +1244,7 @@
+@@ -1188,6 +1273,7 @@
    f.registerNodeType<HandleWaypointFailure>("HandleWaypointFailure");
    f.registerNodeType<LoadTasks>("LoadTasks");
    f.registerNodeType<SplitTask>("SplitTask");
@@ -106,8 +167,8 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
    f.registerNodeType<MarkMissionAborted>("MarkMissionAborted");
    f.registerNodeType<ReportTaskResult>("ReportTaskResult");
 diff -ruN a/task_manager/include/task_manager/external_task.hpp b/task_manager/include/task_manager/external_task.hpp
---- a/task_manager/include/task_manager/external_task.hpp	2026-12-08 15:28:34.006162382 +0800
-+++ b/task_manager/include/task_manager/external_task.hpp	2026-12-08 15:28:34.008035489 +0800
+--- a/task_manager/include/task_manager/external_task.hpp	2026-12-09 20:55:49.760996430 +0800
++++ b/task_manager/include/task_manager/external_task.hpp	2026-12-09 20:55:49.764682092 +0800
 @@ -17,6 +17,9 @@
  // `tasks` is what to do there (config/external_tasks.yaml, by task kind); empty = one photo. report_result always closes the point.
  // `from_steps`: the list came in the task (Task.spec). Its first step being a go_to with a location names where to stand:
@@ -130,8 +191,8 @@ diff -ruN a/task_manager/include/task_manager/external_task.hpp b/task_manager/i
      w.yaw = tasks[0].get("yaw").empty() ? std::atan2(ty - w.y, tx - w.x) : (*stand)[2];
    }
 diff -ruN a/task_manager/include/task_manager/step_format.hpp b/task_manager/include/task_manager/step_format.hpp
---- a/task_manager/include/task_manager/step_format.hpp	2026-12-08 15:28:34.006181004 +0800
-+++ b/task_manager/include/task_manager/step_format.hpp	2026-12-08 15:28:34.008054291 +0800
+--- a/task_manager/include/task_manager/step_format.hpp	2026-12-09 20:55:49.761033172 +0800
++++ b/task_manager/include/task_manager/step_format.hpp	2026-12-09 20:55:49.764701026 +0800
 @@ -74,6 +74,9 @@
    const YAML::Node loc = s["location"] && !s["location"].IsNull() ? s["location"] : YAML::Node();
    auto get  = [&](const char* k) -> std::string { return p.IsMap() && p[k] && p[k].IsScalar() ? p[k].as<std::string>() : ""; };
@@ -208,8 +269,8 @@ diff -ruN a/task_manager/include/task_manager/step_format.hpp b/task_manager/inc
      if (p.IsMap() && p["size"]) { err = "patrol 的 size 是 square 用的，square 還沒做"; return false; }
      const YAML::Node pts = p.IsMap() && p["waypoints"] ? p["waypoints"] : YAML::Node();
 diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager_node.cpp
---- a/task_manager/src/task_manager_node.cpp	2026-12-08 15:28:34.006264737 +0800
-+++ b/task_manager/src/task_manager_node.cpp	2026-12-08 15:28:34.008248068 +0800
+--- a/task_manager/src/task_manager_node.cpp	2026-12-09 20:55:49.761202960 +0800
++++ b/task_manager/src/task_manager_node.cpp	2026-12-09 20:55:49.765123841 +0800
 @@ -13,6 +13,8 @@
  #include <sensor_msgs/msg/battery_state.hpp>
  #include <swarm_interfaces/msg/robot_state.hpp>
@@ -259,7 +320,7 @@ diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manag
      speak_pub_ = create_publisher<std_msgs::msg::String>("speak", 10);
      g_ctx.speak_pub = [this](const std::string& text) { std_msgs::msg::String m; m.data = text; speak_pub_->publish(m); };
      alert_pub_ = create_publisher<std_msgs::msg::String>("/operator_alerts", rclcpp::QoS(10).reliable());   // fleet-wide: one list for the person on duty
-@@ -370,7 +405,13 @@
+@@ -370,7 +405,20 @@
      }
      if (t.task_id == cur) {   // resend / transient_local replay; a newer revision of the task in hand is its target having moved
        // ponytail: only the position of a new revision is taken; its spec is not re-read (the bridge never changes the steps of a card)
@@ -268,13 +329,20 @@ diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manag
 +      if (last_task_.task_id == t.task_id && t.revision > last_task_.revision) {
 +        last_task_.revision = t.revision;
 +        std::vector<Task> fresh; std::string why;
-+        if (!t.spec.empty() && stepsToTasks(t.spec, step_tables_, fresh, why)) spec_in_hand_ = {t.task_id, fresh};
++        if (!t.spec.empty() && stepsToTasks(t.spec, step_tables_, fresh, why)) {
++          spec_in_hand_ = {t.task_id, fresh};
++          // px4_cbba_bt (2026-12-09): what each step looks at now (PtzInspect takes it when the step starts)
++          g_ctx.look_task = t.task_id;
++          g_ctx.look_by_step.clear();
++          for (const auto& f : fresh)
++            if (!f.get("target.x").empty()) g_ctx.look_by_step[f.step] = {f.get("target.x"), f.get("target.y"), f.get("target.z")};
++        }
 +        onTaskUpdate(t);
 +      }
        return;
      }
      if (g_ctx.emergency) {
-@@ -622,6 +663,11 @@
+@@ -622,6 +670,11 @@
    rclcpp::Subscription<SwarmTask>::SharedPtr task_update_sub_;
    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr task_kind_sub_;
    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr speak_pub_, alert_pub_, action_pub_, step_status_pub_;

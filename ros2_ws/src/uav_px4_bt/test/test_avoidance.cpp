@@ -1,6 +1,7 @@
 // 避碰（avoidance.hpp，2026-10-24）：路權、最近點預測，以及用簡化的動態（速度一階追隨命令、時間常數 0.3 s、
 // 位置廣播 10 Hz）模擬多台同高度飛行。參數用 uav_bt.yaml 的值（0.5 m/s），另外幾項用 itest --speed 3 的值。
 // 每個情境的要求：不低於 safe_radius（或 0.9 ×，有延遲時）、都到目標、交會時不停下來等（離目標 > 1 m 卻 < 0.1 m/s 不超過 1 s）
+#include <algorithm>
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -17,6 +18,9 @@ namespace
 {
 // 位置廣播帶打算的速度（版本 3，2026-11-29）；false = 舊版（只有當下的速度），對照用
 bool g_beacon_intent = true;
+// 進場限速（2026-12-09）：照 approachLimited 降速；起降點＝g_homes[i]（有給時，出發的情境），否則＝它的目標（回起降點的情境）
+bool g_approach_home = false;
+std::vector<Vec3> g_homes;
 
 CbfParams yamlParams()
 {
@@ -44,6 +48,25 @@ CbfParams fastParams()
   p.yield_exit = 2.6;
   return p;
 }
+
+// yard（2026-12-10，使用者的表）：3 m/s、停機位正三角形邊長 3.0 m。距離關係 接觸 0.77（x500 槳尖到槳尖）< safe 1.0 <
+// guard 1.3 < miss 2.1 < exit 2.6 < influence 5.0 m；yield_radius 2.2；進場限速（起降點 5 m 內 1 m/s）保留
+CbfParams yardParams()
+{
+  CbfParams p = fastParams();
+  p.safe_radius = 1.0;
+  p.guard_radius = 1.3;
+  p.miss_clearance = 2.1;
+  p.yield_exit = 2.6;
+  p.yield_radius = 2.2;
+  p.influence_radius = 5.0;
+  p.home_approach_radius = 5.0;
+  p.home_approach_speed = 1.0;
+  return p;
+}
+
+// yard 的停機位（site-config/yard/docks.csv 的 PAD_1～3，2026-12-10）
+const std::vector<Vec3> kYardPads = {{-41.5, -31.3, 8}, {-38.5, -31.3, 8}, {-40.0, -28.7, 8}};
 
 struct Agent
 {
@@ -115,7 +138,8 @@ Result simulate(std::vector<Agent> agents, const CbfParams & params, double dura
       }
       const AvoidSelf self{agents[i].p, agents[i].goal,
         {hover(agents[i]), static_cast<std::uint16_t>(i + 1)}, agents[i].v, vref[i], dt};
-      const AvoidOutput out = av[i].step(self, nb, params);
+      const AvoidOutput out = av[i].step(self, nb,
+        g_approach_home ? approachLimited(params, agents[i].p, i < g_homes.size() ? g_homes[i] : agents[i].goal) : params);
       vref[i] = out.velocity;
       intent[i] = out.intent;
       r.events[i].insert(r.events[i].end(), out.events.begin(), out.events.end());
@@ -191,6 +215,27 @@ std::string dump(const Result & r)
     m += "  " + line + "\n";
   }
   return m;
+}
+
+// 解除時的距離：只有角色重新決定（同一週期 RELEASE 接 START）或離開 yield_exit 才可以解除（2026-12-10）。
+// 回傳違反的那一筆說明；沒有違反回傳空字串
+std::string earlyRelease(const Result & r, const CbfParams & p)
+{
+  for (std::size_t i = 0; i < r.events.size(); ++i) {
+    const std::vector<AvoidEvent> & ev = r.events[i];
+    for (std::size_t k = 0; k < ev.size(); ++k) {
+      if (ev[k].kind != AvoidEvent::Kind::RELEASE || ev[k].distance < 0.0 || ev[k].distance > p.yield_exit - 1e-6) {
+        continue;
+      }
+      const bool reassigned = k + 1 < ev.size() && ev[k + 1].kind == AvoidEvent::Kind::START &&
+        ev[k + 1].neighbor == ev[k].neighbor;
+      if (!reassigned) {
+        return "uav" + std::to_string(i + 1) + " 和 uav" + std::to_string(ev[k].neighbor) + " 在 " +
+               std::to_string(ev[k].distance) + " m 就解除";
+      }
+    }
+  }
+  return "";
 }
 
 const AvoidEvent * firstStart(const std::vector<AvoidEvent> & ev)
@@ -394,6 +439,97 @@ TEST(Avoidance, FastHomingSwapNextToNeighborsHome)
   // 同一條線上互換：讓的那台一定要側移讓對方過去，出去再回來
   EXPECT_LT(r.path[1], 11.0 + 2.0 * p.miss_clearance);
   EXPECT_LT(r.path[2], 6.5 + 2.0 * p.miss_clearance);
+}
+
+TEST(Avoidance, DensePadTriangleHomingWithApproachLimit)
+{
+  // 2026-12-10（使用者：停機位改成正三角形、邊長 3.0 m，避碰參數照表）：3 m/s 回程，都回到自己的停機位、
+  // 不低於 0.9 × safe_radius、沒有緊急退讓（2026-12-09 的一直線 1.5 m 版本拿掉）
+  const CbfParams p = yardParams();
+  g_approach_home = true;
+  // uav1 從北邊回來（要經過 uav3 的停機位）、uav2 從東邊、uav3 已經停好
+  const Result r = simulate({{{-41.7, -12.0, 8}, {}, kYardPads[0], false},
+      {{-24.0, -31.8, 8}, {}, kYardPads[1], false},
+      {kYardPads[2], {}, kYardPads[2], false}}, p, 80.0);
+  g_approach_home = false;
+  EXPECT_TRUE(r.all_reached) << dump(r);
+  EXPECT_GE(r.min_distance, 0.9 * p.safe_radius) << dump(r);
+  EXPECT_FALSE(r.emergency) << "uav" << r.first_emergency.first << " " << r.first_emergency.second << " s\n" << dump(r);
+}
+
+TEST(Avoidance, DensePadTriangleSimultaneousDeparture)
+{
+  // 2026-12-10：20261210_114513_demo 的起飛（三台同時出發，第一個巡邏點 G1、G2、G3）照新的停機位重跑。原本一直線
+  // 間隔 1.5 m：最南的 uav1 往東北偏北、切過往東的 uav2，uav2（讓的那台）只在「保持速度、改方向」裡找，選了往北、
+  // 跑在 uav1 前面被追 7 s，最後 0.47 m（x500 會撞）。要：都到、不低於 0.9 × safe_radius、沒有緊急退讓
+  const CbfParams p = yardParams();
+  g_approach_home = true;
+  g_homes = kYardPads;
+  const Result r = simulate({{kYardPads[0], {}, {-25.0, -7.5, 8}, true},    // uav1 → G1
+      {kYardPads[1], {}, {5.0, -22.0, 8}, true},                             // uav2 → G2
+      {kYardPads[2], {}, {-5.0, 25.0, 8}, true}}, p, 60.0);                  // uav3 → G3
+  g_approach_home = false;
+  g_homes.clear();
+  EXPECT_TRUE(r.all_reached) << dump(r);
+  EXPECT_GE(r.min_distance, 0.9 * p.safe_radius) << dump(r);
+  EXPECT_FALSE(r.emergency) << "uav" << r.first_emergency.first << " " << r.first_emergency.second << " s\n" << dump(r);
+  EXPECT_EQ(earlyRelease(r, p), "") << dump(r);
+}
+
+TEST(Avoidance, DensePadTriangleDepartureAllPairings)
+{
+  // 同上，三台的目的地換成 6 種排列（誰往哪個方向都試）：交叉的出發不只一種，結果不能靠剛好的排列
+  const CbfParams p = yardParams();
+  const std::vector<Vec3> goals = {{-25.0, -7.5, 8}, {5.0, -22.0, 8}, {-5.0, 25.0, 8}};
+  std::vector<int> order = {0, 1, 2};
+  do {
+    g_approach_home = true;
+    g_homes = kYardPads;
+    const Result r = simulate({{kYardPads[0], {}, goals[order[0]], true}, {kYardPads[1], {}, goals[order[1]], true},
+        {kYardPads[2], {}, goals[order[2]], true}}, p, 60.0);
+    g_approach_home = false;
+    g_homes.clear();
+    const std::string tag = "order " + std::to_string(order[0]) + std::to_string(order[1]) + std::to_string(order[2]);
+    EXPECT_TRUE(r.all_reached) << tag << "\n" << dump(r);
+    EXPECT_GE(r.min_distance, 0.9 * p.safe_radius) << tag << "\n" << dump(r);
+    EXPECT_FALSE(r.emergency) << tag << " uav" << r.first_emergency.first << " " << r.first_emergency.second << " s";
+    EXPECT_EQ(earlyRelease(r, p), "") << tag;
+  } while (std::next_permutation(order.begin(), order.end()));
+}
+
+TEST(Avoidance, ParallelDepartureKeepsYieldingUntilClear)
+{
+  // 2026-12-10（20261210_134433_demo）：uav1 從 PAD_1 往 G1（55°）、uav3 從 PAD_3 往 G3（57°），航線幾乎平行、uav1 的經過 PAD_3 旁。
+  // 並排 2.1～2.2 m 時讓路關係不能因為距離稍微變大就解除（要離開 yield_exit；20261210_175746_demo 在 2.15 m 解除、最近 0.82 m）：
+  // 沒有緊急退讓、不低於 safe_radius
+  const CbfParams p = yardParams();
+  g_approach_home = true;
+  g_homes = {kYardPads[0], kYardPads[2]};
+  const Result r = simulate({{kYardPads[0], {}, {-25.0, -7.5, 8}, true}, {kYardPads[2], {}, {-5.0, 25.0, 8}, true}}, p, 60.0);
+  g_approach_home = false;
+  g_homes.clear();
+  EXPECT_TRUE(r.all_reached) << dump(r);
+  EXPECT_GE(r.min_distance, p.safe_radius) << dump(r);
+  EXPECT_FALSE(r.emergency) << "uav" << r.first_emergency.first << " " << r.first_emergency.second << " s\n" << dump(r);
+  EXPECT_EQ(earlyRelease(r, p), "") << dump(r);
+}
+
+TEST(Avoidance, VoPicksClosestSafeVelocityIncludingSlower)
+{
+  // 2026-12-10（使用者：VO 的候選速度同時包含方向與大小，v = s (cos θ, sin θ)、0 ≤ s ≤ v_max，取離名目速度最近的安全候選）：
+  // 自己（機號 2，讓的那台）往東 3 m/s；機號 1 在東南方 (6, −6) 往北 3 m/s，2 s 後在 (6, 0) 交會。
+  // 只在「保持 3 m/s、改方向」裡找時要往右轉約 30°（‖v − u_nom‖ ≈ 1.55）；放慢到約 2.25 m/s、轉約 18° 更接近（≈ 1.1）。
+  // 要選放慢、少轉的那個（打算的速度＝VO 的結果，CBF 之前）
+  const CbfParams p = yardParams();
+  CollisionAvoider av;
+  const Neighbor n{1, {6.0, -6.0, 8}, {0.0, 3.0, 0}, 0.0, true, false, {0.0, 3.0, 0}, true};
+  const AvoidSelf self{{0, 0, 8}, {60.0, 0.0, 8}, {false, 2}, {3.0, 0.0, 0}, {3.0, 0.0, 0}, 0.05};
+  const AvoidOutput out = av.step(self, {n}, p);
+  const double speed = std::hypot(out.intent.x, out.intent.y);
+  const double turn = std::atan2(out.intent.y, out.intent.x) * 180.0 / 3.14159265358979323846;
+  EXPECT_LT(speed, 2.85) << "沒有放慢：speed " << speed << " turn " << turn;
+  EXPECT_GT(speed, 1.0) << "放慢太多：speed " << speed;
+  EXPECT_LT(std::abs(turn), 25.0) << "轉太多：turn " << turn << " speed " << speed;
 }
 
 TEST(Avoidance, HomingPassesNeighborParkedAtHome)

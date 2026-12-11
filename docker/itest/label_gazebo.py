@@ -296,7 +296,7 @@ def main():
 
     # 放大視角（--crop，2026-12-08；使用者：不加鏡頭，跑完單純把那一塊放大）：從原影片裁出 (x, y) 為中心、寬 width m 的一塊
     # （長寬比同原影片），放大成原影片的尺寸；標籤照放大後的比例畫（字的大小不變）
-    vf, ox, oy, k = [], 0.0, 0.0, 1.0
+    vf, ox, oy, zk = [], 0.0, 0.0, 1.0     # zk：放大倍率（不能叫 k：下面的迴圈用 k 數格，2026-12-09 撞名讓標籤都畫到畫面外）
     if args.crop:
         zx, zy, zw = (float(v) for v in args.crop.split())
         cw = max(16, min(W, int(round(zw * focal / ch))) // 2 * 2)
@@ -304,17 +304,18 @@ def main():
         u, v = src_px(zx, zy)
         ox = min(max(0, int(round(u - cw / 2))), W - cw)
         oy = min(max(0, int(round(v - chh / 2))), H - chh)
-        k = W / cw
+        zk = W / cw
         vf = ["-vf", f"crop={cw}:{chh}:{ox}:{oy},scale={W}:{H}:flags=lanczos"]
-    ppm = focal / ch * k      # 地面上 1 m 幾個像素（畫偵測範圍、監視器範圍的圓）
+    ppm = focal / ch * zk     # 地面上 1 m 幾個像素（畫偵測範圍、監視器範圍的圓）
 
     def px(x, y, z=0.0):
         u, v = src_px(x, y, z)
-        return (u - ox) * k, (v - oy) * k
+        return (u - ox) * zk, (v - oy) * zk
 
     uavs, dogs, dog_name, clock, tasks, doing, subs = build(plan, events, args.out_dir)
     wall, _, how = wall_clock(plan, clock, duration, args.t0, args.t1)
     f_tag, f_small, f_hud, f_sub = font(13), font(11), font(18), font(17)
+    f_uav = font(9)   # 無人機的名字（2026-12-10 使用者：起降板上三台只隔 1.5 m，標籤疊在一起 → 縮小）
     tracks = {f"uav{v}": tr for v, tr in uavs.items()}
     tracks.update({dog_name[d]: tr for d, tr in dogs.items()})
 
@@ -327,6 +328,11 @@ def main():
         except (OSError, KeyError, ValueError):
             det = {}
     det_r, det_dwell = float(det.get("radius", 0.0)), float(det.get("dwell", 1.0))
+    try:   # 狗的前方相機（fake_nav_body.py --persons）：只在偵測時畫成扇形（2026-12-09）
+        pipe = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8")).get("pipeline") or {}
+    except (OSError, ValueError):
+        pipe = {}
+    dog_cam_range, dog_cam_fov = float(pipe.get("dog_person_range", 10.0)), float(pipe.get("dog_person_fov_deg", 86.0))
     fire_tasks = [x for x in tasks if x["kind"] == "F"]
     dog_seen = {}                    # dogN → [(回報時刻, 火的編號)]
     for e in events:
@@ -366,33 +372,59 @@ def main():
             else:
                 draw_tag(d, (u, v + r + 2), task["label"], color, f_tag, anchor="mt")
 
-        # 固定監視器的範圍（2026-12-08，使用者：監視器任務轉換看不出來）：淡灰虛線圓＋名字
+        # 入侵者、路人現在的位置（照 itest 記的位置，每 1 s 一筆，內插）：視線、紅色圓環都用它
+        people = []
+        for q in plan.get("intruders") or []:
+            log = q.get("log") or []
+            if not log or not (log[0][0] <= t <= log[-1][0] + 1.0):
+                continue
+            j_ = max(i_ for i_, row in enumerate(log) if row[0] <= t)
+            if j_ + 1 < len(log):
+                (ta, xa, ya), (tb, xb, yb) = log[j_], log[j_ + 1]
+                k_ = (t - ta) / (tb - ta) if tb > ta else 0.0
+                people.append((q, xa + (xb - xa) * k_, ya + (yb - ya) * k_))
+            else:
+                people.append((q, log[j_][1], log[j_][2]))
+
+        def aim(x, y, within=5.0):
+            """要看的點附近（within m）有人 → 那個人現在的位置（人在走，視線跟著人）；否則原本的點"""
+            best = min(((math.hypot(px_ - x, py_ - y), px_, py_) for _, px_, py_ in people), default=None)
+            return (best[1], best[2]) if best and best[0] <= within else (x, y)
+
+        # 2026-12-09（使用者）：拿掉常駐的大虛線圓；固定監視器用淡藍色扇形視野（一直開著）；狗只在偵測時畫半透明橘色視野；
+        # 沒在偵測的感測器不畫範圍
         for c in plan.get("fixed_cameras") or []:
             u, v = px(c["x"], c["y"])
             rr = float(c.get("radius", 15.0)) * ppm
+            yaw, fov = float(c.get("yaw_deg", 0.0)), float(c.get("fov_deg", 360.0))
             box = [u - rr, v - rr, u + rr, v + rr]
-            for a in range(0, 360, 12):
-                d.arc(box, a, a + 6, fill="#30303090", width=2)
-            draw_tag(d, (u, v), f"監視器 {c['id']}", "#303030c0", f_small)
-
-        # 狗的偵測範圍（在載具底下）
-        if det_r > 0:
-            for who, tr in tracks.items():
-                if not who.startswith("dog"):
-                    continue
-                p = tr.at(t)
-                if p is None:
-                    continue
+            if fov >= 359.0:
+                d.ellipse(box, fill="#7ec8ff38", outline="#5aa9e6a0", width=2)
+            else:   # 影像的角度從 +x 順時針；ENU 的 yaw 逆時針 → 取負
+                d.pieslice(box, -yaw - fov / 2, -yaw + fov / 2, fill="#7ec8ff38", outline="#5aa9e6a0", width=2)
+            draw_tag(d, (u, v), f"監視器 {c['id']}", "#3c7fb8d8", f_small)
+        seeing = {}     # 正在偵測的 agent → 看到的點（最近 1 s 內的偵測）
+        for q in plan.get("sightings") or []:
+            if t - 1.0 <= q["t"] <= t and q["who"] in tracks:
+                seeing[q["who"]] = (q["x"], q["y"])
+        for who, (sx, sy) in seeing.items():
+            if not who.startswith("dog"):
+                continue
+            p = tracks[who].at(t)
+            if p is None:
+                continue
+            u, v = px(*p[:2])
+            ax, ay = aim(sx, sy)
+            yaw = math.degrees(math.atan2(ay - p[1], ax - p[0]))
+            rr = dog_cam_range * ppm
+            d.pieslice([u - rr, v - rr, u + rr, v + rr], -yaw - dog_cam_fov / 2, -yaw + dog_cam_fov / 2,
+                       fill="#ff8c0040", outline="#ff8c00a0", width=2)
+        for who, hits in dog_seen.items():       # 狗的模擬偵測看到火（舊的 dog_detect）：只標字
+            hit = next((f for tr_, f in hits if tr_ - det_dwell - 1.0 <= t <= tr_ + 4.0), None)
+            p = tracks[who].at(t) if who in tracks else None
+            if hit and p is not None:
                 u, v = px(*p[:2])
-                rr = det_r * ppm
-                hit = next((f for tr_, f in dog_seen.get(who, []) if tr_ - det_dwell - 1.0 <= t <= tr_ + 4.0), None)
-                box = [u - rr, v - rr, u + rr, v + rr]
-                if hit:
-                    d.ellipse(box, outline=TASK_COLORS["F"] + "f0", width=4)
-                    draw_tag(d, (u, v - rr - 4), f"{who} 看到 {hit}", TASK_COLORS["F"], f_tag)
-                else:
-                    for a in range(0, 360, 16):           # 虛線：每 16° 畫 8°
-                        d.arc(box, a, a + 8, fill="#7a3e12a0", width=2)
+                draw_tag(d, (u, v - 26), f"{who} 看到 {hit}", TASK_COLORS["F"], f_tag)
 
         # 載具
         for who, tr in tracks.items():
@@ -400,30 +432,42 @@ def main():
             if p is None:
                 continue
             u, v = px(*p)
-            r = 11 if who.startswith("uav") else 9
-            d.ellipse([u - r, v - r, u + r, v + r], outline=PAPER, width=4)
-            d.ellipse([u - r, v - r, u + r, v + r], outline=INK, width=2)
+            uav = who.startswith("uav")
+            r = 6 if uav else 9      # 無人機 11 → 6（2026-12-10，同上）
+            d.ellipse([u - r, v - r, u + r, v + r], outline=PAPER, width=3 if uav else 4)
+            d.ellipse([u - r, v - r, u + r, v + r], outline=INK, width=1 if uav else 2)
             # 缺席的無人機（uav_absent，2026-12-08）：停在起降板，標「缺席」
-            absent = who.startswith("uav") and who[3:].isdigit() and int(who[3:]) in (plan.get("uav_absent") or [])
-            draw_tag(d, (u, v - r - 2), who + ("（缺席）" if absent else ""), PAPER, f_small, fg=INK, border=INK)
+            absent = uav and who[3:].isdigit() and int(who[3:]) in (plan.get("uav_absent") or [])
+            draw_tag(d, (u, v - r - 1), who + ("（缺席）" if absent else ""), PAPER, f_uav if uav else f_small, fg=INK, border=INK)
 
-        # 入侵者（2026-11-30）：照 itest 記的位置（每 1 s 一筆）內插，標在 Gazebo 的紅色方塊上方
-        for q in plan.get("intruders") or []:
-            log = q.get("log") or []
-            if not log or not (log[0][0] <= t <= log[-1][0] + 1.0):
+        # 橘色視線（2026-12-09）：CBBA 任務的 inspect 期間（標「拍照中」），或正在偵測時（無人機的下視相機、狗的前方相機），
+        # 從 agent 畫到看的人現在的位置（人在走，視線跟著人；附近沒有人就是要看的點）
+        lines = {}
+        for q in plan.get("inspections") or []:
+            if q["t0"] <= t <= q["t1"] and q["who"] in tracks:
+                lines[q["who"]] = (aim(q["x"], q["y"]), True)
+        for who, (sx, sy) in seeing.items():
+            if who not in lines:
+                lines[who] = (aim(sx, sy), False)
+        for who, ((tx, ty), shooting) in lines.items():
+            p = tracks[who].at(t)
+            if p is None:
                 continue
-            j = max(i for i, row in enumerate(log) if row[0] <= t)
-            if j + 1 < len(log):
-                (ta, xa, ya), (tb, xb, yb) = log[j], log[j + 1]
-                k_ = (t - ta) / (tb - ta) if tb > ta else 0.0
-                x_, y_ = xa + (xb - xa) * k_, ya + (yb - ya) * k_
-            else:
-                x_, y_ = log[j][1], log[j][2]
+            (u0, v0), (u1, v1) = px(*p), px(tx, ty)
+            d.line([u0, v0, u1, v1], fill="#ff8c00", width=3)
+            if shooting:
+                draw_tag(d, (u0, v0 + 14), "拍照中", "#ff8c00", f_small, fg=PAPER, anchor="mt")
+
+        # 入侵者：紅色圓環強調（2026-12-09）；路人：灰藍色細圓環
+        for q, x_, y_ in people:
             u, v = px(x_, y_, 1.7)
-            kind = "W" if q.get("bystander") else "I"
-            d.rectangle([u - 7, v - 7, u + 7, v + 7], outline=PAPER, width=3)
-            d.rectangle([u - 7, v - 7, u + 7, v + 7], outline=TASK_COLORS[kind], width=2)
-            draw_tag(d, (u, v - 9), f"{'路人' if kind == 'W' else '入侵者'} {q['name']}", TASK_COLORS[kind], f_small, fg=PAPER)
+            if q.get("bystander"):
+                d.ellipse([u - 9, v - 9, u + 9, v + 9], outline=TASK_COLORS["W"], width=2)
+                draw_tag(d, (u, v - 11), f"路人 {q['name']}", TASK_COLORS["W"], f_small, fg=PAPER)
+            else:
+                d.ellipse([u - 15, v - 15, u + 15, v + 15], outline=PAPER, width=6)
+                d.ellipse([u - 15, v - 15, u + 15, v + 15], outline="#e01b1b", width=4)
+                draw_tag(d, (u, v - 17), f"入侵者 {q['name']}", "#e01b1b", f_small, fg=PAPER)
 
         # 左上：影片時間（影片照模擬時間錄，播放的快慢和這個時間一致）；右上：圖例
         sec = k / fps
@@ -431,7 +475,7 @@ def main():
         # 圖例（2026-11-30 照新的任務形式）：無人機巡邏點、狗巡邏點、巡檢需求、人工指派、火警、入侵者、禁狗區
         legend = [("無人機巡邏點", TASK_COLORS["G"]), ("狗巡邏點", TASK_COLORS["P"]), ("巡檢需求", TASK_COLORS["T"]),
                   ("人工指派", TASK_COLORS["M"]), ("火警", TASK_COLORS["F"]), ("入侵者", TASK_COLORS["I"]),
-                  ("禁狗區", ZONE_COLOR), ("禁飛區", NOFLY_COLOR)]
+                  ("禁狗區", ZONE_COLOR), ("禁飛區", NOFLY_COLOR), ("監視器視野", "#5aa9e6"), ("偵測中視野", "#ff8c00")]
         lx, ly = W - 140, 8
         d.rounded_rectangle([lx - 8, ly - 4, W - 6, ly + 22 * len(legend) + 2], radius=4, fill=PAPER + "d8")
         for j, (text, c) in enumerate(legend):

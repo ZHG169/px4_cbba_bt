@@ -18,8 +18,10 @@ L=${OUT:-/tmp/cbba_zone}; rm -rf "$L" "$CBBA_LOCK_DIR"; mkdir -p "$L/state" "$CB
 CFG=$(ros2 pkg prefix swarm_cbba)/share/swarm_cbba/config
 REG=$REPO/registry
 SITE=$REPO/site-config/yard
-SITE2=$L/site_v3   # 狗用：版本 3（內容一樣）
-cp -r $SITE $SITE2 && sed -i 's/"version": 2,/"version": 3,/' $SITE2/zones.geojson
+V=$(python3 -c "import json; print(json.load(open('$SITE/zones.geojson'))['version'])")   # 現在的版本（2026-12-10 起 3）
+V2=$((V + 1))
+SITE2=$L/site_next   # 狗用：版本 V + 1（內容一樣）
+cp -r $SITE $SITE2 && sed -i "s/\"version\": $V,/\"version\": $V2,/" $SITE2/zones.geojson
 COMMON=(-p udp_port:=14684 -p state_dir:=$L/state -p registry_dir:=$REG)
 PASS=0; FAIL=0
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
@@ -51,9 +53,9 @@ inject() {
 field() { grep -o "$2=[^,)]*" $L/inject_$1.log | head -1 | cut -d= -f2; }
 
 # ---------- Z1 ----------
-has $L/gcs.log "區域註冊表 $SITE：版本 2、12 個區域、2 個政策" && ok "Z1 閘道載入區域註冊表（版本 2、12 區、2 政策）" ||
+has $L/gcs.log "區域註冊表 $SITE：版本 $V、12 個區域、2 個政策" && ok "Z1 閘道載入區域註冊表（版本 $V、12 區、2 政策）" ||
   bad "Z1 閘道（看 $L/gcs.log）"
-has $L/dog.log "版本 3、12 個區域、2 個政策；樓層 1" && ok "Z1 狗載入（版本 3）、fleet.yaml 的樓層 1" || bad "Z1 狗（看 $L/dog.log）"
+has $L/dog.log "版本 $V2、12 個區域、2 個政策；樓層 1" && ok "Z1 狗載入（版本 $V2）、fleet.yaml 的樓層 1" || bad "Z1 狗（看 $L/dog.log）"
 
 # ---------- Z2、Z3 ----------
 inject z2 -5.0 0.0 ""
@@ -66,13 +68,13 @@ inject z3 20.0 20.0 ", zone_policy_id: 9"
 # ---------- Z4 ----------
 inject z4 20.0 22.0 ""
 TID=$(field z4 task_id)
-if [ "$(field z4 accepted)" = "True" ] && wait_has "區域註冊表版本 2（建立者）≠ 本機 3" $L/dog.log 5; then
+if [ "$(field z4 accepted)" = "True" ] && wait_has "區域註冊表版本 $V（建立者）≠ 本機 $V2" $L/dog.log 5; then
   ok "Z4 版本不同：狗告警（log）"
 else
   bad "Z4 告警（看 $L/dog.log、$L/inject_z4.log）"
 fi
 sleep 1
-grep -q "區域註冊表版本 2" $L/zone_warning.txt && ok "Z4 zone_warning 話題" || bad "Z4 zone_warning（看 $L/zone_warning.txt）"
+grep -q "區域註冊表版本 $V" $L/zone_warning.txt && ok "Z4 zone_warning 話題" || bad "Z4 zone_warning（看 $L/zone_warning.txt）"
 wait_re "指派給 BT：[0-9A-F]{4}\\." $L/dog.log 5 &&   # 啟動時那行「指派給 BT：無」不算
   ok "Z4 照常出價：狗拿到任務" || bad "Z4 狗沒拿到任務（看 $L/dog.log）"
 

@@ -43,12 +43,17 @@ public:
   const std::vector<NoFlyBox> & zones() const {return zones_;}
   double clearance() const {return clearance_;}
 
-  // 目標在禁飛區裡（外加 clearance / 2）→ 移到禁飛區外最近的點（離邊線 clearance）；否則原樣。z 不變
+  // 目標在禁飛區裡或離邊線不到 clearance → 移到禁飛區外最近的點（離邊線 clearance）；否則原樣。z 不變
   Vec3 clamp(const Vec3 & goal, std::string * zone = nullptr) const;
   // 從 from 飛往 goal（已經 clamp 過）：這個週期要飛去的點
   NoFlyRoute route(const Vec3 & from, const Vec3 & goal) const;
   // (x, y) 在哪個禁飛區裡（不外加）；沒有 → 空字串
   std::string zoneAt(double x, double y) const;
+  // 避碰算完的速度（2026-12-09）：照這個速度 horizon 秒後會進禁飛區（外加 margin）→ 拿掉朝那一面的分量（沿著邊線的保留，
+  // 照樣讓得開別台）。避碰（VO、CBF）不知道禁飛區，兩台在禁飛區角落交會時讓路的那台被推進去（itest 20261209_124543）。
+  // 自己已經在禁飛區裡時不改（要能飛出去）。zone 回傳被擋的區域
+  Vec3 limitVelocity(const Vec3 & pos, const Vec3 & vel, double horizon = 1.0, double margin = 0.3,
+    std::string * zone = nullptr) const;
 
 private:
   std::vector<NoFlyBox> zones_;

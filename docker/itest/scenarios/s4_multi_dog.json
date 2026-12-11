@@ -1,0 +1,14 @@
+{
+  "_說明": "s4（2026-12-10）：一處同時三件事、三隻狗各有專長。python3 docker/itest/itest.py demo --world yard --scenario s4_multi_dog --seed 7 --dog nav2。fleet_caps 給這一輪的機隊加能力（正式的 registry/fleet.yaml 不動）：dog1（50）熱像 thermal_camera、dog2（51）變焦 zoom、dog3（52）氣體 gas_sensor。變壓器 TB2 (−20, 0) 附近接連三個感測告警（fixed_camera.py 送偵測，走正常的事件流程）：H1 熱像攝影機看到 TB2 過熱 → thermal_anomaly → thermal_check（要 thermal_camera，站在 TB2 的觀察姿態 (−20, 7.5)）；G1 SCADA 的 TB2 儀表異常 → gauge_anomaly → gauge_read（要 zoom，同一個觀察姿態 → 規劃器把站位挪開 ≥ 2 m）；GS1 TB2 旁的固定式氣體偵測器 → gas_leak → gas_check（要 gas_sensor，偵測器旁 2 m 外）。每件事只有一隻狗有能力 → CBBA 一定分給三隻不同的狗（不是靠時機），三隻在 TB2 北側幾公尺內同時作業：看站位挪開（S1）、狗之間避讓（Z2）、不壓進設備（Z3）、每件事由有能力的那隻做完（C1）。三件同一區（Z_HV_B）剛好是告警風暴的上限 3，不會合併成區域巡查。沒有 m3_close_tasks 的問題：那裡三個需求是同一種任務，CBBA 照順路全給同一隻狗",
+  "fleet_caps": {"50": ["thermal_camera"], "51": ["zoom"], "52": ["gas_sensor"]},
+  "alarms": [
+    {"name": "H1", "alarm": "thermal", "asset": "TB2", "at": 20},
+    {"name": "G1", "alarm": "gauge", "x": -19.0, "y": 0.5, "at": 25},
+    {"name": "GS1", "alarm": "gas", "x": -17.5, "y": 4.5, "at": 30}
+  ],
+  "expect_assign": {"H1": 50, "G1": 51, "GS1": 52},
+  "expect_spacing": true,
+  "timeout": 600,
+  "zoom": {"x": -20.0, "y": 5.0, "width": 40},
+  "_zoom說明": "跑完從 gazebo.mp4 裁出 TB2 北側這一塊放大（gazebo_zoom_labeled.mp4）"
+}

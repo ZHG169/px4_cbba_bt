@@ -767,6 +767,10 @@ private:
     inc.radius_m = rec->radius_m;
     inc.zone = rec->zone;
     inc.track_id = rec->track_id ? "trk_" + std::to_string(rec->track_id) : std::string();
+    // locate: asset（熱異常、儀表異常，2026-12-10）：偵測位置最近的設備（10 m 內）；找不到時範本的 {asset: …} 展開會失敗、交給值班
+    if (const auto * et = registry_.eventType(rec->event_type); et != nullptr && et->locate == "asset") {
+      inc.asset = swarm_events::nearestAsset(site_, rec->x, rec->y);
+    }
     swarm_events::ExpandOptions opt;
     opt.zone_clearance_m = zone_clearance_m_;
     opt.rule = a.rule;

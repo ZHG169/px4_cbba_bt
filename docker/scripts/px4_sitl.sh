@@ -15,7 +15,7 @@
 #                                         yard 的 (0, 0) 是變壓器，起降板在 (−40, −30)，沒設對會拒絕啟動
 #
 #  每台會：
-#    - 用 PX4 實例編號 -i N，出生點 = 出生原點 ＋ (0, (N − 1) × UAV_SPAWN_SPACING)
+#    - 用 PX4 實例編號 -i N，出生點 = 出生原點 ＋ (0, (N − 1) × UAV_SPAWN_SPACING)，或 UAV_SPAWN_OFFSETS 的第 N 個偏移
 #    - 把 uXRCE-DDS client 指向 uavN 容器的 Agent（domain 42）
 #    - topic 加上命名空間：/uavN/fmu/...
 #  多台時每台開一個 terminal（或用 tmux 分割），先開第 1 台再開第 2 台
@@ -63,8 +63,15 @@ fi
 AUTOSTART="${AIRFRAME%%_*}"
 
 # ---------- 出生點：出生原點起沿 y 方向排開（2026-10-24 加出生原點）----------
-POSE_X="$(awk -v x="${ORIGIN_X}" 'BEGIN { printf "%.2f", x }')"
-POSE_Y="$(awk -v y="${ORIGIN_Y}" -v n="${N}" -v s="${SPACING}" 'BEGIN { printf "%.2f", y + (n - 1) * s }')"
+# UAV_SPAWN_OFFSETS="dx,dy;dx,dy;…"（2026-12-09，yard 一塊 4 × 4 m 起降板上排三角形）：第 N 台相對出生原點的偏移；
+# 沒給或台數不夠時照舊沿 y 方向每 UAV_SPAWN_SPACING 一台（cbba_uav.sh、itest 的 ros_bridge 用同一套）
+DX=0; DY="$(awk -v n="${N}" -v s="${SPACING}" 'BEGIN { printf "%.3f", (n - 1) * s }')"
+if [ -n "${UAV_SPAWN_OFFSETS:-}" ]; then
+    IFS=';' read -ra OFFS <<< "${UAV_SPAWN_OFFSETS}"
+    if [ "${N}" -le "${#OFFS[@]}" ]; then IFS=, read -r DX DY <<< "${OFFS[$((N - 1))]}"; fi
+fi
+POSE_X="$(awk -v x="${ORIGIN_X}" -v d="${DX}" 'BEGIN { printf "%.2f", x + d }')"
+POSE_Y="$(awk -v y="${ORIGIN_Y}" -v d="${DY}" 'BEGIN { printf "%.2f", y + d }')"
 
 # ---------- Gazebo：第一個啟動的負責開，之後的加入 ----------
 GZ_ENV=()

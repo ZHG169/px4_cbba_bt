@@ -252,6 +252,39 @@ TEST_F(StepTest, RejectsAndEmergency)
   EXPECT_EQ(rej->failure_code, "E_LOW_BATTERY");
 }
 
+TEST_F(StepTest, LowBatteryFliesHomeAndLandsOnThePad)
+{
+  // 2026-12-09（itest m3_uav_fails：PX4 的 RTL 爬到 30 m、直線穿過禁飛區飛回去）：setOffboardReturn(true) → 步驟 E_LOW_BATTERY，
+  // 自己維持巡檢高度飛回第一次起飛的位置上空（不叫 PX4 RTL）→ 降落 → 停在地上；落地後還是 EMERGENCY、新的步驟拒絕
+  flight->setOffboardReturn(true);
+  airborne();
+  EXPECT_FALSE(exec->start(goTo(30.0, 0.0)).has_value());
+  run(4.0);
+  platform.v.battery = 10.0;
+  const auto o = runUntilOutcome(2.0);
+  ASSERT_TRUE(o.has_value());
+  EXPECT_EQ(o->failure_code, "E_LOW_BATTERY");
+  double max_z = 0.0;
+  for (double s = 0.0; s < 120.0 && !(platform.v.landed && platform.land_requests > 0); s += 0.05) {
+    step();
+    max_z = std::max(max_z, platform.v.position.z);
+  }
+  EXPECT_EQ(platform.rtl_requests, 0);
+  EXPECT_GE(platform.land_requests, 1);
+  EXPECT_TRUE(platform.v.landed);
+  EXPECT_NEAR(platform.v.position.x, 0.0, 0.6);   // 起降點（第一次起飛的位置）
+  EXPECT_NEAR(platform.v.position.y, 0.0, 0.6);
+  EXPECT_LT(max_z, 6.0);                          // 維持巡檢高度（5 m），不爬高
+  const int arms = platform.arm_requests;
+  run(5.0);
+  EXPECT_EQ(exec->platformState(), PlatformState::EMERGENCY);
+  EXPECT_EQ(exec->emergencyCode(), "E_LOW_BATTERY");
+  EXPECT_EQ(platform.arm_requests, arms);         // 落地後不再起飛
+  const auto rej = exec->start(goTo(1.0, 0.0));
+  ASSERT_TRUE(rej.has_value());
+  EXPECT_EQ(rej->failure_code, "E_LOW_BATTERY");
+}
+
 TEST_F(StepTest, TimeoutFails)
 {
   // goal 給了 timeout_s，太短飛不到 → TIMEOUT（E_TIMEOUT）

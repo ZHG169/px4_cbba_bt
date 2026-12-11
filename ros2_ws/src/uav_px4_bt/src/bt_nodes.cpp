@@ -67,11 +67,20 @@ double UavContext::moveTo(const Vec3 & goal, bool yield_to_busy)
   const bool stopped = std::hypot(target.x - v.position.x, target.y - v.position.y) < hover_radius;
   platform.setTaskHover(stopped);
   const double now = platform.timeNow();
+  // 進場限速（2026-12-09）：在自己的起降點附近慢慢飛（起飛離開、回來降落都是），經過停著的鄰機旁才剎得住
+  const CbfParams cbf = have_home ? approachLimited(config.cbf, v.position, home) : config.cbf;
   const AvoidOutput out = avoider_.step({v.position, aim, {stopped, platform.agentId()}, v.velocity,
-      motion_.referenceVelocity(now, v.velocity), motion_.sinceLast(now, 0.05)}, platform.neighbors(), config.cbf);
+      motion_.referenceVelocity(now, v.velocity), motion_.sinceLast(now, 0.05)}, platform.neighbors(), cbf);
   logAvoidEvents(out.events);
   platform.setIntentVelocity(out.intent);
-  const Setpoint sp = motion_.step(platform.timeNow(), v.position, v.velocity, out.velocity, aim,
+  // 避碰的結果不能把自己推進禁飛區（2026-12-09）：1 s 內會進去 → 拿掉朝禁飛區那一面的分量
+  std::string pushed;
+  const Vec3 cmd = nofly.empty() ? out.velocity : nofly.limitVelocity(v.position, out.velocity, 1.0, 0.3, &pushed);
+  if (!pushed.empty() && out.active_neighbors > 0 && nofly_push_log_ != pushed) {
+    platform.log("禁飛區：避碰讓路時不往 " + pushed + " 裡面推，只沿著邊線");
+  }
+  nofly_push_log_ = out.active_neighbors > 0 ? pushed : "";
+  const Setpoint sp = motion_.step(platform.timeNow(), v.position, v.velocity, cmd, aim,
       out.active_neighbors > 0);
   platform.setSetpoint(sp.position, sp.velocity);
   // 一次「接近」（最近鄰機 < 1.5 × safe_radius）結束時印這次的最近距離：懸停時鄰機在影響範圍內、

@@ -1,0 +1,412 @@
+# 伯宇 bt_ws 12/09（d3db09a wip）的 task_manager 給 px4_cbba_bt 用的修改（2026-12-10）。
+# 12/09 起他的樹每一步都送 ExecuteStep 給 adapter（adapter/dog_adapter.py 叫 Nav2、雲台）。11/20 版 patch 的第 1、2 項
+# （2-1b 參數名稱、go_to 有 location 又有 standoff_m 時站開）他已經做了，這份是協同用的四項（3～6）＋inspect 的模式（7）：
+#   3 BT 直接發 /<ns>/task_progress（走路中、到場 arrived、開始 started、拍完 has_observation）；新 revision 重讀 current_task.spec
+#   4 CBBA 任務的步驟有 gate（spec 的 wait_for／sync，cbba_node 經 /<ns>/teammates 給）時先等它開（WaitGate 節點，
+#     回報 task_progress BLOCKED／ARRIVED_WAITING）：入侵的 front／rear 到點後等無人機定位、兩隻都到才拍
+#   5 同一個 CBBA 任務的新 revision 只改了「看的目標」（front／rear 站在固定觀察點、入侵者走了）：還沒開始的 inspect
+#     照最新 revision 的 location 看
+#   6 Nav2 剛送出 4 s 內、沒有錯誤碼就失敗（負載高時 bt_navigator 等不到 controller_server 接單）：重送最多 2 次才算失敗
+#     （11/20 版在 BT 的 GoTo，12/09 起 Nav2 在 adapter，改在 dog_adapter.py 的 move()）
+#   7（2026-12-10）inspect 的 mode：BT 收 rgb、thermal、zoom 並傳給 adapter（原本只收 rgb）；dog_adapter.py 的參數 inspect_modes
+#     （預設 [rgb]）列這隻狗能做的模式，沒有的回 E_PRECONDITION。模擬只有一顆相機，模式不影響雲台的動作（itest s4：狗各有專長）
+#   測試：test/test_dog_adapter_retry.py（第 6 項；假的 NavigateToPose：立刻失敗沒錯誤碼 → 重送、有錯誤碼 → 不重送）
+# 介面：swarm_interfaces 2.19.0（ExecuteStep 有他加的 attachment／attachments）
+# 套法：dog_bt.sh prepare（預設從 docs/reference 的 12/09 快照複製到 dog_src/，DOG_PATCH 指到這個檔案）
+diff -ruN a/task_manager/adapter/dog_adapter.py b/task_manager/adapter/dog_adapter.py
+--- a/task_manager/adapter/dog_adapter.py	2026-12-10 11:42:38.444270113 +0800
++++ b/task_manager/adapter/dog_adapter.py	2026-12-10 14:24:00.930978501 +0800
+@@ -10,6 +10,7 @@
+ The emergency stop is task_manager's alone (it cancels the running step, we cancel Nav2): this adapter keeps no e-stop state of its own,
+ a second listener of that one-shot topic can miss the release and refuse every step after it. A step without a deadline gets timeout_s of its action (actions_file = registry/actions.yaml). A Nav2 goal accepted after its step
+ gave up is cancelled here (task_manager does not talk to Nav2). Not done: patrol area; speak volume.
++px4_cbba_bt (2026-12-10): a Nav2 failure with no error code within 4 s of the goal is sent again (twice at most), see move().
+ """
+ import math
+ import time
+@@ -43,6 +44,9 @@
+         self.ptz = self.client(PtzInspect, p('ptz_action', 'ptz_inspect'))
+         self.own_dock = dict(zip(('x', 'y', 'yaw'), p('dock', [0.0, 0.0, 0.0])))   # this dog's dock
+         self.ptz_timeout = p('ptz_timeout_s', 30.0)   # for the gimbal to turn and shoot, when the step has no deadline
++        # px4_cbba_bt (2026-12-10): inspect modes this dog can do (registry/actions.yaml: rgb; thermal needs thermal_camera, zoom
++        # needs zoom). The gimbal goal is the same for each (the sim has one camera); a real dog lists only what it carries
++        self.inspect_modes = list(p('inspect_modes', ['rgb']))
+         self.server_wait = p('server_wait_s', 5.0)    # Nav2 / the gimbal not there: wait this long (task_manager's nav_wait_ms)
+         self.ack_wait = p('ack_wait_s', 1.0)          # ... and this long for it to accept a goal (nav_ack_ms)
+         tpl = p('speak_templates_file', '')
+@@ -119,7 +123,18 @@
+             if not first and self._remaining > 0:
+                 first.append(self._remaining)
+ 
+-        r = self._call(s, self.nav, g, 'moving', 'NAV_NO_ACK', fb, lambda: 1 - self._remaining / first[0] if first else 0.0)
++        # px4_cbba_bt (2026-12-09, 12-10 moved here from the BT's GoTo): Nav2 failing within seconds of the goal with no error code is
++        # bt_navigator giving up on controller_server taking the path ("Timed out while waiting for action server to acknowledge goal
++        # request for follow_path", seen under load in the sim): sent again, twice at most, before it counts. Otherwise a CBBA task is
++        # handed back for 60 s and a role group can fall apart over it
++        for retry in range(3):
++            t0 = time.monotonic()
++            r = self._call(s, self.nav, g, 'moving', 'NAV_NO_ACK', fb, lambda: 1 - self._remaining / first[0] if first else 0.0)
++            quick = r.status == GoalStatus.STATUS_ABORTED and r.result.error_code == 0 and time.monotonic() - t0 < 4.0
++            if not quick or retry == 2:
++                break
++            self.get_logger().warning(f'Nav2 剛送出就失敗（沒有錯誤碼）→ 重送第 {retry + 1} 次  ({x:.2f}, {y:.2f})')
++            g.pose.header.stamp = self.get_clock().now().to_msg()
+         if r.status == GoalStatus.STATUS_SUCCEEDED:
+             return
+         if r.status == GoalStatus.STATUS_CANCELED:
+@@ -132,8 +147,8 @@
+     def do_inspect(self, s):
+         if not s.loc:
+             raise StepError('E_PRECONDITION', 'inspect 缺 location（要看哪裡）')
+-        if s.params.get('mode', 'rgb') != 'rgb':
+-            raise StepError('E_PRECONDITION', f"inspect 的 mode 只有 rgb：{s.params['mode']}")
++        if s.params.get('mode', 'rgb') not in self.inspect_modes:
++            raise StepError('E_PRECONDITION', f"inspect 的 mode {s.params['mode']} 這隻狗沒有（inspect_modes {self.inspect_modes}）")
+         n = s.params.get('snapshots', 1)
+         if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 255:
+             raise StepError('E_PRECONDITION', f'inspect 的 snapshots 要是 0..255 的整數：{n}')
+diff -ruN a/task_manager/bt/mission.xml b/task_manager/bt/mission.xml
+--- a/task_manager/bt/mission.xml	2026-12-10 11:42:38.444323684 +0800
++++ b/task_manager/bt/mission.xml	2026-12-10 11:43:19.289878822 +0800
+@@ -30,6 +30,8 @@
+       <LoopTask queue="{tasks}" value="{task}" if_empty="SUCCESS">
+         <Fallback name="RunOrHandleFailure">
+           <Sequence name="RunOneTaskSeq">
++            <!-- px4_cbba_bt (2026-12-08): a CBBA step with a gate (teammates) waits for it -->
++            <WaitGate task="{task}"/>
+             <SplitTask task="{task}" action="{task_action}"/>
+             <SubTree ID="RunOneTask" _autoremap="true"/>
+           </Sequence>
+diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/task_manager/bt_nodes.hpp
+--- a/task_manager/include/task_manager/bt_nodes.hpp	2026-12-10 11:42:38.444465452 +0800
++++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-12-10 14:24:00.930655854 +0800
+@@ -118,6 +118,19 @@
+   int step = 0;                                                // the step in hand: its position in the list it came from, 0 = not from a list
+   std::vector<std::string> step_findings;                      // photos of the step in hand, moved into its record
+   std::function<void(const std::string&)> step_status_pub;     // /<ns>/step_status (std_msgs/String, JSON): one message per step state change
++  // px4_cbba_bt (2026-11-26): /<ns>/task_progress (swarm_interfaces/TaskProgress) to cbba_node, which carries it to the gateway
++  // (TASK_PROGRESS over the mesh): the incident goes ON_SITE / EXECUTING / AWAITING_REVIEW by it, and a drone tracking for this
++  // dog hands over once it has an observation. Fed from stepStatus (CBBA tasks only).
++  // phase: TaskProgress::PHASE_* (2 EN_ROUTE, 3 ARRIVED, 4 EXECUTING); step_index from 0; milestone: one to add ("" = none)
++  std::function<void(TaskId task_id, std::uint8_t phase, int step_index, const std::string& milestone)> progress_pub;
++  // px4_cbba_bt (2026-12-08): the gate of a step (/<ns>/teammates from cbba_node, CB-4): 0 OPEN, 1 WAITING, 2 UNSATISFIABLE.
++  // sync = the step is a meeting point; waiting = what it still waits for (log). Not set = no gates (every step open)
++  std::function<int(TaskId task_id, int step_index, bool& sync, std::string& waiting)> gate_query;
++  // px4_cbba_bt (2026-12-09): the latest look target of each step (Task.step) of the CBBA task in hand, from its newest revision.
++  // A front / rear dog stands at a fixed point, so a revision does not move the point (no re-dispatch), but the person it is to look
++  // at has walked on: an inspect not started yet looks where the newest revision says
++  TaskId look_task = 0;
++  std::map<int, std::array<std::string, 3>> look_by_step;
+   struct OpenStep { bool on = false; std::string waypoint, action; int step = 0; } open_step;   // announced `running`, not closed yet
+   void record(Record r, bool announce = true);                 // fills step / failure_code / findings, stores it, announces done / failed
+   void stepStart(const std::string& wp, const std::string& action, int step_no);   // announces running
+@@ -185,6 +198,16 @@
+       + ",\"failure_code\":" + jstr(code) + ",\"detail\":" + jstr(detail) + ",\"findings\":[";
+   for (size_t i = 0; i < findings.size(); ++i) o += (i ? "," : "") + jstr(findings[i]);
+   g_ctx.step_status_pub(o + "]}");
++  // task_progress (px4_cbba_bt, 2026-11-26): the walk running = en route, the walk done = arrived, any other step running = executing;
++  // an inspect done = has an observation. done / failed of the task itself go by task_result; canceled: the release says why
++  if (!g_ctx.progress_pub || id == 0 || !hasPrefix(wp, "cbba_")) return;
++  const bool walk = name == "go_to" || name == "waypoint";
++  const int index = step > 0 ? step - 1 : 0;
++  const std::string st = status;
++  if (walk && st == "running") g_ctx.progress_pub(id, 2, index, "");
++  else if (walk && st == "done") g_ctx.progress_pub(id, 3, index, "arrived");
++  else if (!walk && name != "report_result" && st == "running") g_ctx.progress_pub(id, 4, index, "started");
++  else if (name == "inspect" && st == "done") g_ctx.progress_pub(id, 4, index, "has_observation");
+ }
+ inline void Ctx::record(Record r, bool announce) {
+   const bool walk = r.action == "goto" || r.action == "waypoint" || r.action == "report_result";
+@@ -405,9 +428,22 @@
+       return;
+     }
+     t_ = in.value();
++    // px4_cbba_bt (2026-12-09): a newer revision of this CBBA task moved what this step looks at
++    if (g_ctx.look_task != 0 && g_ctx.current_waypoint == "cbba_" + std::to_string(g_ctx.look_task)) {
++      const auto it = g_ctx.look_by_step.find(t_.step);
++      if (it != g_ctx.look_by_step.end()) {
++        Task moved = t_;
++        moved.params["target.x"] = it->second[0];
++        moved.params["target.y"] = it->second[1];
++        if (!it->second[2].empty()) moved.params["target.z"] = it->second[2];
++        if (fillPtzGoal(moved, g, err)) t_ = moved;
++        else fillPtzGoal(t_, g, err);
++      }
++    }
+     n_images_ = 0;
+     fillStep(goal_, "inspect", locJson(g.target.point.x, g.target.point.y, "z", g.target.point.z),
+-             "{\"snapshots\": " + std::to_string(g.snapshots) + "}");
++             "{\"snapshots\": " + std::to_string(g.snapshots) +
++             (t_.get("mode").empty() ? std::string() : ", \"mode\": " + jstr(t_.get("mode"))) + "}");   // px4_cbba_bt (2026-12-10)
+     if (!t_.get("timeout").empty()) goal_.deadline = node_->now() + rclcpp::Duration::from_seconds(g.timeout);   // the task's own `timeout`; none = the adapter's (timeout_s of inspect in registry/actions.yaml)
+     say("PtzInspect", "→ inspect  " + g_ctx.current_waypoint + " 盯 ("
+         + fmt(g.target.point.x) + ", " + fmt(g.target.point.y) + ", " + fmt(g.target.point.z)
+@@ -635,6 +671,45 @@
+   }
+ };
+ 
++// px4_cbba_bt (2026-12-08): a step of a CBBA task with a gate (the spec's wait_for / sync, worked out by cbba_node and sent in
++// /<ns>/teammates) waits here until it opens: e.g. the front / rear dogs of an intrusion stand at their points until the drone has
++// located the person (target_localized) and both have arrived (sync), and only then look. The task stays assigned; the wait goes
++// out as task_progress BLOCKED (5) or, at a meeting point, ARRIVED_WAITING (6). UNSATISFIABLE also waits: the gateway handles it
++// (cancels the role or the group). Steps without a gate, the tablet's tasks and the yaml's go straight through.
++class WaitGate : public BT::StatefulActionNode {
++public:
++  WaitGate(const std::string& n, const BT::NodeConfig& c) : StatefulActionNode(n, c) {}
++  static BT::PortsList providedPorts() { return { BT::InputPort<Task>("task") }; }
++  BT::NodeStatus onStart() override { shown_ = -1; return onRunning(); }
++  BT::NodeStatus onRunning() override {
++    auto in = getInput<Task>("task");
++    const std::string& wp = g_ctx.current_waypoint;
++    if (!in || !g_ctx.gate_query || !hasPrefix(wp, "cbba_") || in.value().step <= 0) return BT::NodeStatus::SUCCESS;
++    const TaskId id = externalTaskId(wp);
++    const int index = in.value().step - 1;               // steps count from 1 here, from 0 in the spec and the gates
++    bool sync = false;
++    std::string waiting;
++    const int g = g_ctx.gate_query(id, index, sync, waiting);
++    const std::string name = "第 " + std::to_string(index) + " 步 " + in.value().action;
++    if (g == 0) {
++      if (shown_ >= 0) say("WaitGate", "▶ " + name + " 可以開始了");
++      return BT::NodeStatus::SUCCESS;
++    }
++    const int phase = sync ? 6 : 5;
++    if (phase != shown_) {
++      shown_ = phase;
++      if (g_ctx.progress_pub) g_ctx.progress_pub(id, static_cast<std::uint8_t>(phase), index, "");
++      say("WaitGate", "⏸ " + name + (sync ? " 到會合點，等同伴" : " 等前置條件") + (waiting.empty() ? "" : "：" + waiting)
++          + (g == 2 ? "（不會滿足，等閘道處理）" : ""));
++    }
++    return BT::NodeStatus::RUNNING;
++  }
++  void onHalted() override {}
++
++private:
++  int shown_ = -1;
++};
++
+ class HandleTaskFailure : public BT::SyncActionNode {
+ public:
+   HandleTaskFailure(const std::string& n, const BT::NodeConfig& c) : SyncActionNode(n, c) {}
+@@ -1282,6 +1357,7 @@
+   f.registerNodeType<HandleWaypointFailure>("HandleWaypointFailure");
+   f.registerNodeType<LoadTasks>("LoadTasks");
+   f.registerNodeType<SplitTask>("SplitTask");
++  f.registerNodeType<WaitGate>("WaitGate");   // px4_cbba_bt (2026-12-08)
+   f.registerNodeType<HandleTaskFailure>("HandleTaskFailure");
+   f.registerNodeType<MarkMissionAborted>("MarkMissionAborted");
+   f.registerNodeType<ReportTaskResult>("ReportTaskResult");
+diff -ruN a/task_manager/include/task_manager/step_format.hpp b/task_manager/include/task_manager/step_format.hpp
+--- a/task_manager/include/task_manager/step_format.hpp	2026-12-10 11:42:38.444506865 +0800
++++ b/task_manager/include/task_manager/step_format.hpp	2026-12-10 14:24:00.929817068 +0800
+@@ -109,7 +109,12 @@
+     }
+   } else if (a == "inspect") {                          // location = where the camera looks; none = the task's position
+     if (!only({"mode", "duration_s", "standoff_m", "snapshots"})) return false;   // snapshots: how many photos (default 1). duration_s, standoff_m: taken and not used (the dog does not move; the go_to before sets the distance)
+-    if (const auto m = get("mode"); !m.empty() && m != "rgb") { err = "inspect 的 mode 只有 rgb：" + m; return false; }
++    // px4_cbba_bt (2026-12-10): mode is one of registry/actions.yaml's (rgb, thermal, zoom) and goes on to the adapter, which knows
++    // what this dog carries (CBBA only gives a thermal / zoom step to a dog with that capability); rgb stays the default
++    if (const auto m = get("mode"); !m.empty() && m != "rgb" && m != "thermal" && m != "zoom") {
++      err = "inspect 的 mode 要是 rgb、thermal 或 zoom：" + m; return false;
++    }
++    if (const auto m = get("mode"); !m.empty() && m != "rgb") t.params["mode"] = m;
+     t.params["snapshots"] = get("snapshots").empty() ? "1" : get("snapshots");
+     if (!loc.IsNull() && !lookAt(loc, tb, t, err)) return false;
+   } else if (a == "track") {                            // location (last seen) and object are taken and not used: the task's own target is followed
+diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager_node.cpp
+--- a/task_manager/src/task_manager_node.cpp	2026-12-10 11:42:38.444603360 +0800
++++ b/task_manager/src/task_manager_node.cpp	2026-12-10 11:43:19.290718770 +0800
+@@ -12,7 +12,9 @@
+ #include <sensor_msgs/msg/battery_state.hpp>
+ #include <swarm_interfaces/msg/robot_state.hpp>
+ #include <swarm_interfaces/msg/task.hpp>
++#include <swarm_interfaces/msg/task_progress.hpp>
+ #include <swarm_interfaces/msg/task_result.hpp>
++#include <swarm_interfaces/msg/teammates.hpp>
+ #include <swarm_interfaces/srv/manual_override.hpp>
+ #include <tf2/exceptions.h>
+ #include <tf2_ros/buffer.h>
+@@ -139,6 +141,39 @@
+         rclcpp::QoS(20).reliable().transient_local(), [this](std_msgs::msg::String::SharedPtr m) { onTaskKind(m->data); });
+     step_status_pub_ = create_publisher<std_msgs::msg::String>("step_status", rclcpp::QoS(50).reliable());
+     g_ctx.step_status_pub = [this](const std::string& json) { std_msgs::msg::String m; m.data = json; step_status_pub_->publish(m); };
++    // px4_cbba_bt (2026-11-26): task_progress to cbba_node. Milestones add up per task (arrived stays once the dog is there);
++    // a new task id starts over. cbba_node fills in the assignment version, so only the revision in hand goes with it
++    progress_pub_ = create_publisher<swarm_interfaces::msg::TaskProgress>("task_progress", rclcpp::QoS(10).reliable());
++    g_ctx.progress_pub = [this](TaskId id, std::uint8_t phase, int step_index, const std::string& milestone) {
++      if (progress_task_ != id) { progress_task_ = id; progress_milestones_.clear(); }
++      if (!milestone.empty() && std::find(progress_milestones_.begin(), progress_milestones_.end(), milestone) == progress_milestones_.end()) {
++        if (milestone == "started" && std::find(progress_milestones_.begin(), progress_milestones_.end(), "arrived") == progress_milestones_.end())
++          progress_milestones_.push_back("arrived");   // a list without a leading go_to: the dog stands where it works
++        progress_milestones_.push_back(milestone);
++      }
++      swarm_interfaces::msg::TaskProgress m;
++      m.task_id = id;
++      m.revision = last_task_.task_id == id ? last_task_.revision : 0;
++      m.phase = phase;
++      m.step_index = static_cast<std::uint8_t>(std::clamp(step_index, 0, 254));
++      m.milestones = progress_milestones_;
++      progress_pub_->publish(m);
++    };
++    // px4_cbba_bt (2026-12-08): the gates of the task in hand (/<ns>/teammates from cbba_node, CB-4) for WaitGate. A task without a
++    // group has no gates; one in a group waits until its teammates message has come (cbba_node sends it with the assignment)
++    teammates_sub_ = create_subscription<swarm_interfaces::msg::Teammates>("teammates", rclcpp::QoS(1).reliable().transient_local(),
++        [this](swarm_interfaces::msg::Teammates::SharedPtr m) { teammates_ = *m; });
++    g_ctx.gate_query = [this](TaskId id, int step_index, bool& sync, std::string& waiting) -> int {
++      if (last_task_.task_id != id || last_task_.group_id == 0) return 0;
++      if (teammates_.task_id != id) { waiting = "還沒收到這個任務的 teammates"; return 1; }
++      for (const auto& g : teammates_.gates) {
++        if (static_cast<int>(g.step_index) != step_index) continue;
++        sync = !g.sync.empty();
++        for (size_t i = 0; i < g.waiting_for.size(); ++i) waiting += (i ? "、" : "") + g.waiting_for[i];
++        return static_cast<int>(g.state);
++      }
++      return 0;   // not listed = this step does not wait
++    };
+     alert_pub_ = create_publisher<std_msgs::msg::String>("/operator_alerts", rclcpp::QoS(10).reliable());   // fleet-wide: one list for the person on duty
+     g_ctx.alert_pub = [this](const std::string& json) {
+       std_msgs::msg::String m; m.data = "{\"robot\":" + jstr(get_namespace()) + "," + json.substr(1); alert_pub_->publish(m);
+@@ -368,7 +403,21 @@
+     }
+     if (t.task_id == cur) {   // resend / transient_local replay; a newer revision of the task in hand is its target having moved
+       // ponytail: only the position of a new revision is taken; its spec is not re-read (the bridge never changes the steps of a card)
+-      if (last_task_.task_id == t.task_id && t.revision > last_task_.revision) { last_task_.revision = t.revision; onTaskUpdate(t); }
++      // px4_cbba_bt (2026-11-26): swarm_events re-expands a revision, so the steps carry the new location (go_to, inspect): take them
++      if (last_task_.task_id == t.task_id && t.revision > last_task_.revision) {
++        last_task_.revision = t.revision;
++        std::vector<Task> fresh; std::string why;
++        if (!t.spec.empty() && stepsToTasks(t.spec, step_tables_, fresh, why)) {
++          bareFirstGoTo(fresh, t.position.x, t.position.y);
++          spec_in_hand_ = {t.task_id, fresh};
++          // px4_cbba_bt (2026-12-09): what each step looks at now (PtzInspect takes it when the step starts)
++          g_ctx.look_task = t.task_id;
++          g_ctx.look_by_step.clear();
++          for (const auto& f : fresh)
++            if (!f.get("target.x").empty()) g_ctx.look_by_step[f.step] = {f.get("target.x"), f.get("target.y"), f.get("target.z")};
++        }
++        onTaskUpdate(t);
++      }
+       return;
+     }
+     if (g_ctx.emergency) {
+@@ -607,6 +656,11 @@
+   rclcpp::Subscription<SwarmTask>::SharedPtr task_update_sub_;
+   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr task_kind_sub_;
+   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr alert_pub_, action_pub_, step_status_pub_;
++  rclcpp::Publisher<swarm_interfaces::msg::TaskProgress>::SharedPtr progress_pub_;   // px4_cbba_bt (2026-11-26)
++  rclcpp::Subscription<swarm_interfaces::msg::Teammates>::SharedPtr teammates_sub_;   // px4_cbba_bt (2026-12-08)
++  swarm_interfaces::msg::Teammates teammates_;                                          // the latest, for WaitGate
++  TaskId progress_task_ = 0;
++  std::vector<std::string> progress_milestones_;
+   StepTables step_tables_;
+   std::pair<TaskId, std::vector<Task>> spec_in_hand_;   // the steps of the external task in hand, {0, {}} when it runs by kind
+   std::string last_action_;
+diff -ruN a/task_manager/test/test_dog_adapter_retry.py b/task_manager/test/test_dog_adapter_retry.py
+--- a/task_manager/test/test_dog_adapter_retry.py	1970-01-01 08:00:00.000000000 +0800
++++ b/task_manager/test/test_dog_adapter_retry.py	2026-12-10 14:23:25.257663454 +0800
+@@ -0,0 +1,94 @@
++#!/usr/bin/env python3
++"""px4_cbba_bt (2026-12-10): dog_adapter.move() sends a goal again when Nav2 fails within seconds with no error code
++(task_manager_1209.patch item 6). A fake NavigateToPose server under a test namespace answers by a script:
++    'quick'  abort at once, error_code 0          (bt_navigator gave up on controller_server: should be sent again)
++    'code'   abort at once, error_code 204        (a real Nav2 error: not sent again)
++    'ok'     succeed
++Run (needs the built task_manager_interfaces and nav2_msgs; ROS_DOMAIN_ID of its own):
++    python3 test_dog_adapter_retry.py <task_manager>/adapter
++"""
++import os
++import sys
++import threading
++import time
++
++import rclpy
++from nav2_msgs.action import NavigateToPose
++from rclpy.action import ActionServer
++from rclpy.callback_groups import ReentrantCallbackGroup
++from rclpy.executors import MultiThreadedExecutor
++from rclpy.node import Node
++
++sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), '..', 'adapter'))
++from dog_adapter import DogAdapter  # noqa: E402
++from step_server import StepError  # noqa: E402
++
++NAV = '/retry_test/navigate_to_pose'
++
++
++class FakeNav(Node):
++    def __init__(self):
++        super().__init__('fake_nav_retry')
++        self.script, self.goals = [], 0
++        ActionServer(self, NavigateToPose, NAV, self.execute, callback_group=ReentrantCallbackGroup())
++
++    def execute(self, gh):
++        self.goals += 1
++        what = self.script.pop(0) if self.script else 'ok'
++        res = NavigateToPose.Result()
++        if what == 'ok':
++            gh.succeed()
++            return res
++        res.error_code = 0 if what == 'quick' else 204
++        gh.abort()
++        return res
++
++
++class FakeStep:
++    """The few calls move() makes on a step: check / tick (no cancel, no deadline)."""
++    params = {}
++
++    def check(self):
++        pass
++
++    def tick(self, phase, progress=0.0):
++        time.sleep(0.02)
++
++
++def run_case(adapter, nav, script):
++    nav.script, nav.goals = list(script), 0
++    try:
++        adapter.move(FakeStep(), 1.0, 2.0)
++        return 'ok', nav.goals
++    except StepError as e:
++        return e.code or 'canceled', nav.goals
++
++
++def main():
++    rclpy.init(args=['--ros-args', '-p', f'nav_action:={NAV}', '-p', 'server_wait_s:=10.0', '-p', 'ack_wait_s:=3.0'])
++    nav, adapter = FakeNav(), DogAdapter()
++    ex = MultiThreadedExecutor(8)
++    ex.add_node(nav)
++    ex.add_node(adapter)
++    threading.Thread(target=ex.spin, daemon=True).start()
++    cases = [   # (script, expected result, expected goals sent)
++        (['quick', 'ok'], 'ok', 2),                       # one quick failure: sent again, arrives
++        (['quick', 'quick', 'ok'], 'ok', 3),              # two: sent again twice, arrives
++        (['quick', 'quick', 'quick'], 'E_TIMEOUT', 3),   # three: gives up after the 2 retries (code 0 -> E_TIMEOUT)
++        (['code'], 'E_UNREACHABLE', 1),                   # a real Nav2 error: no retry
++        (['ok'], 'ok', 1),
++    ]
++    bad = 0
++    for script, want, n in cases:
++        got, goals = run_case(adapter, nav, script)
++        ok = got == want and goals == n
++        bad += not ok
++        print(f"{'PASS' if ok else 'FAIL'}  {script}: {got}, {goals} goals (want {want}, {n})")
++    ex.shutdown()
++    rclpy.shutdown()
++    print('dog_adapter retry: OK' if not bad else f'dog_adapter retry: {bad} FAILED')
++    sys.exit(1 if bad else 0)
++
++
++if __name__ == '__main__':
++    main()
+diff -ruN a/task_manager/test/test_tree.cpp b/task_manager/test/test_tree.cpp
+--- a/task_manager/test/test_tree.cpp	2026-12-10 11:42:38.444903401 +0800
++++ b/task_manager/test/test_tree.cpp	2026-12-10 14:25:44.247665578 +0800
+@@ -1667,7 +1667,7 @@
+     {R"([{"action":"alert_operator","params":{"message":"m","level":"high"}}])",     "第 1 步", "level 已改名 severity"},
+     {R"([{"action":"alert_operator","params":{"message":"m","severity":"high"}}])",  "第 1 步", "severity"},
+     {R"([{"action":"speak","params":{"text":"x"}}])",                                "第 1 步", "text"},
+-    {R"([{"action":"inspect","params":{"mode":"thermal"}}])",                        "第 1 步", "rgb"},
++    {R"([{"action":"inspect","params":{"mode":"uv"}}])",                             "第 1 步", "thermal"},   // px4_cbba_bt (2026-12-10): thermal、zoom 改成收下（patch 第 7 項）
+     {R"([{"action":"return_to_dock","params":{"dock":"nowhere"}}])",                 "第 1 步", "nowhere"},
+     {R"([{"action":"patrol","params":{"points":["gate"]}}])",                        "第 1 步", "points"},
+     {R"([{"action":"patrol","params":{"waypoints":["gate"],"laps":2}}])",            "第 1 步", "laps"},

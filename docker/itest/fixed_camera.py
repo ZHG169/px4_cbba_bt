@@ -9,7 +9,10 @@
                                      track_id = track（會移動：event_manager 靠 track_id 關聯、位置跟著更新）
   requests  [{name, x, y}]           值班、排程的巡檢需求（2026-11-28）：每個只發一次 → detector operator_request、
                                      label inspection、source operator（event_types 的 inspection_request → inspection_point）
-固定監視器只看距離、不算遮蔽。--cameras：JSON [{id, x, y, radius}]（可以是空的：只發巡檢需求）。
+  alarms    [{name, alarm, x, y}]    感測告警（2026-12-10）：gas → gas_detector／label gas（source sensor）、gauge → gauge_analytics／
+                                     gauge_abnormal（scada）、thermal → thermal_hotspot／hot_spot（熱像攝影機）；處理完才不送
+固定監視器只看距離與扇形視野、不算遮蔽。--cameras：JSON [{id, x, y, radius, yaw_deg?, fov_deg?}]（可以是空的：只發巡檢需求；
+yaw_deg 朝向〔ENU，0 = +x〕、fov_deg 水平視角，沒給 = 360°，2026-12-09）。
 舊格式（--world 是火的清單）照收。
 """
 import argparse
@@ -60,12 +63,24 @@ class GcsSim(Node):
         d.received = d.t
         self.pub.publish(d)
 
+    @staticmethod
+    def sees(cam, x, y):
+        """在範圍內（radius）而且在扇形視野裡（yaw_deg、fov_deg；2026-12-09，畫面上畫成扇形；沒給 = 360°）"""
+        dx, dy = x - cam["x"], y - cam["y"]
+        if math.hypot(dx, dy) > cam["radius"]:
+            return False
+        fov = float(cam.get("fov_deg", 360.0))
+        if fov >= 359.0:
+            return True
+        off = (math.degrees(math.atan2(dy, dx)) - float(cam.get("yaw_deg", 0.0)) + 180.0) % 360.0 - 180.0
+        return abs(off) <= fov / 2.0
+
     def tick(self):
         w = self.world()
         for cam in self.cameras:
             for kind, items in (("fire", w.get("fires") or []), ("person", w.get("persons") or [])):
                 for it in items:
-                    if math.hypot(it["x"] - cam["x"], it["y"] - cam["y"]) > cam["radius"]:
+                    if not self.sees(cam, it["x"], it["y"]):
                         continue
                     key = (cam["id"], it["name"])
                     if key not in self.seen:
@@ -76,12 +91,23 @@ class GcsSim(Node):
                     else:
                         self.send("person_yolo_v1", cam["id"], "person", it["x"], it["y"], track=it.get("track", 0),
                                   attrs={"source_kind": "fixed_camera"})
+        # 感測告警（2026-12-10，s4）：還沒處理完的每一筆都持續送（event_manager 要連續的偵測累積到門檻）
+        for a in w.get("alarms") or []:
+            det, src, kind, label = {"gas": ("gas_detector", f"gas_{a['name']}", "sensor", "gas"),
+                                     "gauge": ("gauge_analytics", "scada", "scada", "gauge_abnormal"),
+                                     "thermal": ("thermal_hotspot", "cam_thermal", "fixed_camera", "hot_spot")}[a["alarm"]]
+            if ("alarm", a["name"]) not in self.seen:
+                self.seen.add(("alarm", a["name"]))
+                self.get_logger().info(f"告警 {a['name']}（{a['alarm']}）({a['x']:.1f}, {a['y']:.1f})")
+            self.send(det, src, label, a["x"], a["y"], score=0.9, attrs={"source_kind": kind, "alarm": a["name"]})
         for r in w.get("requests") or []:
             if r["name"] in self.sent_requests:
                 continue
             self.sent_requests.add(r["name"])
             self.get_logger().info(f"巡檢需求 {r['name']} ({r['x']:.1f}, {r['y']:.1f})")
-            self.send("operator_request", "operator", "inspection", r["x"], r["y"], score=0.99,
+            # 指定平台（2026-12-09）：platform uav → operator_request_air、quadruped → operator_request_ground（各自的事件種類、範本）
+            det = {"uav": "operator_request_air", "quadruped": "operator_request_ground"}.get(r.get("platform", ""), "operator_request")
+            self.send(det, "operator", "inspection", r["x"], r["y"], score=0.99,
                       attrs={"source_kind": "operator", "request": r["name"]})
 
 

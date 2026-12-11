@@ -18,8 +18,8 @@ constexpr double kStateSwitchSec = 0.5;        // 停住／在動改變持續這
 constexpr int kSeparatingCycles = 3;          // 已經通過、距離連續變大這麼多個週期才解除（避免雜訊）
 constexpr double kVoStep = 3.0 * kPi / 180.0; // VO 搜尋方向的間隔（3°）
 constexpr int kVoSteps = 60;                  // 往左右各找到 180°
-constexpr double kSpeedLevels[] = {1.0, 0.75, 0.5, 0.25};   // 保持速度找不到時依序降速
-constexpr double kStillYieldFrac = 0.3;       // 在動的讓路、保持速度找不到時的讓路速度至少 max_speed × 這個
+constexpr double kSpeedLevels[] = {1.0, 0.75, 0.5, 0.25};   // VO 找不到安全速度時，取餘裕最大的候選用的速度
+constexpr int kVoSpeedSteps = 20;             // VO 候選速度的大小：0～max_speed 分這麼多格（另外加名目速度本身）
 constexpr double kMinSidestep = 0.2;          // 懸停的讓路時，往旁邊移的最低速度（m/s）
 constexpr double kResidualSlack = 0.05;       // VO 的結果離要求的距離差這麼多以內（m）還算達成
 constexpr double kBrakeMargin = 0.5;          // 二階：剎車距離的餘裕小於這個（m）就加 CBF 約束
@@ -73,6 +73,15 @@ bool hasRightOfWay(const RightOfWayKey & self, const RightOfWayKey & other)
     return self.stopped;
   }
   return self.id < other.id;                // 兩台都在動：機號大的讓
+}
+
+CbfParams approachLimited(const CbfParams & params, const Vec3 & pos, const Vec3 & home)
+{
+  CbfParams p = params;
+  if (p.home_approach_radius > 0.0 && std::hypot(pos.x - home.x, pos.y - home.y) < p.home_approach_radius) {
+    p.max_speed = std::min(p.max_speed, p.home_approach_speed);
+  }
+  return p;
 }
 
 AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Neighbor> & neighbors,
@@ -173,7 +182,10 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
       e.last_distance = o.dist;
       e.t_cpa = c.t;
       e.d_cpa = c.d;
-      if (e.separating >= kSeparatingCycles || (!conflict && o.dist > p.yield_exit)) {
+      // 已經通過（距離連續變大）的解除，另外要離開 yield_exit（2026-12-10）：三角形停機位同時出發、航線幾乎平行的兩台，
+      // 並排 2.1～2.2 m 時距離稍微變大就解除了，之後沒人讓、兩條平行航線又慢慢靠近，靠緊急退讓擋在 1.1 m（20261210_134433_demo）。
+      // 先用 miss_clearance（2.1 m）當門檻：20261210_175746_demo 在 2.15 m 解除，最近 0.82 m → 改成 yield_exit（2.6 m）
+      if ((e.separating >= kSeparatingCycles && o.dist > p.yield_exit) || (!conflict && o.dist > p.yield_exit)) {
         out.events.push_back({AvoidEvent::Kind::RELEASE, n.id, e.self_yields, e.side, c.t, c.d, o.dist, 1.0});
         encounters_.erase(it);
         continue;
@@ -243,49 +255,45 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
       if (mixed) {
         lock = 0;
       }
+      // 候選速度同時包含方向與大小（2026-12-10，使用者）：v = s (cos θ, sin θ)，0 ≤ s ≤ max_speed、θ 在名目方向左右各 180°；
+      // 安全的候選（每台鄰機的餘裕 ≥ 0）裡取離名目速度最近的：argmin ‖v − u_nom‖²，之後才交給 CBF。
+      // 原本只在「保持速度、改方向」裡找（找不到才降速）：起降板上相鄰的兩台出發、航線交叉時，讓的那台選了和有路權那台
+      // 同方向的轉向，變成跑在它前面、被追 7 s，最後 0.47 m（20261210_114513_demo）。一起比大小後，降速讓對方先過、
+      // 必要時短暫停住，只要比轉大彎更接近名目速度就會被選到。同樣接近時先右邊（同 kVoStep 的搜尋順序）
       const double th0 = std::atan2(u_nom.y, u_nom.x);
       bool found = false;
       int chosen_side = 0;
       double chosen_frac = 1.0;
-      // 讓路速度：保持速度找不到時先用它試（名目速度很小時——例如待命的讓開後要飛回待命點——讓得太慢，
-      // 對方進到 guard_radius、被 CBF 砍到停下來，2026-10-24 單元測試發現），還找不到才降速
-      double escape = kStillYieldFrac * p.max_speed;
-      for (const Other & o : others) {
-        if (o.yields) {
-          escape = std::max(escape, std::hypot(pv(*o.n).x, pv(*o.n).y));
-        }
+      double best_cost = std::numeric_limits<double>::infinity();
+      std::vector<double> speeds;
+      for (int i = 0; i <= kVoSpeedSteps; ++i) {
+        speeds.push_back(p.max_speed * i / kVoSpeedSteps);
       }
-      escape = std::min(p.max_speed, escape);
-      std::vector<double> speeds{sp};
-      if (escape > sp) {
-        speeds.push_back(escape);
-      }
-      for (double frac : kSpeedLevels) {
-        if (frac < 1.0) {
-          speeds.push_back(sp * frac);
-        }
+      if (sp <= p.max_speed) {
+        speeds.push_back(sp);                 // 名目速度本身（保持速度繞過）
       }
       for (double s : speeds) {
-        const double frac = sp > 1e-9 ? s / sp : 1.0;
-        for (int k = 0; k <= kVoSteps && !found; ++k) {
-          for (int sign : {-1, 1}) {          // 同樣偏轉角時先試右邊（−1）
-            if ((k == 0 && sign == 1) || (k > 0 && lock != 0 && sign != lock)) {
+        for (int k = 0; k <= kVoSteps; ++k) {
+          for (int sign : {-1, 1}) {          // 同樣接近時先右邊（−1）
+            if ((k == 0 && sign == 1) || (s <= 1e-9 && k > 0)) {
+              continue;                       // 停住只有一個候選
+            }
+            if (k > 0 && s > 1e-9 && lock != 0 && sign != lock) {
               continue;
             }
             const double th = th0 + sign * k * kVoStep;
             const double cx = s * std::cos(th), cy = s * std::sin(th);
-            if (margin(cx, cy) >= 0.0) {
-              ux = cx;
-              uy = cy;
-              chosen_side = k == 0 ? 0 : sign;
-              chosen_frac = frac;
-              found = true;
-              break;
+            const double cost = (cx - u_nom.x) * (cx - u_nom.x) + (cy - u_nom.y) * (cy - u_nom.y);
+            if (cost >= best_cost - 1e-12 || margin(cx, cy) < 0.0) {
+              continue;
             }
+            best_cost = cost;
+            ux = cx;
+            uy = cy;
+            chosen_side = (k == 0 || s <= 1e-9) ? 0 : sign;
+            chosen_frac = sp > 1e-9 ? s / sp : 1.0;
+            found = true;
           }
-        }
-        if (found) {
-          break;
         }
       }
       if (found) {
@@ -298,10 +306,10 @@ AvoidOutput CollisionAvoider::step(const AvoidSelf & self, const std::vector<Nei
             e.side = chosen_side;
           }
         }
-        if (chosen_frac < 1.0 && !slowed_) {
+        if (chosen_frac < 1.0 - 1e-6 && !slowed_) {
           out.events.push_back({AvoidEvent::Kind::VO_SLOW, 0, true, chosen_side, 0.0, 0.0, 0.0, chosen_frac});
         }
-        slowed_ = chosen_frac < 1.0;
+        slowed_ = chosen_frac < 1.0 - 1e-6;
       } else {
         // 都找不到：取餘裕最大的（含停下來），交給 CBF 和緊急處理
         vo_ok = false;

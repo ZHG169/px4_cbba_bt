@@ -164,7 +164,7 @@ TEST(Registry, RepoRegistryLoadsAndMatchesCode)
   EXPECT_FALSE(reg.objectClass("gauge")->safety_distance_m.at("uav").has_value());   // 原文的「—」
 
   // 事件：原文的 perimeter_intrusion、unknown＋我們的 4 種；只有火警的偵測器（apriltag_fire_detector）已經有
-  EXPECT_EQ(reg.event_types.size(), 7u);   // 2026-11-28 加 inspection_request
+  EXPECT_EQ(reg.event_types.size(), 11u);   // 2026-11-28 加 inspection_request；2026-12-09 加 air_／ground_inspection_request；2026-12-10 加 gas_leak、gauge_anomaly
   const EventType * intrusion = reg.eventType("perimeter_intrusion");
   ASSERT_NE(intrusion, nullptr);
   EXPECT_EQ(intrusion->priority, 0);
@@ -174,7 +174,7 @@ TEST(Registry, RepoRegistryLoadsAndMatchesCode)
   EXPECT_TRUE(reg.eventType("unknown")->requires_approval);
   // 已經有的：火警（apriltag_fire_detector）、值班的巡檢需求（operator_request，2026-11-28；itest 由 fixed_camera.py 送）
   for (const DetectorEntry & d : reg.detectors) {
-    const bool available = d.name == "apriltag_fire" || d.name == "operator_request";
+    const bool available = d.name == "apriltag_fire" || d.name.rfind("operator_request", 0) == 0;   // 含 _air、_ground（2026-12-09）
     EXPECT_EQ(d.status, available ? "available" : "planned") << d.name;
   }
 }
@@ -661,13 +661,13 @@ TEST(Registry, SiteZonesForCbba)
   const Registry reg = loadRegistry(REGISTRY_DIR);
   const Site site = loadSite(SITE_DIR);
   EXPECT_TRUE(checkSite(site, reg).empty()) << firstOf(checkSite(site, reg));
-  EXPECT_EQ(site.version, 2);
+  EXPECT_EQ(site.version, 3);   // 2026-12-10：Z_PADS 縮小（6 × 16 → 6 × 6 m）
   ASSERT_EQ(site.policies.size(), 2u);
   EXPECT_EQ(reg.robot(50)->floor, 1);
   EXPECT_EQ(reg.robot(1)->floor, 1);
 
   const cbba_core::ZoneRegistry zones = toZoneRegistry(site, &reg);
-  EXPECT_EQ(zones.version, 2);
+  EXPECT_EQ(zones.version, 3);
   ASSERT_EQ(zones.zones.size(), site.zones.size());
   const auto index = [&site](const std::string & id) {
       for (std::size_t i = 0; i < site.zones.size(); ++i) {

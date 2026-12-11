@@ -61,3 +61,5 @@ roles:
   task_B2:             {id: 29, description: 超過 margin 的 B2（itest group G21A）}
   area_patroller:      {id: 30, description: 區域巡查（event_rules 的 zone_patrol：告警風暴合併，2-1 案例 9）}
   inspector:           {id: 31, description: 巡檢需求的執行者（inspection_point；無人機、狗都可以）}
+  gas_checker:         {id: 32, description: 氣體外洩確認（gas_check：要 gas_sensor，2026-12-10）}
+  gauge_reader:        {id: 33, description: 儀表讀值（gauge_read：inspect mode zoom，要 zoom，2026-12-10）}

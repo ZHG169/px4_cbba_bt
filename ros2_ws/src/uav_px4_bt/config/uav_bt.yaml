@@ -31,6 +31,9 @@
     # ---------- 避碰（2026-10-24：預測衝突 → 路權 → VO 繞行 → CBF 保底；avoidance.hpp、doc/parameters.md 第五節）----------
     # 路權 K = (任務中懸停, 執行中, −機號)：大的直行、小的用 VO 繞；預測不會碰的鄰機不加 CBF 約束（不減速）
     cbf.safe_radius: 1.0            # d_s：水平距離不小於這個（m），全專案統一 1.0；要比出生點間隔（2 m）小
+                                    # （itest yard 一塊 4 × 4 m 起降板、停機位隔 1.5 m：0.8，guard_radius 1.1，2026-12-09）
+    cbf.home_approach_radius: 0.0   # 進場限速（2026-12-09）：離自己的起降點這麼近（m，水平）時巡航速度上限降到 home_approach_speed，
+    cbf.home_approach_speed: 1.0    # 像飛機降落前先減速（停機位擠時經過停著的鄰機旁才剎得住）；0 = 不限。itest yard：5 m、1 m/s
     cbf.ttc_horizon: 5.0            # 預測最近點只看這麼多秒內（也不超過自己到目標的時間）
     cbf.miss_clearance: 1.5         # 預測最近距離 < 這個才算衝突；讓的那台用 VO 繞到至少這麼遠（> guard_radius）。
                                     # 目標就在鄰機旁時，到目標那一刻只要求 safe_radius

@@ -25,7 +25,8 @@
 #  CBBA_TAKEOFF_GATE=<檔案>：BT 等這個檔案出現才啟動（才解鎖起飛）；itest demo 用來讓全隊同時起飛。
 #  CBBA_SPEED（預設 0.5 m/s，2026-10-24 從 5 改）、CBBA_ALTITUDE（預設 5 m；yard 場景用 8 m）同時給 cbba_node 和執行者，
 #  出價時估的飛行時間、距離才會和實際飛的一致。
-#  出生點（map ENU）＝ UAV_SPAWN_ORIGIN（"x,y"，預設 "0,0"）＋ (0, (UAV_ID − 1) × UAV_SPAWN_SPACING)，用 spawn_enu 參數
+#  出生點（map ENU）＝ UAV_SPAWN_ORIGIN（"x,y"，預設 "0,0"）＋ (0, (UAV_ID − 1) × UAV_SPAWN_SPACING)，用 spawn_enu 參數；
+#  UAV_SPAWN_OFFSETS="dx,dy;dx,dy;…" 時用第 UAV_ID 個偏移（2026-12-09，同 px4_sitl.sh）
 #  給 BT、火警偵測、bridge、task_executor（2026-10-24，yard 場景的起降板在 (−40, −30)）；要和 sim 的 px4_sitl.sh 用同一個值。
 #
 #  順序：先在每台 uav 執行這個腳本，再到 sim 執行 px4_sitl.sh N（Agent 要先開）。
@@ -85,8 +86,13 @@ SPEED="$(awk -v v="${CBBA_SPEED:-0.5}" 'BEGIN { printf "%.3f", v }')"
 ALT="$(awk -v v="${CBBA_ALTITUDE:-5.0}" 'BEGIN { printf "%.3f", v }')"
 # 出生點：和 px4_sitl.sh 的 PX4_GZ_MODEL_POSE 一致（PX4 local 以出生點為原點，節點靠 spawn_enu 換成 map）
 IFS=, read -r ORIGIN_X ORIGIN_Y <<< "${UAV_SPAWN_ORIGIN:-0,0}"
-SPAWN="$(awk -v x="${ORIGIN_X}" -v y="${ORIGIN_Y}" -v n="${UAV_ID}" -v s="${UAV_SPAWN_SPACING:-2.0}" \
-    'BEGIN { printf "[%.2f,%.2f,0.0]", x, y + (n - 1) * s }')"
+DX=0; DY="$(awk -v n="${UAV_ID}" -v s="${UAV_SPAWN_SPACING:-2.0}" 'BEGIN { printf "%.3f", (n - 1) * s }')"
+if [ -n "${UAV_SPAWN_OFFSETS:-}" ]; then   # 每台的偏移（2026-12-09，同 px4_sitl.sh）
+    IFS=';' read -ra OFFS <<< "${UAV_SPAWN_OFFSETS}"
+    if [ "${UAV_ID}" -le "${#OFFS[@]}" ]; then IFS=, read -r DX DY <<< "${OFFS[$((UAV_ID - 1))]}"; fi
+fi
+SPAWN="$(awk -v x="${ORIGIN_X}" -v y="${ORIGIN_Y}" -v dx="${DX}" -v dy="${DY}" \
+    'BEGIN { printf "[%.2f,%.2f,0.0]", x + dx, y + dy }')"
 HOVER=$(awk -v d="${DRAIN}" 'BEGIN { printf "%.4f", 100.0 / d }')                    # 只給 log 看；換算在 cbba_node
 PER_M=$(awk -v d="${DRAIN}" -v v="${SPEED}" 'BEGIN { printf "%.4f", 100.0 / d / v }')
 echo "[cbba_uav] 能量模型：懸停 ${HOVER} %/s、每公尺 ${PER_M} %（續航 ${DRAIN} s、${SPEED} m/s）；巡檢高度 ${ALT} m；出生點 ${SPAWN}"

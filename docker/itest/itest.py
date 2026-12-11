@@ -26,6 +26,7 @@
 結果：每一項 PASS／FAIL／INFO，寫到 docker/itest/out/<時間>/report.md（各節點的輸出也在那個目錄）。
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -228,6 +229,9 @@ class Env:
             self.spawn_origin = tuple(w["spawn_origin"])
         if "spawn_spacing" in w:
             self.cfg["vehicles"]["spawn_spacing"] = w["spawn_spacing"]
+        if "spawn_offsets" in w:     # 每台相對出生原點的偏移（2026-12-09，yard 一塊 4 × 4 m 起降板上排一直線）
+            self.cfg["vehicles"]["spawn_offsets"] = w["spawn_offsets"]
+        self.cbf = dict(w.get("cbf") or {})   # 場景的避碰參數（2026-12-09，yard：停機位只隔 1.5 m）
         self.bat_drain = w.get("bat_drain")
         for u in (self.cfg.get("dog") or {}).get("units", []):
             if u["ns"] in w.get("dog_start", {}):
@@ -235,12 +239,18 @@ class Env:
 
     def home(self, vid):
         """第 vid 台的出生點（map ENU）：出生原點 + (0, (vid − 1) × spawn_spacing)，和 px4_sitl.sh、cbba_uav.sh 一樣"""
+        offs = self.cfg["vehicles"].get("spawn_offsets") or []
+        if vid <= len(offs):
+            return (self.spawn_origin[0] + offs[vid - 1][0], self.spawn_origin[1] + offs[vid - 1][1])
         return (self.spawn_origin[0], self.spawn_origin[1] + (vid - 1) * self.cfg["vehicles"]["spawn_spacing"])
 
     def spawn_env(self):
         """給 px4_sitl.sh、cbba_uav.sh 的 UAV_SPAWN_ORIGIN（兩邊要一樣，節點才換算得對）"""
         out = {"UAV_SPAWN_ORIGIN": f"{self.spawn_origin[0]:g},{self.spawn_origin[1]:g}",
                "UAV_SPAWN_SPACING": f"{self.cfg['vehicles']['spawn_spacing']:g}"}
+        offs = self.cfg["vehicles"].get("spawn_offsets") or []
+        if offs:
+            out["UAV_SPAWN_OFFSETS"] = ";".join(f"{dx:g},{dy:g}" for dx, dy in offs)
         if self.bat_drain:
             out["SIM_BAT_DRAIN"] = f"{self.bat_drain:g}"    # px4_sitl.sh 設模擬電池、cbba_uav.sh 算能量模型，兩邊要一樣
         return out
@@ -258,6 +268,11 @@ class Env:
         if self.is_dog(vid):
             return self.dogs[vid]["container"]
         return self.cfg["containers"]["uav"].format(id=vid)
+
+    def reg(self, cmd):
+        """指令裡的註冊表路徑換成這一輪專用的副本（情境的 fleet_caps，2026-12-10）；沒有副本時照原樣"""
+        reg_dir = getattr(self, "registry_dir", None)
+        return cmd.replace(f"{self.repo}/registry", reg_dir) if reg_dir else cmd
 
     def to_container(self, host_path):
         rel = os.path.relpath(os.path.abspath(host_path), self.host_repo)
@@ -600,13 +615,13 @@ class GcsPipeline:
 
     def start(self):
         state, ev_state = f"{self.run.cout}/gw_state", f"{self.run.cout}/ev_state"
-        self.env.exec(self.gcs, f"mkdir -p {state}; exec " + self.g["gateway_start"].format(state_dir=state), detach=True,
+        self.env.exec(self.gcs, f"mkdir -p {state}; exec " + self.env.reg(self.g["gateway_start"].format(state_dir=state)), detach=True,
                       log=f"{self.run.cout}/node_gcs.log")
         for topic, typ, path in (("/gcs/detections", "swarm_interfaces/msg/Detection", self.detection_file),
                                  ("/gcs/incidents", "swarm_interfaces/msg/EventIncident", self.incidents_file),
                                  ("/gcs/task_orphaned", "swarm_interfaces/msg/TaskOrphaned", self.orphan_file)):
             self.env.exec(self.gcs, f"exec ros2 topic echo {topic} {typ}", detach=True, log=self.env.to_container(path))
-        self.env.exec(self.gcs, f"mkdir -p {ev_state}; exec " + self.p["events_start"].format(state_dir=ev_state),
+        self.env.exec(self.gcs, f"mkdir -p {ev_state}; exec " + self.env.reg(self.p["events_start"].format(state_dir=ev_state)),
                       detach=True, log=f"{self.run.cout}/node_events.log")
         ok = self.run.until(lambda: self.env.exec(self.gcs, "ros2 service list 2>/dev/null | grep -q '^/gcs/inject_task$'")
                             .returncode == 0, 30, step=1.0)
@@ -673,6 +688,16 @@ class GcsPipeline:
     def near(d, x, y, r=3.0):
         p = d.get("position") or {}
         return math.hypot(float(p.get("x", 1e9)) - x, float(p.get("y", 1e9)) - y) <= r
+
+    @staticmethod
+    def nearest_event(events, x, y, r=3.0):
+        """r 內離 (x, y) 最近的事件；沒有 → None（2026-12-09：任務點太近的 I1～I3 相距 1.5 m，「r 內有任一個」會對到別人的事件，
+        三個需求都在第一個結案時就當成做完、標記一起消失）"""
+        def d(e):
+            p = e.get("position") or {}
+            return math.hypot(float(p.get("x", 1e9)) - x, float(p.get("y", 1e9)) - y)
+        cands = [e for e in events if d(e) <= r]
+        return min(cands, key=d) if cands else None
 
     @staticmethod
     def _docs(path):
@@ -3052,7 +3077,7 @@ class UavSuite(Suite):
         # 任務不出價）、uav_adapter 讀禁飛區、路上繞開（nofly.hpp）
         if world and os.path.isdir(os.path.join(HERE, "..", "..", "site-config", world)):
             stack_env.setdefault("CBBA_SITE_DIR", f"{env.repo}/site-config/{world}")
-            stack_env.setdefault("CBBA_REGISTRY_DIR", f"{env.repo}/registry")
+            stack_env.setdefault("CBBA_REGISTRY_DIR", env.reg(f"{env.repo}/registry"))
         for vid in ids:
             env.exec(env.uav(vid), u["start"].format(id=vid, ns=env.ns(vid)), detach=True, env=stack_env,
                      log=f"{run.cout}/stack_uav{vid}.log")
@@ -3292,7 +3317,7 @@ class DemoSuite(UavSuite):
     def scenario_items(self, sc, pts):
         """情境檔的 tasks、fires → 待插入的項目（座標用 point 查 CSV，或直接給 x、y）"""
         items = []
-        for kind in ("task", "fire", "manual", "request", "intruder", "dock"):
+        for kind in ("task", "fire", "manual", "request", "intruder", "dock", "alarm"):
             # count N（2026-10-24）：同一筆展開成 N 個（名稱後面加 1～N），位置要 random；at_range [a, b]：開始後幾秒在這之間隨機
             entries = []
             for it in sc.get(kind + "s", []):
@@ -3306,6 +3331,8 @@ class DemoSuite(UavSuite):
                     it = {**it, "at": round(self.rng.uniform(*it["at_range"]), 1)}
                 if kind == "intruder":
                     x, y = it["path"][0]          # 入侵者：沿 path 走（2026-11-28）
+                elif kind == "alarm" and "asset" in it and "x" not in it:
+                    x, y = self.device_xy(it["asset"])   # 感測告警（2026-12-10）：設備清單的位置
                 elif it.get("random") or it.get("pair") or it.get("behind"):
                     x = y = None              # 插入時才在範圍內隨機（2026-10-20，使用者：隨機才測得到 CBBA）；對調時才知道
                 elif "point" in it:
@@ -3321,12 +3348,12 @@ class DemoSuite(UavSuite):
                                   duration=float(it.get("duration", 5.0)),
                                   at=float(it.get("at", 0.0)), after_arrival=it.get("after_arrival"),
                                   after_done=it.get("after_done"), after_manual=it.get("after_manual"),
-                                  delay=round(delay, 1), creator=it.get("creator"),
+                                  delay=round(delay, 1), creator=it.get("creator"), alarm=it.get("alarm"),
                                   target=it.get("target"), fire=it.get("fire"),
                                   pair=it.get("pair"), min_dist=float(it.get("min_dist", 15.0)),
                                   wait=float(it.get("wait", 30.0)), behind=it.get("behind"),
                                   path=it.get("path"), speed=float(it.get("speed", 0.6)), stay=float(it.get("stay", 10.0)),
-                                  bystander=bool(it.get("bystander"))))
+                                  bystander=bool(it.get("bystander")), platform=it.get("platform", "")))
         names = [it["name"] for it in items if it["kind"] == "task"]
         manuals = [it["name"] for it in items if it["kind"] == "manual"]
         for it in items:
@@ -3379,6 +3406,8 @@ class DemoSuite(UavSuite):
                 self.request_now(it, plan, t0, items)
             elif it["kind"] == "intruder":
                 self.intruder_now(it, plan, t0)
+            elif it["kind"] == "alarm":
+                self.alarm_now(it, plan, t0)
             elif it["kind"] == "dock":
                 self.dock_now(it, plan, t0)
             else:
@@ -3441,9 +3470,40 @@ class DemoSuite(UavSuite):
         z = (self.spot_info.get((it["x"], it["y"])) or {}).get("z", 0.0)
         self.env.exec(self.env.sim(), f"patrol_scenario.sh mark-at {it['x']} {it['y']} {it['name']} T {z:g}",
                       env={"CBBA_SCENARIO": self.cfg["demo"]["world"]})
-        plan.setdefault("requests", []).append(dict(name=it["name"], x=it["x"], y=it["y"], t=now,
+        plan.setdefault("requests", []).append(dict(name=it["name"], x=it["x"], y=it["y"], t=now, platform=it.get("platform", ""),
                                                     where=self.where_text(it["x"], it["y"])))
         self.reply(f"  {now - t0:5.1f} s  巡檢需求 {it['name']} ({it['x']:g}, {it['y']:g}) → event_manager")
+
+    ALARMS = {"gas": "氣體外洩", "gauge": "儀表異常", "thermal": "設備過熱"}
+    ALARM_EVENT = {"gas": "gas_leak", "gauge": "gauge_anomaly", "thermal": "thermal_anomaly"}   # event_types.yaml
+
+    def alarm_event(self, a):
+        """這筆告警的事件：同一種事件類型、4 m 內最近的（三件事放在同一台設備旁，只看位置會對錯）"""
+        evs = [e for e in (getattr(self, "all_events", None) or self.gcs.events_now()).values()
+               if e.get("event_type") == self.ALARM_EVENT.get(a["alarm"])]
+        return GcsPipeline.nearest_event(evs, a["x"], a["y"], 4.0)
+
+    def device_xy(self, asset):
+        """devices.csv 的設備位置（id 寫 machine:TB2 或 TB2）"""
+        path = os.path.join(self.env.host_repo, "site-config", self.cfg["demo"]["world"], "devices.csv")
+        want = asset if ":" in asset else f"machine:{asset}"
+        for line in open(path, encoding="utf-8"):
+            cols = line.strip().split(",")
+            if cols and cols[0] == want:
+                return float(cols[2]), float(cols[3])
+        raise SystemExit(f"情境檔：alarm 的 asset {asset} 不在 {path}")
+
+    def alarm_now(self, it, plan, t0):
+        """感測告警（2026-12-10，s4：狗各有專長）：alarm = gas（固定式氣體偵測器 → gas_leak）、gauge（SCADA 的儀表異常 →
+        gauge_anomaly）、thermal（熱像攝影機的熱點 → thermal_anomaly）。fixed_camera.py 持續送偵測，到事件等值班看或結案為止"""
+        now = time.time()
+        it["done"] = True
+        if it.get("alarm") not in self.ALARMS:
+            raise SystemExit(f"情境檔：alarm 要是 {', '.join(self.ALARMS)}：{it.get('alarm')}")
+        plan.setdefault("alarms", []).append(dict(name=it["name"], alarm=it["alarm"], x=it["x"], y=it["y"], t=now))
+        self.env.exec(self.env.sim(), f"patrol_scenario.sh mark-at {it['x']} {it['y']} {it['name']} T 0",
+                      env={"CBBA_SCENARIO": self.cfg["demo"]["world"]})
+        self.reply(f"  {now - t0:5.1f} s  {self.ALARMS[it['alarm']]} {it['name']} ({it['x']:g}, {it['y']:g}) → event_manager")
 
     def intruder_now(self, it, plan, t0):
         """入侵者（2026-11-28）：沿 path 走，固定監視器看到 → person 偵測（track_id 固定）→ perimeter_intrusion"""
@@ -3698,7 +3758,10 @@ class DemoSuite(UavSuite):
             json.dump({"fires": [dict(name=q["name"], x=q["x"], y=q["y"]) for q in plan["fires"]
                                  if q.get("spawned") and "x" in q and not q.get("handled")],
                        "persons": persons,
-                       "requests": [dict(name=r["name"], x=r["x"], y=r["y"]) for r in plan.get("requests") or []]}, f)
+                       "requests": [dict(name=r["name"], x=r["x"], y=r["y"], platform=r.get("platform", ""))
+                                    for r in plan.get("requests") or []],
+                       "alarms": [dict(name=a["name"], alarm=a["alarm"], x=a["x"], y=a["y"])
+                                  for a in plan.get("alarms") or [] if "resolved_t" not in a]}, f)
         self.all_events = self.gcs.events_now()
         self.fire_events = {k: v for k, v in self.all_events.items() if v.get("event_type") == "fire"}
         for q in plan["fires"]:      # 狗處理完（事件等值班看、或結案）：固定監視器不再報這個火
@@ -3706,10 +3769,13 @@ class DemoSuite(UavSuite):
                                 for e in self.fire_events.values()):
                 q["handled"] = True
                 q.setdefault("handled_t", now)       # 火的標記（Gazebo、2D）在這之後消失（2026-11-30）
-        for r in plan.get("requests") or []:   # 巡檢需求：事件結案 → 標記消失
-            if "resolved_t" not in r and any(GcsPipeline.near(e, r["x"], r["y"], 3.0) and
-                                             e.get("state") in ("AWAITING_REVIEW", "RESOLVED")
-                                             for e in self.all_events.values()):
+        for a in plan.get("alarms") or []:     # 感測告警：自己的事件等值班看或結案 → 偵測器不再報、標記消失
+            e = self.alarm_event(a)
+            if "resolved_t" not in a and e and e.get("state") in ("AWAITING_REVIEW", "RESOLVED"):
+                a["resolved_t"] = now
+        for r in plan.get("requests") or []:   # 巡檢需求：自己的事件（最近的那個）結案 → 標記消失
+            e = GcsPipeline.nearest_event(self.all_events.values(), r["x"], r["y"], 3.0)
+            if "resolved_t" not in r and e and e.get("state") in ("AWAITING_REVIEW", "RESOLVED"):
                 r["resolved_t"] = now
         logged = self.__dict__.setdefault("ground_logged", set())
         for eid, ev in self.fire_events.items():
@@ -3971,6 +4037,187 @@ class DemoSuite(UavSuite):
                      if hits else f"{len(zones)} 個禁狗區、狗的 {n} 筆位置：機身都在外面" +
                      (f"（最靠近：dog{closest[1]} 離 {closest[2]} 邊線 {closest[0]:.2f} m）" if closest else ""))
 
+    def check_dog_equipment(self):
+        """Z3（2026-12-10）：B 模式（--dog nav2）狗的機身沒有壓進設備。障礙和 Nav2 的靜態地圖同一套（gen_nav2_map.py 的
+        load_obstacles：底部 < 1 m、頂部 > 0.15 m，加 worlds.<場景>.nav2_map.obstacles），所以鋼構棚頂、平放的起降板不算。
+        2026-12-09 發現 Nav2 的 use_maximum 放錯層，設備不在 costmap 裡、狗穿過 TB2、TA5，Z1 只看禁狗區所以沒抓到"""
+        if getattr(self.env, "dog_mode", "fake") != "nav2":
+            return                         # 假狗、方塊身體照直線走（測試用），不檢查
+        world = self.cfg["demo"]["world"]
+        try:
+            sys.path.insert(0, os.path.join(self.env.host_repo, "docker", "scripts"))
+            import gen_nav2_map  # noqa: E402
+            nm = self.cfg.get("worlds", {}).get(world, {}).get("nav2_map") or {}
+            obstacles = gen_nav2_map.load_obstacles(
+                os.path.join(self.env.host_repo, f"docker/gz/worlds/{world}_env.sdf.inc"), 1.0, 0.15,
+                tuple(nm.get("obstacles", [])))
+        except (OSError, ImportError) as ex:
+            self.res.add("Z3", "設備：狗的機身沒有壓進設備", "INFO", f"讀不到障礙：{ex}")
+            return
+        radius = float((self.cfg.get("dog") or {}).get("footprint_radius", 0.45))
+
+        def gap(shape, x, y):
+            """點到障礙邊緣的距離（在裡面是負的）"""
+            if shape[0] == "cyl":
+                return math.hypot(x - shape[1], y - shape[2]) - shape[3]
+            _, cx, cy, yaw, hx, hy = shape
+            dx, dy = x - cx, y - cy
+            lx = abs(dx * math.cos(yaw) + dy * math.sin(yaw)) - hx
+            ly = abs(-dx * math.sin(yaw) + dy * math.cos(yaw)) - hy
+            if lx <= 0 and ly <= 0:
+                return max(lx, ly)
+            return math.hypot(max(lx, 0.0), max(ly, 0.0))
+        hits, closest, n = {}, None, 0
+        for e in self.run.events:
+            if e["kind"] != "dog" or e.get("x") is None:
+                continue
+            n += 1
+            for name, shape in obstacles:
+                d = gap(shape, e["x"], e["y"])
+                if closest is None or d < closest[0]:
+                    closest = (d, e.get("dog"), name)
+                if d < radius:
+                    h = hits.setdefault((e.get("dog"), name), {"n": 0, "x": e["x"], "y": e["y"], "d": d})
+                    h["n"] += 1
+                    h["d"] = min(h["d"], d)
+        if not n:
+            return
+        self.res.add("Z3", f"設備：狗的整個機身（半徑 {radius:g} m）沒有壓進設備", "FAIL" if hits else "PASS",
+                     "；".join(f"dog{d} 壓進 {o}（{h['n']} 筆位置；" +
+                              ("機身中心在設備裡" if h["d"] < 0 else f"離邊緣最近 {h['d']:.2f} m") +
+                              f"，例如 ({h['x']:.1f}, {h['y']:.1f})）" for (d, o), h in sorted(hits.items()))
+                     if hits else f"{len(obstacles)} 個設備、狗的 {n} 筆位置：機身都在外面" +
+                     (f"（最靠近：dog{closest[1]} 離 {closest[2]} {closest[0]:.2f} m）" if closest else ""))
+
+    def start_load_sampler(self):
+        """主機的負載（2026-12-10）：每秒記 CPU 使用率（/proc/stat）、load average、可用記憶體 → load.csv。
+        容器共用主機的核心，看的是全部（Gazebo、三台 PX4、三套 Nav2、錄影…）。L1 拿來對照 Nav2 等不到接單的次數"""
+        self.load = []
+        path = os.path.join(self.run.out, "load.csv")
+
+        def cpu():
+            v = [int(x) for x in open("/proc/stat").readline().split()[1:8]]
+            return sum(v), v[3] + v[4]          # 全部、閒置（idle＋iowait）
+
+        def loop():
+            last = cpu()
+            with open(path, "w") as fh:
+                fh.write("t,cpu_pct,load1,mem_avail_mb\n")
+                while not getattr(self, "load_stop", False):
+                    time.sleep(1.0)
+                    try:
+                        now = cpu()
+                        busy = 100.0 * (1.0 - (now[1] - last[1]) / max(now[0] - last[0], 1))
+                        last = now
+                        load1 = float(open("/proc/loadavg").read().split()[0])
+                        mem = next((int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable")), 0)
+                    except (OSError, ValueError):
+                        continue
+                    self.load.append((time.time(), busy, load1, mem))
+                    fh.write(f"{time.time():.1f},{busy:.1f},{load1:.2f},{mem}\n")
+                    fh.flush()
+        threading.Thread(target=loop, daemon=True).start()
+        # 各容器的 UDP 丟包（2026-12-11，docs/nav2_udp_drop_analysis.md）：主機端 udp_sampler.py 讀各容器的 /proc，
+        # 不加訂閱者；L1 印這一輪的 RcvbufErrors 增量、丟最多的程式，細節寫 udp_report.md
+        self.udp_t0 = time.time()
+        self.udp_proc = subprocess.Popen([sys.executable, os.path.join(HERE, "udp_sampler.py"), "record",
+                                          os.path.join(self.run.out, "udp")],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Gazebo 的 real-time factor（gz_rtf.sh，sim 容器每 5 s 讀 /world/<世界>/stats）
+        self.env.exec(self.env.sim(), f"exec bash {self.env.repo}/docker/itest/gz_rtf.sh {self.cfg['demo']['world']}",
+                      detach=True, log=f"{self.run.cout}/gz_rtf.log")
+
+    def check_load(self):
+        """L1（2026-12-10）：主機負載和 Nav2「等不到 controller_server 接單」的次數（INFO，不判對錯）。
+        20261210_154852_demo：rear 的狗走到一半等不到接單 → 回報失敗 → 整組降級；懷疑是負載（三套 Nav2＋Gazebo＋錄影同一台）"""
+        self.load_stop = True
+        self.env.pkill(self.env.sim(), "gz_rtf.sh")
+        udp_txt = self.udp_summary()
+        rtf = []
+        try:
+            for line in open(os.path.join(self.run.out, "gz_rtf.log"), encoding="utf-8", errors="replace"):
+                parts = line.split()
+                if len(parts) == 2:
+                    rtf.append(float(parts[1]))
+        except (OSError, ValueError):
+            pass
+        rtf = [v for v in rtf if v > 0.0]
+        rows = list(getattr(self, "load", []))
+        if not rows:
+            return
+        cpus = sorted(r[1] for r in rows)
+        loads = [r[2] for r in rows]
+        p95 = cpus[min(len(cpus) - 1, int(0.95 * len(cpus)))]
+        timeouts = 0
+        for path in glob.glob(os.path.join(self.run.out, "nav2_*.log")):
+            timeouts += sum(1 for line in open(path, encoding="utf-8", errors="replace")
+                            if "Timed out while waiting for action server to acknowledge goal request" in line)
+        navfail = 0
+        for path in glob.glob(os.path.join(self.run.out, "dog_bt_*.log")):
+            navfail += sum(1 for line in open(path, encoding="utf-8", errors="replace") if "NAV_FAILED(0)" in line and "Nav2 回報" in line)
+        self.res.add("L1", "主機負載與 Nav2 等不到接單", "INFO",
+                     f"{'不開視窗' if getattr(self, 'headless', False) else '開視窗'}；CPU 平均 {sum(cpus) / len(cpus):.0f} %、"
+                     f"P95 {p95:.0f} %、最高 {cpus[-1]:.0f} %（{os.cpu_count()} 核）；load average 平均 {sum(loads) / len(loads):.1f}、"
+                     f"最高 {max(loads):.1f}；可用記憶體最低 {min(r[3] for r in rows)} MB；Nav2 等不到接單 {timeouts} 次、"
+                     f"狗 BT 的 NAV_FAILED(0) {navfail} 次；Gazebo real-time factor " +
+                     (f"平均 {sum(rtf) / len(rtf):.2f}、最低 {min(rtf):.2f}（{len(rtf)} 筆，gz_rtf.log）" if rtf else "沒有讀到（看 gz_rtf.log）") +
+                     f"（{len(rows)} 秒的紀錄，load.csv）" + udp_txt)
+
+    def udp_summary(self):
+        """停 udp_sampler、算這一輪各容器的 RcvbufErrors 增量（L1 的一段文字；細節 udp_report.md）"""
+        proc = getattr(self, "udp_proc", None)
+        if proc is None:
+            return ""
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        try:
+            import udp_sampler
+            st = udp_sampler.window_stats(udp_sampler.load(os.path.join(self.run.out, "udp")), self.udp_t0, time.time())
+        except (OSError, ValueError, KeyError) as e:
+            return f"；UDP 丟包沒有算出來（{e}）"
+        with open(os.path.join(self.run.out, "udp_report.md"), "w", encoding="utf-8") as fh:
+            fh.write(udp_sampler.fmt_window("這一輪", st, top=15))
+        cont = st["containers"]
+        parts = [f"{c.replace('cbba_', '')} {e}（{100.0 * e / max(i + e, 1):.2f} %）" for c, (i, e) in sorted(cont.items()) if e]
+        procs = udp_sampler.by_process(st["socks"])[:3]
+        # CBBA 降級的 log（各台 cbba_node 的輸出都在 run.out 的 *.log；鄰居不參與在無人機降落、缺席時也會出現，對照情境看）
+        cb = {k: 0 for k in ("鄰居不參與", "持有者失聯", "同機號衝突", "時鐘偏差")}
+        needles = {"不參與出價": "鄰居不參與", "失聯：先鎖著": "持有者失聯", "同機號衝突": "同機號衝突", "時鐘：機號": "時鐘偏差"}
+        for path in glob.glob(os.path.join(self.run.out, "*.log")):
+            for line in open(path, encoding="utf-8", errors="replace"):
+                for n, k in needles.items():
+                    if n in line:
+                        cb[k] += 1
+        cbt = "、".join(f"{k} {v}" for k, v in cb.items() if v) or "0"
+        return ("；UDP 丟包（RcvbufErrors）" + ("、".join(parts) if parts else "全部 0") +
+                ("；丟最多的程式 " + "、".join(f"{c.replace('cbba_', '')}:{lab} {v}" for v, c, lab in procs) if procs else "") +
+                f"；CBBA 降級的 log {cbt}（udp_report.md）")
+
+    def check_alarm_assign(self, plan):
+        """C1（2026-12-10，s4：狗各有專長）：情境的 expect_assign {"告警名稱": 機號}——那件事的角色要由有那個能力的狗做完
+        （CBBA 的能力過濾：required_capabilities ⊆ 可用能力）。執行者照 role_holders（狗拿到任務的紀錄）"""
+        want = (self.scenario or {}).get("expect_assign") or {}
+        if not want:
+            return
+        rows, ok = [], True
+        for a in plan.get("alarms") or []:
+            if a["name"] not in want:
+                continue
+            e = self.alarm_event(a)
+            tids = [int(t) for t in (e or {}).get("task_ids") or [] if int(t)]
+            holders = [h for t in tids for h in self.role_holders(t, 0.0)]
+            states = (e or {}).get("role_states") or []
+            good = e is not None and bool(holders) and set(holders) == {f"dog{int(want[a['name']])}"} and \
+                bool(states) and all(st == "DONE" for st in states)
+            ok = ok and good
+            rows.append(f"{a['name']}（{self.ALARMS[a['alarm']]}）→ " +
+                        (f"{e.get('rule')}：{', '.join(holders) or '沒人接'}、{'/'.join(states) or '沒有角色'}" if e else "沒有事件") +
+                        f"（要 dog{want[a['name']]}）")
+        self.res.add("C1", "能力分工：每件事由有那個能力的狗做完", "PASS" if ok else "FAIL", "；".join(rows))
+
     def check_detection(self, plan, t0):
         """E1：情境放的每個火、入侵者、值班需求，都有對得上的事件（事件種類由偵測、event_manager 決定，這裡不限）"""
         events = list(self.gcs.events_now().values())
@@ -3988,6 +4235,7 @@ class DemoSuite(UavSuite):
         stimuli += [(q["name"], "入侵者", path_pts(q["path"]), 5.0, q) for q in plan.get("intruders") or []
                     if not q.get("bystander")]
         stimuli += [(r["name"], "值班需求", [(r["x"], r["y"])], 3.0, r) for r in plan.get("requests") or []]
+        stimuli += [(a["name"], self.ALARMS.get(a["alarm"], "告警"), [(a["x"], a["y"])], 4.0, a) for a in plan.get("alarms") or []]
         if not stimuli:
             return
         rows, ok = [], True
@@ -4068,7 +4316,10 @@ class DemoSuite(UavSuite):
                 return
             vid = e["uav"]
             binp = "/opt/PX4-Autopilot/build/px4_sitl_default/bin/px4-param"
-            self.env.exec(self.env.sim(), f"{binp} --instance {vid} set SIM_BAT_MIN_PCT 5 ; "
+            # COM_LOW_BAT_ACT 0（2026-12-09）：PX4 的低電量只警告、不自己 RTL —— 5 s 就耗盡時電量一下掉到 PX4 的危急門檻，
+            # PX4 搶走 offboard、爬到 30 m 直線飛回去（穿過禁飛區）；返航交給 adapter（維持高度、繞禁飛區、降落在起降板）
+            self.env.exec(self.env.sim(), f"{binp} --instance {vid} set COM_LOW_BAT_ACT 0 ; "
+                                          f"{binp} --instance {vid} set SIM_BAT_MIN_PCT 5 ; "
                                           f"{binp} --instance {vid} set SIM_BAT_DRAIN 5")
             plan["uav_fail"] = dict(uav=vid, t=time.time(), task_id=int(e["msg"][f_id]))
             self.reply(f"  {time.time() - t0:5.1f} s  {self.env.name(vid)} 追蹤中出事：模擬電池耗盡 → 應該返航、交回任務")
@@ -4083,6 +4334,7 @@ class DemoSuite(UavSuite):
          "{who} hands over to {dog1}"),
         ("stack_uav*.log", r"電量 [\d.]+ % ≤ [\d.]+ %：返航", "{who} 電量耗盡 → 返航，空中角色交回 CBBA",
          "{who}: battery low -> RTL, air role handed back"),
+        ("stack_uav*.log", r"返航：已降落在起降點", "{who} 降落在起降板（電量不足，不再起飛）", "{who} landed on its pad (battery low)"),
         ("stack_uav*.log", r"禁飛區：直線會穿過 (\S+)，繞行", "{who} 繞過禁飛區 {1}", "{who} detours around no-fly zone {1}"),
         ("stack_uav*.log", r"禁飛區：目標 .* 在 (\S+) 裡", "{who} 的目標在禁飛區 {1} 裡，停在邊線外",
          "{who}: target inside no-fly zone {1}, holding at the edge"),
@@ -4136,7 +4388,61 @@ class DemoSuite(UavSuite):
                             en=f"{env.name(v)} absent (on the pad, not in the fleet)"))
         out.sort(key=lambda x: x["t"])
         plan["story"] = out
+        plan["inspections"] = self.inspections(plan, ns_name)
+        plan["sightings"] = self.sightings(ns_name)
         return out
+
+    def sightings(self, ns_name):
+        """誰在什麼時候看到什麼（2026-12-09，使用者：狗只在偵測時顯示視野、Agent 到入侵者的視線）：閘道收到的偵測 →
+        [{who, t, x, y, label}]（who：dogN、uavN、固定監視器的 id）；同一個來源每 0.5 s 留一筆"""
+        out, last = [], {}
+        for d in self.gcs.detections() if getattr(self, "gcs", None) else []:
+            if d.get("x") is None or not d.get("received"):
+                continue
+            src = d["source"]
+            m = re.match(r"robot_camera:([^/]+)/", src)
+            who = (ns_name.get(m.group(1)) or m.group(1)) if m else src
+            if d["received"] - last.get(who, -1e9) < 0.5:
+                continue
+            last[who] = d["received"]
+            out.append(dict(who=who, t=d["received"], x=float(d["x"]), y=float(d["y"]), label=d["label"]))
+        return sorted(out, key=lambda q: q["t"])
+
+    def inspections(self, plan, ns_name):
+        """CBBA 任務的 inspect 在什麼時候、看哪裡（2026-12-09，使用者：看不出狗在拍）：[{who, t0, t1, x, y}]；
+        gazebo_labeled.mp4 在這段時間畫一條從載具指向目標的線、標「拍照中」。狗看 dog_bt 的 PtzInspect（只算 cbba_ 的點，
+        日常巡邏的不算），無人機看 adapter 的「步驟 N inspect：開始 → (x, y)」到成功／失敗／取消"""
+        import glob
+        stamp = re.compile(r"\[(\d{9,}\.\d+)\]")
+        out = []
+        for path in sorted(glob.glob(os.path.join(self.run.out, "dog_bt_*.log"))):
+            who = ns_name.get(os.path.basename(path)[len("dog_bt_"):-4], "?")
+            cur = None
+            for line in open(path, encoding="utf-8", errors="replace"):
+                ts = stamp.search(line)
+                if not ts or "PtzInspect" not in line:
+                    continue
+                m = re.search(r"→ inspect\s+(\S+) 盯 \((-?[\d.]+), (-?[\d.]+)", line)
+                if m:
+                    cur = dict(who=who, t0=float(ts.group(1)), x=float(m.group(2)), y=float(m.group(3))) \
+                        if m.group(1).startswith("cbba_") else None
+                elif cur and ("✓" in line or "✗" in line):
+                    out.append(dict(cur, t1=float(ts.group(1))))
+                    cur = None
+        for path in sorted(glob.glob(os.path.join(self.run.out, "stack_uav*.log"))):
+            who = "uav" + os.path.basename(path)[len("stack_uav"):-4]
+            cur = None
+            for line in open(path, encoding="utf-8", errors="replace"):
+                ts = stamp.search(line)
+                if not ts or "inspect：" not in line or "_adapter]" not in line:
+                    continue
+                m = re.search(r"inspect：開始 → \((-?[\d.]+), (-?[\d.]+)\)", line)
+                if m:
+                    cur = dict(who=who, t0=float(ts.group(1)), x=float(m.group(1)), y=float(m.group(2)))
+                elif cur and re.search(r"inspect：(成功|失敗|取消)", line):
+                    out.append(dict(cur, t1=float(ts.group(1))))
+                    cur = None
+        return sorted(out, key=lambda q: q["t0"])
 
     def check_degrade(self, plan):
         """F1（2026-12-04，M3 第 5 項：UAV 缺席降級）：情境有 uav_absent／uav_fail 時，入侵事件不能因為沒有無人機卡住——
@@ -4361,6 +4667,8 @@ class DemoSuite(UavSuite):
             if not (x0 <= x <= x1 and y0 <= y <= y1) or (self.blocked(x, y) and not on_top) or \
                     any(in_footprint(c, x, y, 0.5) for c in self.covers):
                 continue
+            if kind != "fire" and self.nofly(x, y):   # 無人機的任務點不放在禁飛區（閘道會拒收，2026-12-10）
+                continue
             if all(math.hypot(x - a, y - b) >= gap for a, b in taken) and \
                     all(math.hypot(x - a, y - b) >= min_from_uavs for a, b in uavs) and \
                     all(math.hypot(x - a, y - b) >= self.view_keep for a, b in keep_away) and \
@@ -4371,6 +4679,39 @@ class DemoSuite(UavSuite):
                     self.spot_info[(x, y)] = info
                 return x, y
         return None
+
+    def fleet_override(self, caps):
+        """情境的 fleet_caps（2026-12-10，s4：狗各有專長）：{"機號": [加的能力]}。複製 registry/ 到這一輪的輸出目錄、
+        fleet.yaml 加上這些能力，閘道、event_manager、各台的 cbba_node 都讀這一份（env.reg）；正式的 registry/fleet.yaml 不動。
+        狗的 adapter 也照能力開 inspect 的模式（thermal_camera → thermal、zoom → zoom，DOG_INSPECT_MODES）"""
+        self.inspect_modes = {}
+        self.env.registry_dir = None
+        if not caps:
+            return
+        src = os.path.join(self.env.host_repo, "registry")
+        dst = os.path.join(self.run.out, "registry")
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+        path = os.path.join(dst, "fleet.yaml")
+        doc = yaml.safe_load(open(path, encoding="utf-8"))
+        for r in doc.get("robots", []):
+            extra = [c for c in caps.get(str(r["id"]), []) if c not in r["capabilities"]]
+            r["capabilities"] = r["capabilities"] + extra
+            if r.get("platform") == "quadruped":
+                self.inspect_modes[int(r["id"])] = ["rgb"] + [m for c, m in (("thermal_camera", "thermal"), ("zoom", "zoom"))
+                                                              if c in r["capabilities"]]
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("# itest 這一輪的機隊（情境的 fleet_caps 加了能力，2026-12-10）；正式的在 registry/fleet.yaml\n")
+            yaml.safe_dump(doc, fh, allow_unicode=True, sort_keys=False)
+        self.env.registry_dir = self.env.to_container(dst)
+        print("  機隊能力（情境的 fleet_caps）：" + "；".join(f"{k} 加 {', '.join(v)}" for k, v in caps.items()))
+
+    def nofly(self, x, y):
+        """(x, y) 在無人機的禁飛區裡（site-config/<world>/zones.geojson 的 no_entry 含 uav）。2026-12-10：情境產生器是禁飛區
+        （12/08）之前寫的，20261210_104426_demo 的 T1 放進 Z_NOFLY_TB12，閘道拒收（ZONE_FORBIDDEN）→ D1 FAIL；
+        無人機的任務點（T、M，和 M 旁的火）挑點時就避開。隨機的火不限制（狗、固定監視器也看得到）"""
+        if not hasattr(self, "_uav_zones"):
+            self._uav_zones = load_zones(os.path.join(self.env.host_repo, "site-config", self.cfg["demo"]["world"], "zones.geojson"))
+        return forbidden_zone(self._uav_zones, x, y, 1) is not None
 
     def blocked(self, x, y):
         """(x, y) 不能放點：有 demo.equipment 時是設備本體（往外 0.3 m）或遮蔽物（鋼構棚頂）底下（2026-11-05：使用者
@@ -4554,7 +4895,7 @@ class DemoSuite(UavSuite):
                 for dist in (8.0, 6.0, 10.0):
                     for lat in (0.0, 0.5, -0.5, 1.0, -1.0):
                         x, y = round(hx + ux * dist - uy * lat, 1), round(hy + uy * dist + ux * lat, 1)
-                        if not (x0 <= x <= x1 and y0 <= y <= y1) or self.blocked(x, y):
+                        if not (x0 <= x <= x1 and y0 <= y <= y1) or self.blocked(x, y) or self.nofly(x, y):
                             continue
                         if any(math.hypot(x - a, y - b) < self.min_gap for a, b in taken):
                             continue
@@ -5352,6 +5693,7 @@ class DemoSuite(UavSuite):
         dog = self.cfg.get("dog")
         mode = "custom" if self.scenario or self.interactive else (self.fire_mode or d.get("fire_mode", "point"))
         sc = self.scenario or {}
+        self.fleet_override(sc.get("fleet_caps"))
         ids = env.ids
         rng = random.Random(self.seed)
         pts = self.points()
@@ -5403,7 +5745,14 @@ class DemoSuite(UavSuite):
         # 展示用的 BT 參數（config 的 demo.exec_args＋情境檔的 exec_args，例如 --speed 調快時 CBF 的 influence_radius）
         # 速度不是 yaml 的 0.5 m/s 時，CBF 的 γ、influence_radius、miss_clearance 照速度算（cbf_speed_args）；
         # config、情境檔的 exec_args 接在後面，要手動蓋掉時寫在那裡
-        exec_args = " ".join(a for a in (cbf_speed_args(self.speed), d.get("exec_args", ""), sc.get("exec_args", ""))
+        # 場景的避碰參數（2026-12-09，yard 停機位只隔 1.5 m：safe_radius、guard_radius 調小＋進場限速）；miss_clearance 照它算
+        cbf = getattr(env, "cbf", {}) or {}
+        cbf_world = " ".join(f"-p cbf.{k}:={float(v):g}" if float(v) != int(float(v)) else f"-p cbf.{k}:={float(v):.1f}"
+                             for k, v in cbf.items())
+        # 場景直接給了 miss_clearance（yard：要比停機位間隔小）就不照速度公式算
+        speed_args = "" if "miss_clearance" in cbf else cbf_speed_args(self.speed, safe_radius=float(cbf.get("safe_radius", 1.0)))
+        exec_args = " ".join(a for a in (speed_args, cbf_world,
+                                         d.get("exec_args", ""), sc.get("exec_args", ""))
                              if a)
         stack_env = {"CBBA_SPEED": str(self.speed), "CBBA_START_GATE": gate, "CBBA_TAKEOFF_GATE": takeoff}
         # 例行巡邏（2026-11-26 使用者：G1～G3 不再是 CBBA 任務，改成三台固定巡邏）：三台共用 G1 → G2 → G3 的環狀路線，
@@ -5444,7 +5793,11 @@ class DemoSuite(UavSuite):
         # uav_absent（2026-12-04，M3 第 5 項；12/08 使用者：畫面上要看得出只有 uav1 在飛）：缺席的停在起降板上、不起飛、
         # cbba_node 不啟動（不在機隊裡）
         absent = {int(v) for v in sc.get("uav_absent") or []}
-        if not self.launch(headless=False, world=d["world"], stack_env=stack_env,
+        if getattr(self, "headless", False):
+            print("  不開 Gazebo 視窗（--headless）；錄影照常（伺服器的俯瞰攝影機）")
+        plan["headless"] = getattr(self, "headless", False)
+        self.start_load_sampler()
+        if not self.launch(headless=getattr(self, "headless", False), world=d["world"], stack_env=stack_env,
                            on_world=start_recording, together=True, takeoff_gate=takeoff, grounded=absent):
             return
         # 各台的下視相機（掃 AprilTag 的那台）也錄下來，最後和 gazebo.mp4 並排成 demo_cameras.mp4（2026-10-19）
@@ -5464,10 +5817,17 @@ class DemoSuite(UavSuite):
             nav2 = getattr(env, "dog_mode", "fake") == "nav2"     # B 模式（2026-11-29）：真 Nav2＋運動學身體
             if nav2:
                 self.prepare_nav2(d["world"])
+            if bt:
+                # TF 降頻（2026-12-11，照伯宇 12/09 的 tf_throttle）：/tf 每一對座標只留最新、50 Hz 發到 /tf_slow；
+                # Python 的 TF 監聽（dog_adapter.py）改聽 /tf_slow（dog_bt.sh 的 DOG_TF_TOPIC），Nav2、C++ 的 BT 照舊聽 /tf。
+                # 整個系統一個就好（多個會重複發），放 sim 容器
+                env.exec(env.sim(), f"source {env.repo}/dog_ws/install/setup.bash && exec ros2 run task_manager tf_throttle",
+                         detach=True, log=f"{run.cout}/tf_throttle.log")
             for u in units:
                 dx, dy = u["start_xy"]
                 f = dict(repo=env.repo, world=d["world"], x=dx, y=dy, ns=u["ns"], id=u["id"], speed=dog["speed"],
-                         ptz=dog.get("ptz_sec", 5.0), mission=f"{env.repo}/docker/dog/idle_mission.yaml")
+                         ptz=dog.get("ptz_sec", 5.0), mission=f"{env.repo}/docker/dog/idle_mission.yaml",
+                         modes=",".join(getattr(self, "inspect_modes", {}).get(int(u["id"]), ["rgb"])))
                 route = (env.cfg.get("worlds", {}).get(d["world"], {}).get("dog_patrol") or {}).get(u["ns"])
                 patrol = []
                 if bt and route:
@@ -5504,7 +5864,7 @@ class DemoSuite(UavSuite):
                     self.dog_patrol_segments += list(zip(loop[1:], loop[2:])) + [(loop[-1], loop[1])]
                 if bt:
                     # --dog bt（2026-10-27）：sim 放方塊身體（假 Nav2、假雲台、TF），dog.container 跑伯宇的 task_manager；
-                    # 紀錄檔 dog_body_<ns>.log、dog_bt_<ns>.log
+                    # 紀錄檔 dog_body_<ns>.log、dog_bt_<ns>.log。身體是狗在「現實世界」的機體，留在 sim（和 Gazebo 一樣屬於世界）
                     body = dog["bt_sim_start"].format(**f)
                     # 前方相機看人（2026-12-03）：讀現場狀態 world_now.json（start_cameras 每秒改寫；路徑先定，檔案晚一點才有）
                     pr = self.cfg["pipeline"].get("dog_person_range", 10.0)
@@ -5514,12 +5874,14 @@ class DemoSuite(UavSuite):
                     if nav2:   # 身體只積分 cmd_vel；導航交給這隻狗自己的 Nav2
                         # 模擬光達（2026-12-03）：別隻狗 → /<ns>/others_scan → Nav2 的 others_layer，狗看得到彼此
                         body += " --nav2 --others " + ",".join(q["ns"] for q in units if q["ns"] != u["ns"])
-                        env.exec(env.sim(), dog["nav2_start"].format(**f, params=self.nav2_params(u["ns"], dog["speed"])),
+                        # Nav2 在狗自己的容器（2026-12-11，docs/sim_architecture_plan.md）：原本三套都在 sim，和 Gazebo 等約 40 個
+                        # DDS 程式擠在一起，程式開關時的 discovery 爆量讓 Nav2 等不到接單；身體（物理、感測器）照舊在 sim
+                        env.exec(env.dog_container(u), dog["nav2_start"].format(**f, params=self.nav2_params(u["ns"], dog["speed"])),
                                  detach=True, log=f"{run.cout}/nav2_{u['ns']}.log")
                     env.exec(env.sim(), body, detach=True, log=f"{run.cout}/dog_body_{u['ns']}.log")
                     if nav2:   # costmap 要身體的 TF 才 activate，所以身體先起；BT 等 Nav2 好了再起
                         self.nav2_bringup(u["ns"])
-                    # BT 在 dog 容器、導航服務在 sim 容器：等 DDS 發現 navigate_to_pose 再起 BT（2026-11-30：s1 的 dog2 一啟動
+                    # BT 和導航服務（B 模式在同一個 dog 容器；--dog bt 的假 Nav2 在 sim）：等 DDS 發現 navigate_to_pose 再起 BT（2026-11-30：s1 的 dog2 一啟動
                     # 就送第一個巡邏點，還沒發現服務 → NAV_NO_ACK，伯宇的 BT 當成內部錯誤、整個巡邏任務中止，整場停在出生點）
                     seen = env.exec(env.dog_container(u), f"for i in $(seq 1 30); do ros2 action list 2>/dev/null | "
                                     f"grep -qx '/{u['ns']}/navigate_to_pose' && exit 0; sleep 1; done; exit 1")
@@ -5541,7 +5903,7 @@ class DemoSuite(UavSuite):
               ("和狗" if dog_cbba else "") + "的 cbba_node 同時開始出價")
         run.sleep(3.0)
         for u, f in dog_cbba:
-            env.exec(env.dog_container(u), dog["start"].format(**f), detach=True, log=f"{run.cout}/dog_cbba_{u['ns']}.log")
+            env.exec(env.dog_container(u), env.reg(dog["start"].format(**f)), detach=True, log=f"{run.cout}/dog_cbba_{u['ns']}.log")
         # uav_absent：cbba_node 不啟動＝不在機隊裡（不出價、不收任務），入侵範本的 optional 空中角色沒有能做的載具；
         # 2026-12-08 起也不起飛（launch 的 grounded），停在起降板上
         plan["uav_absent"] = sorted(absent)
@@ -5681,7 +6043,7 @@ class DemoSuite(UavSuite):
             others_done = all(e.get("state") not in busy_states for e in (getattr(self, "all_events", None) or {}).values()
                               if e.get("event_type") != "fire") and \
                 len([e for e in (getattr(self, "all_events", None) or {}).values()
-                     if e.get("event_type") == "inspection_request"]) >= len(plan.get("requests") or [])
+                     if str(e.get("event_type", "")).endswith("inspection_request")]) >= len(plan.get("requests") or [])
             # 入侵者還在場（走路或停留中）不算做完（2026-11-30：只有入侵的情境 m1_s3_intrusion 在人一出現就結束迴圈，
             # 監視器模擬收不到人的位置、沒有偵測，D9「沒有入侵事件」）
             intruders_on = any(self.intruder_at(q, time.time()) is not None for q in plan.get("intruders") or [])
@@ -5756,6 +6118,12 @@ class DemoSuite(UavSuite):
                 f["reported_t"] = e["t"]
             else:
                 rows.append(f"{f['name']}（{where}）：沒有發現")
+        # --soak N（2026-12-11，完整系統的 UDP 丟包量測）：情境做完後系統照常跑（例行巡邏、偵測、CBBA），
+        # 從開始取樣算起滿 N 秒才做檢查、算 L1（--hold 在 L1 之後，拉不長量測時段）
+        soak_left = getattr(self, "soak", 0.0) - (time.time() - getattr(self, "udp_t0", time.time()))
+        if soak_left > 0:
+            print(f"  --soak：再跑 {soak_left:.0f} s（整輪 {self.soak:.0f} s）才檢查")
+            run.sleep(soak_left)
         self.check_detection(plan, t0)     # E1、E2（2026-11-30）取代 D2～D4、D8、D9：照實際的事件判斷
         self.check_track_handover(plan)    # T1（2026-12-02，M3 第 4 項）
         self.check_first_seen(plan)        # E3（2026-12-03；12/04 改成「每個入侵者一個事件」）
@@ -5763,20 +6131,27 @@ class DemoSuite(UavSuite):
         self.check_stations(plan)          # S1（2026-12-07）
         self.check_events(plan, t0)
         self.check_dog_zones()
+        self.check_dog_equipment()         # Z3（2026-12-10）
+        self.check_alarm_assign(plan)      # C1（2026-12-10）
+        self.check_load()                  # L1（2026-12-10）
         self.check_dog_spacing(t0)
         self.check_docks(plan, t0)
         if mode == "custom" and any(it["kind"] == "manual" for it in items):
             self.check_manual(items, plan, t0, closed_at)
         home_rows = []
+        # 缺席的無人機（uav_absent）本來就停在起降板、不起飛：不算「回到起飛點上空」（2026-12-10：m3_uav_absent 三台都缺席，
+        # 例行巡邏也全拿掉，掉到這一項、高度 0 被判 FAIL）
+        absent = {int(a) for a in (self.scenario or {}).get("uav_absent") or []}
+        flying = [v for v in ids if int(v) not in absent]
         for v in ids:
             p = run.positions.get(v)
             home_rows.append(f"uav{v} " + (f"離起飛點 {math.hypot(p[0] - homes[v][0], p[1] - homes[v][1]):.2f} m、"
                                            f"高度 {p[2]:.1f} m" if p else "沒有位置"))
         if self.routine:
             self.check_routine(plan, t0)
-        else:
-            res.add("D5", "全部做完後回到起飛點上空", "PASS" if all(at_home(v) for v in ids) else "FAIL",
-                    "；".join(home_rows))
+        elif flying:
+            res.add("D5", "全部做完後回到起飛點上空", "PASS" if all(at_home(v) for v in flying) else "FAIL",
+                    "；".join(home_rows) + (f"（缺席不算：{', '.join(f'uav{v}' for v in sorted(absent))}）" if absent else ""))
         self.check_cbf(0.0, time.time(), plan, t_ref=t0)   # 從起飛就算（2026-11-29）
         self.check_blackout(plan, t0)
         if plan.get("blackout"):
@@ -5814,6 +6189,18 @@ class DemoSuite(UavSuite):
         # write_group_video 補了火、巡檢需求處理完的時間（handled_t、resolved_t）：再存一次給 label_gazebo.py（2026-11-30）
         with open(os.path.join(run.out, "demo_plan.json"), "w", encoding="utf-8") as f:
             json.dump(plan, f, ensure_ascii=False, indent=2)
+        if getattr(self, "no_video", False):
+            # --no-video（2026-12-10，使用者：只要測試）：後製都在模擬結束後才做，不影響測試結果；gazebo.mp4 照錄，
+            # 動畫的資料（group_video/）照寫，之後要影片時照 D6 列的指令補做
+            r = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "bid_table.py"),
+                                run.out], capture_output=True, text=True)
+            print(f"  出價表：{(r.stdout or r.stderr).strip()}")
+            res.add("D6", "影片", "INFO",
+                    "沒有做影片（--no-video）；" + ("gazebo.mp4 有錄" if os.path.exists(os.path.join(run.out, "gazebo.mp4")) else
+                                                     "gazebo.mp4 沒有錄到") +
+                    f"。補做：python3 docker/itest/label_gazebo.py {run.out}（加標籤）；2D 動畫：sim 容器 python3 "
+                    f"docker/itest/animate_group.py {env.to_container(vdir)} --frames {run.cout}/frames，再用 ffmpeg 合成")
+            return
         frames = os.path.join(run.out, "frames")
         env.exec(env.sim(), f"python3 {env.repo}/docker/itest/animate_group.py {env.to_container(vdir)} "
                  f"--frames {run.cout}/frames", log=f"{run.cout}/animate.log")
@@ -5863,7 +6250,7 @@ class DemoSuite(UavSuite):
 
     # 影片：group 的版面（2026-11-27 使用者：demo 的影片改成 group 的格式）
     DEMO_NAMES = {"U0": "Gateway + event manager", "U1": "Takeoff", "D1": "CBBA tasks done",
-                  "E1": "Events detected", "E2": "Events handled", "Z1": "Dogs stay out of no-dog zones", "Z2": "Dogs keep apart",
+                  "E1": "Events detected", "E2": "Events handled", "Z1": "Dogs stay out of no-dog zones", "Z2": "Dogs keep apart", "Z3": "Dogs stay off equipment", "C1": "Each task to the dog with the capability", "L1": "Host load",
                   "R1": "Return to dock + auto takeoff",
                   "D5": "Routine patrol + resume", "D7": "Min separation (CBF)", "M1": "Manual dispatch",
                   "M2": "Fire on the way to M", "X1": "Pass by a hovering UAV"}
@@ -5920,11 +6307,11 @@ class DemoSuite(UavSuite):
             return min(ts) if ts else None
 
         def resolved_at(x, y, r):
-            for e in ev_now.values():
-                if GcsPipeline.near(e, x, y, r) and e.get("state") in ("AWAITING_REVIEW", "RESOLVED"):
-                    ts = [closed_time(int(t)) for t in e.get("task_ids") or [] if int(t)]
-                    ts = [t for t in ts if t]
-                    return max(ts) if ts else t_end
+            e = GcsPipeline.nearest_event(ev_now.values(), x, y, r)   # 自己的事件（最近的那個，2026-12-09）
+            if e and e.get("state") in ("AWAITING_REVIEW", "RESOLVED"):
+                ts = [closed_time(int(t)) for t in e.get("task_ids") or [] if int(t)]
+                ts = [t for t in ts if t]
+                return max(ts) if ts else t_end
             return None
         for f in plan["fires"]:
             if "x" in f and not f.get("handled_t"):
@@ -5984,10 +6371,11 @@ class DemoSuite(UavSuite):
             et = ev.get("event_type", "")
             tag = next((f["name"] for f in plan["fires"] if et == "fire" and "x" in f and
                         GcsPipeline.near(ev, f["x"], f["y"], 4.0)), None) or \
-                next((r["name"] for r in plan.get("requests") or [] if et == "inspection_request" and
-                      GcsPipeline.near(ev, r["x"], r["y"], 3.0)), None) or \
+                (min(((math.hypot(float(pos.get("x", 1e9)) - r["x"], float(pos.get("y", 1e9)) - r["y"]), r["name"])
+                      for r in plan.get("requests") or [] if et.endswith("inspection_request") and
+                      GcsPipeline.near(ev, r["x"], r["y"], 3.0)), default=(0, None))[1]) or \
                 (next(iter(intr)) if et == "perimeter_intrusion" and intr else eid)
-            prio = {"fire": 0, "perimeter_intrusion": 0, "inspection_request": 2}.get(et, 1)
+            prio = 2 if et.endswith("inspection_request") else {"fire": 0, "perimeter_intrusion": 0}.get(et, 1)
             for role, tid in zip(ev.get("roles") or [], ev.get("task_ids") or []):
                 tid = int(tid)
                 if not tid:
@@ -6123,9 +6511,15 @@ def main():
     ap.add_argument("--delay", type=int, default=50)
     ap.add_argument("--jitter", type=int, default=30)
     ap.add_argument("--hold", type=float, default=10.0)
+    ap.add_argument("--soak", type=float, default=0.0,
+                    help="demo：從開始算滿這麼多秒才檢查（完整系統的 UDP 丟包量測，2026-12-11）")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--speed", type=float, default=3.0)
     ap.add_argument("--no-record", action="store_true")
+    ap.add_argument("--no-video", action="store_true",
+                    help="demo：跑完不做影片（2D 動畫、加標籤、放大、相機合成；2026-12-10）。gazebo.mp4 照錄，只要測試結果時用")
+    ap.add_argument("--headless", action="store_true",
+                    help="demo：不開 Gazebo 視窗（2026-12-10）；錄影是伺服器的俯瞰攝影機，照常錄。用來降低負載")
     ap.add_argument("--interactive", action="store_true",
                     help="demo：起飛後在 terminal 手動插入任務點、起火點（t、tf、f；h 看說明）")
     ap.add_argument("--no-patrol", action="store_true",
@@ -6198,7 +6592,7 @@ def main():
         for pat in (env.node_pattern(vid), env.cfg["uav"]["stop_pattern"], "onboard_person_sim.py"):
             if env.running(env.uav(vid), pat):
                 busy.append((env.uav(vid), pat))
-    for pat in ("bin/px4 -i", "gz[ ]sim", "parameter_bridge", "ros_bridge.py", "fake_dog.py", "fake_nav_body.py", "nav2_up.sh", "nav2_dog.launch",
+    for pat in ("bin/px4 -i", "gz[ ]sim", "parameter_bridge", "ros_bridge.py", "fake_dog.py", "fake_nav_body.py", "nav2_up.sh", "nav2_dog.launch", "gz_rtf.sh", "lib/task_manager/tf_throttle",
                 "record_cameras.py"):
         if env.running(env.sim(), pat):
             busy.append((env.sim(), pat))
@@ -6209,7 +6603,8 @@ def main():
             if env.running(env.cfg["group"]["container"], pat):
                 busy.append((env.cfg["group"]["container"], pat))
     dog = env.cfg.get("dog")
-    for pat in ((dog["stop_pattern"], dog.get("bt_stop_pattern")) if dog else ()):
+    # nav2_up.sh、Nav2（2026-12-11 起在 dog 容器）也算
+    for pat in ((dog["stop_pattern"], dog.get("bt_stop_pattern"), "nav2_up.sh", dog.get("nav2_stop_pattern")) if dog else ()):
         for dc in env.dog_containers():
             if pat and env.running(dc, pat):
                 busy.append((dc, pat))
@@ -6252,6 +6647,9 @@ def main():
             scenario["_file"] = os.path.basename(path)
         suite = DemoSuite(env, run, only, args.hold, seed, args.speed, not args.no_record, args.fire_mode, scenario,
                           args.interactive, args.area, not args.no_patrol)
+        suite.headless = args.headless
+        suite.no_video = args.no_video
+        suite.soak = args.soak
     elif args.suite == "group":
         seed = args.seed if args.seed is not None else int(time.time()) % 10000
         suite = GroupSuite(env, run, only, seed)
@@ -6261,6 +6659,8 @@ def main():
         suite.run_all()
     finally:
         run.quit()
+        if getattr(suite, "udp_proc", None) and suite.udp_proc.poll() is None:   # 中途停掉時 udp_sampler 不要留著
+            suite.udp_proc.terminate()
         for vid in env.ids:
             env.pkill(env.uav(vid), env.node_pattern(vid))
             if args.suite in ("uav", "demo"):
@@ -6282,10 +6682,13 @@ def main():
                 # → 等它真的結束（pkill_hard：3 s 後還在就 SIGKILL）
                 for pat in ("nav2_up.sh", dog.get("nav2_stop_pattern"), dog.get("nav2_node_pattern")):
                     if pat:
-                        env.pkill_hard(env.sim(), pat, wait=8.0)
+                        # 2026-12-11 起 Nav2 在 dog 容器；sim 也清（舊的輪次、nav2exp.sh 留下的）
+                        for c in [env.sim()] + list(env.dog_containers()):
+                            env.pkill_hard(c, pat, wait=8.0)
             # px4_start 的 stdin（tail -f /dev/null）：不關的話每跑一次留一個（2026-10-13 前用 sleep infinity，
             # 一直累積；而且容器的主程序也是 sleep infinity，不能用它比對）
-            for pat in ("bin/px4 -i", "gz[ ]sim", "parameter_bridge", "tail -f /dev/null", "record_cameras.py"):
+            for pat in ("bin/px4 -i", "gz[ ]sim", "parameter_bridge", "tail -f /dev/null", "record_cameras.py", "gz_rtf.sh",
+                        "lib/task_manager/tf_throttle"):
                 env.pkill_hard(env.sim(), pat)
         if args.suite == "group":
             suite.stop_gateway()

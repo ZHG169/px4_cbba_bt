@@ -27,7 +27,8 @@
 //   takeoff_on_start（true：開機就起飛到巡檢高度，和舊 BT 一樣；false：停在地上，第一個要飛的步驟才起飛）、
 //   inspect_duration（5）、wait_duration（5）、timeout_margin（30）、fire_tag（101；0 = 不看火）、feedback_period（0.5 s）、
 //   zones_file（patrol 的 area、禁飛區〔no_entry 含 uav，2026-12-08：所有移動都繞開〕；預設環境變數 CBBA_SITE_DIR/zones.geojson）、
-//   nofly_clearance（1 m：繞行的角落、目標在禁飛區裡時停的點離邊線多遠）、track_lost_s（5）、
+//   nofly_clearance（1 m：繞行的角落、目標在禁飛區裡時停的點離邊線多遠）、battery_return_offboard（true：低電量自己飛回起降點
+//   上空再降落；false：PX4 RTL）、track_lost_s（5）、
 //   platform_state_period（1 s）、detection_period（0.5 s：看得到的火多久再送一次 Detection）
 #include <algorithm>
 #include <atomic>
@@ -110,6 +111,8 @@ public:
     }
     flight_ = std::make_unique<UavFlight>(*ctx_, platform_->altitude(), min_battery, return_home_delay);
     flight_->setStayLanded(!takeoff_on_start);
+    // 低電量返航（2026-12-09）：自己維持巡檢高度飛回起降點（避碰、禁飛區繞行）再降落；false = 交給 PX4 的 RTL（爬到 30 m、直線）
+    flight_->setOffboardReturn(declare_parameter<bool>("battery_return_offboard", true));
     executor_ = std::make_unique<UavStepExecutor>(*ctx_, *flight_, sc);
     executor_->setTargetProvider([this](std::uint16_t id) -> std::optional<Vec3> {
         const auto it = presence_.find(id);

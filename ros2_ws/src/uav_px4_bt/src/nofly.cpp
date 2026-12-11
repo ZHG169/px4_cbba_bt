@@ -74,6 +74,42 @@ std::string NoFlyRouter::zoneAt(double x, double y) const
   return {};
 }
 
+Vec3 NoFlyRouter::limitVelocity(const Vec3 & pos, const Vec3 & vel, double horizon, double margin,
+  std::string * zone) const
+{
+  Vec3 v = vel;
+  for (const NoFlyBox & b : zones_) {
+    if (inside(b, pos.x, pos.y)) {
+      continue;
+    }
+    const NoFlyBox m = inflate(b, margin);
+    const double ax = pos.x + v.x * horizon, ay = pos.y + v.y * horizon;
+    if (!inside(m, ax, ay) && !crosses(m, pos.x, pos.y, ax, ay)) {
+      continue;
+    }
+    // 從外面看，自己在哪一面外（x 方向還是 y 方向離得遠就是那一面）；拿掉朝那一面的分量
+    const double dx = std::max(b.x0 - pos.x, pos.x - b.x1);
+    const double dy = std::max(b.y0 - pos.y, pos.y - b.y1);
+    if (dx >= dy) {
+      if (pos.x < b.x0 && v.x > 0.0) {
+        v.x = 0.0;
+      } else if (pos.x > b.x1 && v.x < 0.0) {
+        v.x = 0.0;
+      }
+    } else {
+      if (pos.y < b.y0 && v.y > 0.0) {
+        v.y = 0.0;
+      } else if (pos.y > b.y1 && v.y < 0.0) {
+        v.y = 0.0;
+      }
+    }
+    if (zone != nullptr) {
+      *zone = b.id;
+    }
+  }
+  return v;
+}
+
 Vec3 NoFlyRouter::clamp(const Vec3 & goal, std::string * zone) const
 {
   Vec3 p = goal;
@@ -81,7 +117,8 @@ Vec3 NoFlyRouter::clamp(const Vec3 & goal, std::string * zone) const
   for (int iter = 0; iter < 4; ++iter) {
     const NoFlyBox * hit = nullptr;
     for (const NoFlyBox & b : zones_) {
-      if (inside(inflate(b, 0.5 * clearance_), p.x, p.y)) {
+      // 離邊線不到 clearance 的目標也移出去（2026-12-09：observer 的站點在邊線外 0.5 m，停下時衝過頭 0.1 m 進到禁飛區）
+      if (inside(inflate(b, clearance_ - 0.05), p.x, p.y)) {
         hit = &b;
         break;
       }
@@ -117,13 +154,18 @@ NoFlyRoute NoFlyRouter::route(const Vec3 & from, const Vec3 & goal) const
     return out;
   }
   const double h = 0.5 * clearance_;
-  // 擋路的區域：外加 h；自己在裡面的那一區不擋（要能飛出去）
-  std::vector<NoFlyBox> walls;
+  // 擋路的區域：外加 h。真的在禁飛區裡的那一區不擋（要能飛出去）；在外加的那一圈裡（禁飛區外、但不到 h）時照樣擋，
+  // 只是外加縮到自己的位置以內（2026-12-09：停在邊線外 0.5 m 的無人機被當成「在裡面」，那一區不擋，直接穿過整個禁飛區）
+  std::vector<NoFlyBox> walls, raws;   // 擋路的範圍、禁飛區本身（角落從本身外加 clearance）
   for (const NoFlyBox & b : zones_) {
-    const NoFlyBox w = inflate(b, h);
-    if (!inside(w, from.x, from.y)) {
-      walls.push_back(w);
+    if (inside(b, from.x, from.y)) {
+      continue;
     }
+    const double dx = std::max({b.x0 - from.x, from.x - b.x1, 0.0});
+    const double dy = std::max({b.y0 - from.y, from.y - b.y1, 0.0});
+    const double gap = std::max(dx, dy);      // 離禁飛區多遠（外面，軸對齊的距離）
+    walls.push_back(inflate(b, std::min(h, std::max(0.0, gap - 0.05))));
+    raws.push_back(b);
   }
   const auto clear = [&walls](double ax, double ay, double bx, double by, std::string * id) {
       for (const NoFlyBox & w : walls) {
@@ -144,8 +186,8 @@ NoFlyRoute NoFlyRouter::route(const Vec3 & from, const Vec3 & goal) const
   // 可視圖：起點、終點、每個擋路區域外加 clearance 的四個角（落在別的區域裡的不用）
   struct Node { double x, y; };
   std::vector<Node> nodes{{from.x, from.y}, {goal.x, goal.y}};
-  for (const NoFlyBox & w : walls) {
-    const NoFlyBox c = inflate(w, clearance_ - h);
+  for (const NoFlyBox & raw : raws) {
+    const NoFlyBox c = inflate(raw, clearance_);
     for (const Node & k : {Node{c.x0, c.y0}, Node{c.x1, c.y0}, Node{c.x1, c.y1}, Node{c.x0, c.y1}}) {
       bool ok = true;
       for (const NoFlyBox & o : walls) {
