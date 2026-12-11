@@ -114,6 +114,7 @@ AGENT_STATE 的 flight_state_valid、armed、offboard、landed 在 2026-10-12 �
 | 參數 | 預設 | SITL（`cbba_uav.sh`） | 說明 |
 |---|---|---|---|
 | `safety_reserve` | 20 % | 20 | 做完整條路徑並返航後至少要剩這麼多，否則不出價。PX4 的低電量警告 `BAT_LOW_THR` 是 15%，多留 5% 給估計誤差 |
+| `must_return` | true | true | 做完要回返航點：耗電算回程（2026-12-11 起照 `platforms.yaml` 的 `must_return`，參數優先）；false 時只算去程與執行 |
 | `energy_per_meter` | 0.5 %/m | 0.022 | 每公尺耗電。**預設值是舊測試值**，刻意放大到 100 m 的場地也碰得到電量限制（滿電只能飛 200 m），和真實的多旋翼差 20 倍以上 |
 | `hover_energy_per_sec` | 0.2 %/s | 0.111 | 現場懸停（任務的 `duration_sec`）每秒耗電 |
 | `cruise_speed` | 5.0 m/s | 5.0 | 估到達時間用（再乘 `speed_margin` 0.8）。**要和執行者實際的速度一致** |
