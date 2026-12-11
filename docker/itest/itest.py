@@ -3075,6 +3075,9 @@ class UavSuite(Suite):
                      **(stack_env or {}), **env.spawn_env(), "EXECUTOR": env.executor}
         # 場域（2026-12-08）：有 site-config/<場景> 時無人機也給（狗、閘道本來就給）——cbba_node 照區域出價（禁飛區裡的
         # 任務不出價）、uav_adapter 讀禁飛區、路上繞開（nofly.hpp）
+        # 相機橋接（2026-12-11，gz_camera_bridge.sh 在 uav 容器）：要知道 Gazebo 的世界名稱
+        if world:
+            stack_env.setdefault("CBBA_WORLD", world)
         if world and os.path.isdir(os.path.join(HERE, "..", "..", "site-config", world)):
             stack_env.setdefault("CBBA_SITE_DIR", f"{env.repo}/site-config/{world}")
             stack_env.setdefault("CBBA_REGISTRY_DIR", env.reg(f"{env.repo}/registry"))
@@ -5802,8 +5805,10 @@ class DemoSuite(UavSuite):
             return
         # 各台的下視相機（掃 AprilTag 的那台）也錄下來，最後和 gazebo.mp4 並排成 demo_cameras.mp4（2026-10-19）
         if self.record:
-            env.exec(env.sim(), f"exec python3 {env.repo}/docker/itest/record_cameras.py {run.cout} "
-                     f"--ids {' '.join(str(v) for v in ids)}", detach=True, log=f"{run.cout}/record_cameras.log")
+            # 2026-12-11 起各台在自己的 uav 容器錄（影像只在機內走 DDS；在 sim 訂 Gazebo 的相機會讓 PX4 的 XRCE 連線壞掉）
+            for vid in ids:
+                env.exec(env.uav(vid), f"exec python3 {env.repo}/docker/itest/record_cameras.py {run.cout} --ids {vid}",
+                         detach=True, log=f"{run.cout}/record_cameras_uav{vid}.log")
         # 狗：Gazebo 替身＋執行者在 sim、cbba_node 在 dog.container（要在 mesh 上），和無人機的 cbba_node 同時開始。
         # 2026-11-30 起機隊固定全員上場（使用者：情境檔只提供今天發生什麼，不限制規劃器用哪一套）——原本只有情境有火
         # 才放狗，只有入侵的情境全隊沒有狗、角色全部 NO_CAPABLE
@@ -6165,6 +6170,8 @@ class DemoSuite(UavSuite):
         run.sleep(self.hold)
         rec_end = time.time()
         env.pkill(env.sim(), "record_cameras.py")
+        for vid in ids:
+            env.pkill(env.uav(vid), "record_cameras.py")
         rec_stop = None
         if recording:
             self.gz_record(False)
@@ -6589,7 +6596,7 @@ def main():
     # 已經有在跑的東西時先停下來（避免打斷使用者正在做的事）
     busy = []
     for vid in env.ids:
-        for pat in (env.node_pattern(vid), env.cfg["uav"]["stop_pattern"], "onboard_person_sim.py"):
+        for pat in (env.node_pattern(vid), env.cfg["uav"]["stop_pattern"], "onboard_person_sim.py", "_camera_bridge( |$)"):
             if env.running(env.uav(vid), pat):
                 busy.append((env.uav(vid), pat))
     for pat in ("bin/px4 -i", "gz[ ]sim", "parameter_bridge", "ros_bridge.py", "fake_dog.py", "fake_nav_body.py", "nav2_up.sh", "nav2_dog.launch", "gz_rtf.sh", "lib/task_manager/tf_throttle",
@@ -6666,6 +6673,8 @@ def main():
             if args.suite in ("uav", "demo"):
                 env.pkill(env.uav(vid), env.cfg["uav"]["stop_pattern"])
                 env.pkill(env.uav(vid), "onboard_person_sim.py")
+                env.pkill(env.uav(vid), "_camera_bridge( |$)")      # 2026-12-11 起相機橋接在 uav 容器
+                env.pkill(env.uav(vid), "record_cameras.py")
         if args.suite in ("uav", "demo"):
             dog = env.cfg.get("dog")
             if dog:

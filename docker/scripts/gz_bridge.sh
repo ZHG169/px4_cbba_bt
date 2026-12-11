@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # ============================================================
-#  [sim 容器] Gazebo → ROS 2：模擬時鐘 /clock，以及每台無人機的下視相機
+#  [sim 容器] Gazebo → ROS 2：模擬時鐘 /clock（以及舊的做法：每台無人機的下視相機）
 #
-#  用法：gz_bridge.sh                 /clock＋uav1..UAV_COUNT 的相機
-#        CAMERA=0 gz_bridge.sh        只送 /clock
+#  2026-12-11 起相機改在各台 uav 容器橋（gz_camera_bridge.sh，cbba_uav.sh 一起開；docs/sim_architecture_plan.md 3.2）：
+#  影像只在機內走 DDS。這裡預設只送 /clock。
+#
+#  用法：gz_bridge.sh                 只送 /clock
+#        CAMERA=1 gz_bridge.sh        舊的做法：/clock＋uav1..UAV_COUNT 的相機都從 sim 送（這時 cbba_uav.sh 要 CAMERA_BRIDGE=0）
 #        gz_bridge.sh -p use_sim_time:=true   之後的參數是 parameter_bridge 的 ROS 參數
 #
 #  相機（機型要有 mono_cam，例如 gz_x500_mono_cam_down）：
@@ -27,7 +30,7 @@ cat > "${CONFIG}" <<EOF
   direction: GZ_TO_ROS
 EOF
 
-if [ "${CAMERA:-1}" = "1" ]; then
+if [ "${CAMERA:-0}" = "1" ]; then
     WORLD=""
     for _ in $(seq 1 30); do
         WORLD="$(gz topic -l 2>/dev/null | grep -m 1 -E '^/world/[^/]+/clock$' | sed -E 's#^/world/([^/]+)/clock$#\1#' || true)"

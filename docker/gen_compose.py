@@ -86,6 +86,17 @@ DOG_NET = f"{base}.20.0/24"
 DOG_SIM_WIRE = f"{base}.20.2"
 
 
+# Gazebo 的通道（gz-transport，2026-12-11，docs/sim_architecture_plan.md 3.2）：sim 和每台無人機共用一條 <base>.30.0/24。
+# 相機畫面（之後還有 PX4 ↔ Gazebo）從 sim 的 Gazebo 直接送到 uavK 的相機橋接；每台各一條的線材是不同網段，Gazebo 只公告一個位址，
+# 所以要一條大家都在的網路。不放進 DDS 的白名單（LOCAL_IPS），DDS 照舊只走線材
+GZ_NET = f"{base}.30.0/24"
+GZ_SIM = f"{base}.30.2"
+
+
+def gz_uav(i):
+    return f"{base}.30.{10 + i}"
+
+
 def dog_wire(k):
     return f"{base}.20.{10 + k}"
 
@@ -118,6 +129,7 @@ w(f"""# ============================================================
 #       ├─ sim_uav2_net ─ uav2 ─┼─ mesh_net (tc) ─ gcs
 #       ├─ ...                  ┤
 #       └─ sim_dog_net ── dog1…K ┘  （DOG_COUNT > 0 時，所有狗共用一條線）
+#  sim ─── sim_gz_net ─── uav1…N     （Gazebo 的 gz-transport：相機畫面；不走 DDS）
 # ============================================================
 name: ${{COMPOSE_PROJECT_NAME:-cbba_bt}}
 
@@ -136,6 +148,8 @@ x-common-env: &common-env
   RMW_IMPLEMENTATION: rmw_fastrtps_cpp
   FASTRTPS_DEFAULT_PROFILES_FILE: /tmp/cbba_fastdds.xml
   FASTDDS_DEFAULT_PROFILES_FILE: /tmp/cbba_fastdds.xml
+  # Gazebo 的 partition（2026-12-11）：預設是「主機名稱:使用者」，每個容器不同、彼此看不到；統一才能跨容器
+  GZ_PARTITION: cbba
   # cbba_node 的程序鎖（同一機號只能跑一個）：所有容器共用主機的 /tmp/cbba_locks
   CBBA_LOCK_DIR: /run/cbba
 
@@ -159,7 +173,7 @@ services:
     environment:
       <<: [*common-env, *gui-env]
       CBBA_ROLE: sim
-      GZ_IP: 127.0.0.1
+      GZ_IP: {GZ_SIM}
       LOCAL_IPS: {ips([sim_wire(i) for i in uavs] + ([DOG_SIM_WIRE] if n_dog else []))}
       PEER_IPS: {ips([uav_wire(i) for i in uavs] + [dog_wire(k) for k in dogs])}
       UAV_AGENT_IPS: {ips(uav_wire(i) for i in uavs)}
@@ -176,6 +190,9 @@ for i in uavs:
 if n_dog:
     w(f"""      sim_dog_net:
         ipv4_address: {DOG_SIM_WIRE}
+""")
+w(f"""      sim_gz_net:
+        ipv4_address: {GZ_SIM}
 """)
 
 for i in uavs:
@@ -207,6 +224,7 @@ for i in uavs:
       MESH_IP: {uav_mesh(i)}
       LOCAL_IPS: {ips([uav_wire(i), uav_mesh(i)] if dds_over_mesh else [uav_wire(i)])}
       PEER_IPS: {ips([sim_wire(i)] + others + [gcs_mesh] if dds_over_mesh else [sim_wire(i)])}
+      GZ_IP: {gz_uav(i)}
     volumes:
       - ..:/home/ncrl/CBBA_BT
       - /tmp/cbba_locks:/run/cbba
@@ -215,6 +233,8 @@ for i in uavs:
         ipv4_address: {uav_wire(i)}
       mesh_net:
         ipv4_address: {uav_mesh(i)}
+      sim_gz_net:
+        ipv4_address: {gz_uav(i)}
 """)
 
 for k in dogs:
@@ -297,6 +317,13 @@ if n_dog:
     ipam:
       config:
         - subnet: {DOG_NET}
+""")
+
+w(f"""  sim_gz_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: {GZ_NET}
 """)
 
 OUT_FILE.write_text("".join(out), encoding="utf-8")

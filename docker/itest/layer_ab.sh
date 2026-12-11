@@ -5,10 +5,11 @@
 #  不改任何設定（DDS 緩衝區、QoS 都照現在），依序加上一層、每層量 LAYER_SEC 秒（累加，前一層不關）：
 #    L1   三隻狗的 Nav2（各自的 dogK 容器，2026-12-11 起）＋方塊身體（sim），nav2_stress.py 在 dogK 直接對 Nav2 下目標
 #         （代替狗 BT 的 GoTo；狗 BT 這裡不開）
-#    L2   相機 publisher：Gazebo（yard、不開視窗）＋PX4 SITL ×3＋各 uav 容器的 XRCE agent＋gz_bridge.sh（影像 lazy：沒人訂就不送）
+#    L2   相機 publisher：Gazebo（yard、不開視窗）＋PX4 SITL ×3＋各 uav 容器的 XRCE agent＋相機橋接
+#         （2026-12-11 起在各 uav 容器：gz_camera_bridge.sh；sim 的 gz_bridge.sh 只送 /clock；影像 lazy：沒人訂就不送）
 #    L3   影像辨識 subscriber：各 uav 容器的 fire_detector_node＋image_probe.py（量 Hz、頻寬、延遲）
 #    L4   event_manager＋閘道（cbba_gcs）＋固定監視器模擬 fixed_camera.py＋各台的 cbba_node（participate always）＋注入 6 個任務
-#    L4R  加上 itest 錄影時的影像訂閱（sim 的 record_cameras.py，三台下視相機）
+#    L4R  加上 itest 錄影時的影像訂閱（record_cameras.py；2026-12-11 起在各台 uav 容器錄自己的相機）
 #  之後（ABL=1）在全開的狀態逐一停掉一個來源、各量 ABL_SEC 秒（量完再開回來）：
 #    A0 全開（對照）、A1 固定監視器、A2～A4 uavK 的影像訂閱（fire_detector＋探針）、A5 錄影訂閱、A6～A8 dogK（Nav2＋身體＋壓測）
 #  「完整系統」是 itest demo（test.sh 的 full），它的 L1 也會記各容器的 RcvbufErrors 增量與丟包的程式。
@@ -73,7 +74,7 @@ kill_hard() {
 BUSY=(
     "cbba_sim|bin/px4 -i|gz[ ]sim|parameter_bridge|nav2_dog[.]launch|fake_nav_body[.]py|record_cameras[.]py|nav2_up[.]sh"
 )
-for k in 0 1 2; do BUSY+=("cbba_uav$((k + 1))|cbba_node|fire_detector|MicroXRCEAgent|uav_adapter|image_probe[.]py"); done
+for k in 0 1 2; do BUSY+=("cbba_uav$((k + 1))|cbba_node|fire_detector|MicroXRCEAgent|uav_adapter|image_probe[.]py|camera_bridge"); done
 for c in "${DOG_C[@]}"; do BUSY+=("${c}|cbba_node|task_manager_node|dog_adapter[.]py|nav2_up[.]sh|nav2_dog[.]launch|nav2_stress[.]py"); done
 BUSY+=("cbba_gcs|gcs_cbba_node|event_manager|fixed_camera[.]py")
 busy=0
@@ -94,7 +95,7 @@ done
 stop_all() {
     say "全部關掉"
     for c in cbba_uav1 cbba_uav2 cbba_uav3; do
-        kill_hard "${c}" "image_probe[.]py|__node:=uav[0-9]_fire_detector|__node:=uav[0-9]_cbba_node|MicroXRCEAgent|xrce_agent[.]sh"
+        kill_hard "${c}" "image_probe[.]py|__node:=uav[0-9]_fire_detector|__node:=uav[0-9]_cbba_node|MicroXRCEAgent|xrce_agent[.]sh|gz_camera_bridge[.]sh|__node:=uav[0-9]_camera_bridge|record_cameras[.]py"
     done
     for c in "${DOG_C[@]}"; do
         kill_hard "${c}" "__node:=v60[a-z0-9_]*_cbba_node|nav2_up[.]sh|nav2_stress[.]py"
@@ -181,7 +182,9 @@ stop_uav_sub() {
     kill_hard "cbba_uav${k}" "__node:=uav${k}_fire_detector|image_probe[.]py"
 }
 start_record() {
-    cx cbba_sim record_cameras.log "exec python3 ${CREPO}/docker/itest/record_cameras.py ${COUT} --ids 1 2 3"
+    for k in "${UAVS[@]}"; do      # 2026-12-11 起各台在自己的 uav 容器錄
+        cx "cbba_uav${k}" "record_cameras_uav${k}.log" "exec python3 ${CREPO}/docker/itest/record_cameras.py ${COUT} --ids ${k}"
+    done
 }
 start_fixed_cam() {
     cx cbba_gcs fixed_camera.log "exec python3 ${CREPO}/docker/itest/fixed_camera.py --hz 2.0 --world ${COUT}/world_now.json \
@@ -216,7 +219,8 @@ done
 sleep 3
 for k in 2 3; do cx cbba_sim "px4_${k}.log" "tail -f /dev/null | px4_sitl.sh ${k}" "${SPAWN_ENV[@]}" -e HEADLESS=1; sleep 2; done
 sleep 20
-cx cbba_sim gz_bridge.log "exec gz_bridge.sh"
+cx cbba_sim gz_bridge.log "exec gz_bridge.sh"         # 只送 /clock（2026-12-11 起）
+for k in "${UAVS[@]}"; do cx "cbba_uav${k}" "camera_bridge_uav${k}.log" "exec gz_camera_bridge.sh ${k}" -e CBBA_WORLD=yard; done
 sleep 20
 window L2 "${LAYER_SEC}"
 
@@ -268,7 +272,7 @@ sleep 15
 window L4 "${LAYER_SEC}"
 
 # ================= L4R：加上錄影的影像訂閱 =================
-say "L4R：sim 的 record_cameras.py（三台下視相機）"
+say "L4R：record_cameras.py（各台 uav 容器錄自己的相機）"
 start_record
 sleep 10
 window L4R "${LAYER_SEC}"
@@ -288,7 +292,8 @@ if [ "${ABL}" = 1 ]; then
         start_uav_sub "$i"; sleep 10
     done
     say "A5：停錄影訂閱"
-    kill_hard cbba_sim "record_cameras[.]py"; sleep 5
+    kill_hard cbba_sim "record_cameras[.]py"
+    for k in "${UAVS[@]}"; do kill_hard "cbba_uav${k}" "record_cameras[.]py"; done; sleep 5
     window A5_no_record "${ABL_SEC}"
     start_record; sleep 5
     for i in 0 1 2; do

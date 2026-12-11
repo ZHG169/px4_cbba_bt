@@ -49,3 +49,10 @@ RUN apt-get update \
       ros-jazzy-nav2-behaviors ros-jazzy-nav2-bt-navigator ros-jazzy-nav2-lifecycle-manager \
       ros-jazzy-nav2-costmap-2d \
  && rm -rf /var/lib/apt/lists/*
+
+# 無人機的相機橋接在機上（2026-12-11，docs/sim_architecture_plan.md 3.2）：Gazebo（sim）→ gz-transport（sim_gz_net）→
+# uavK 容器的 ros_gz_bridge → /uavK/camera/*；影像只在機內走 DDS，跨容器的只有 Gazebo 的通道（docker/scripts/gz_camera_bridge.sh）。
+# PIL、numpy：itest 的錄影（record_cameras.py）在各台 uav 容器錄自己的相機
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ros-jazzy-ros-gz-bridge python3-pil python3-numpy \
+ && rm -rf /var/lib/apt/lists/*

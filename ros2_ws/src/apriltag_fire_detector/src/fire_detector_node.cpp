@@ -135,7 +135,8 @@ public:
             odom_rx_ = steadyNow();
           }
         });
-    image_sub_ = create_subscription<Image>(prefix + "/camera/image_raw", rclcpp::SensorDataQoS(),
+    // 影像只要最新的一張（2026-12-11）：BEST_EFFORT＋KEEP_LAST(1)，和相機橋接（gz_camera_bridge.sh）一樣；處理不及時舊的直接丟
+    image_sub_ = create_subscription<Image>(prefix + "/camera/image_raw", rclcpp::SensorDataQoS().keep_last(1),
         [this](Image::ConstSharedPtr m) {onImage(*m);});
     RCLCPP_INFO(get_logger(), "uav%d：影像 %s/camera/image_raw → %s/fire_detection；tag36h11、邊長 %.2f m、"
       "min_margin %.0f、視窗 %.1f s", agent_id, prefix.c_str(), prefix.c_str(), tag_size, min_margin_, window_sec_);

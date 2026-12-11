@@ -14,13 +14,15 @@
 #                   uav_px4_bt/uav_adapter（唯一控制 PX4：起飛、避碰、待命、返航、降落、看火發 Detection）
 #                   ＋ uav_px4_bt/uav_task_manager_node（正式 BT：伯宇的 task_manager 骨架＋ExecuteStep，樹 trees/uav_mission.xml；
 #                   current_task.spec 的 steps 一步一步交給 adapter；mode 由它決定，bridge 照抄）
-#                   ＋ apriltag_fire_detector/fire_detector_node（要先在 sim 執行 gz_bridge.sh 送相機影像）
+#                   ＋ apriltag_fire_detector/fire_detector_node（影像來自這個容器的 gz_camera_bridge.sh，2026-12-11 起由這裡一起開）
 #    adapter        只有 uav_adapter ＋ fire_detector_node；mode 由 bridge 自己判斷（在空中、巡檢高度、offboard 才 AUTO）
 #
 #  能量模型對齊 PX4 的模擬電池（px4_sitl.sh 設 SIM_BAT_DRAIN）：模擬電池依時間耗電，cbba_node 用 endurance_s 換算
 #    懸停每秒 = 100 / SIM_BAT_DRAIN（%）、每公尺 = 懸停每秒 / CBBA_SPEED（2026-11-15 起換算搬進 cbba_node，這裡只傳續航）。
 #  PATROL_FILE=<yaml>：無人機的例行巡邏路線（2026-11-26；points: [[x, y], …] 或 [{name, x, y}, …]、dwell_s、altitude_m；
 #    起點依機號錯開）。沒給 = 沒任務時待命（飛回起降點上空）。
+#  相機（2026-12-11，docs/sim_architecture_plan.md 3.2）：這台的下視相機橋接 gz_camera_bridge.sh 在這個容器（照實機，影像不出機上）；
+#    世界名稱 CBBA_WORLD（預設 yard，要和 sim 開的世界一樣）；CAMERA_BRIDGE=0 不開（例如 sim 還在用舊的 gz_bridge.sh 橋三台）。
 #  CBBA_START_GATE=<檔案>：cbba_node 等這個檔案出現才啟動（其他節點照常，飛機照常起飛）；itest demo 用來讓全隊同時開始。
 #  CBBA_TAKEOFF_GATE=<檔案>：BT 等這個檔案出現才啟動（才解鎖起飛）；itest demo 用來讓全隊同時起飛。
 #  CBBA_SPEED（預設 0.5 m/s，2026-10-24 從 5 改）、CBBA_ALTITUDE（預設 5 m；yard 場景用 8 m）同時給 cbba_node 和執行者，
@@ -65,6 +67,7 @@ cleanup() {
     pkill -f "__node:=uav${UAV_ID}_task_manager( |$)" 2>/dev/null
     pkill -f "__node:=uav${UAV_ID}_adapter( |$)" 2>/dev/null
     pkill -f "__node:=uav${UAV_ID}_fire_detector( |$)" 2>/dev/null
+    pkill -f "__node:=uav${UAV_ID}_camera_bridge( |$)" 2>/dev/null
     kill "${PIDS[@]}" 2>/dev/null
     wait 2>/dev/null
 }
@@ -131,6 +134,10 @@ if [ "${EXECUTOR}" = task_manager ]; then
     fi
     ros2 run uav_px4_bt uav_task_manager_node --ros-args -r __node:="uav${UAV_ID}_task_manager" \
         --params-file "${BT_PARAMS}" -p agent_id:="${UAV_ID}" ${PATROL_FILE:+-p patrol_file:="${PATROL_FILE}"} 2>&1 | prefix bt &
+    PIDS+=($!)
+fi
+if [ "${CAMERA_BRIDGE:-1}" = 1 ]; then
+    gz_camera_bridge.sh "${UAV_ID}" 2>&1 | prefix cam &
     PIDS+=($!)
 fi
 ros2 run apriltag_fire_detector fire_detector_node --ros-args -r __node:="uav${UAV_ID}_fire_detector" \

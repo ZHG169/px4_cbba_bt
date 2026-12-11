@@ -3,8 +3,9 @@
 #  無人機 BT 改走 uav_adapter 的 SITL 測試（2026-11-26，docs/uav_adapter_plan.md 第 3 節；S1～S8 一次跑完）
 #
 #  前置（照順序）：
-#    uav1 容器：CBBA_SPEED=2.0 cbba_uav.sh            （預設 EXECUTOR=task_manager：adapter＋BT＋火警偵測＋bridge＋cbba_node）
-#    sim 容器 ：CBBA_WORLD=fire_site px4_sitl.sh 1、gz_bridge.sh（火的 tag 101 在 (14, −6)）
+#    uav1 容器：CBBA_WORLD=fire_site CBBA_SPEED=2.0 cbba_uav.sh            （預設 EXECUTOR=task_manager：adapter＋BT＋火警偵測＋bridge＋cbba_node）
+#    sim 容器 ：CBBA_WORLD=fire_site px4_sitl.sh 1、gz_bridge.sh（火的 tag 101 在 (14, −6)；2026-12-11 起相機由 cbba_uav.sh
+#               的 gz_camera_bridge.sh 在 uav 容器橋，要給 CBBA_WORLD；gz_bridge.sh 只送 /clock）
 #  然後在 uav1 容器另一個 terminal 執行這支（gcs 看不到 uav1 的 ROS 話題，所以閘道也起在 uav1 容器：CBBA 的 UDP 照樣走 mesh）：
 #    bash ~/CBBA_BT/ros2_ws/src/uav_px4_bt/test/uav_bt_sitl.sh
 #  gcs 容器裡已經有閘道（機號 200）在跑時先停掉（程序鎖會擋）。
@@ -135,7 +136,7 @@ if [ -z "$S1" ]; then bad "S1 注入失敗（$L/inject_S1_r1.log）"; else
   p=$(progress "$S1" | tr '\n' ' ')
   has_phase "$S1" 2 && has_phase "$S1" 3 && has_phase "$S1" 4 && [[ "$p" == *has_observation* ]] \
     && ok "S1 進度 EN_ROUTE → ARRIVED → EXECUTING（has_observation）" || bad "S1 進度：$p"
-  grep -q "label: fire" "$L/detection.txt" && ok "S1 看到火發 Detection" || bad "S1 沒有 /$NS/detection（gz_bridge.sh 有開嗎？）"
+  grep -q "label: fire" "$L/detection.txt" && ok "S1 看到火發 Detection" || bad "S1 沒有 /$NS/detection（uav1 的相機橋接 [cam] 有開嗎？CBBA_WORLD 對嗎？）"
 fi
 
 # ---------- S2 ----------
