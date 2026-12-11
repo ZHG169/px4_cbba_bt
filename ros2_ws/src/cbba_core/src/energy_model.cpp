@@ -82,7 +82,7 @@ PathEnergy pathEnergy(const AgentState & agent, const std::vector<Task> & tasks)
     result.legs.push_back(leg);
     current = task.position;
   }
-  if (!tasks.empty()) {
+  if (!tasks.empty() && agent.must_return) {
     result.return_energy = travelEnergy(distance(current, agent.home), agent.energy_per_meter);
     result.total += result.return_energy;
   }

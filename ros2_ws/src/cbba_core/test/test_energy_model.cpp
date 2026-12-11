@@ -72,6 +72,17 @@ TEST(EnergyModel, PathEnergyIncludesReturnLeg)
   EXPECT_DOUBLE_EQ(e.total, 16.0);
 }
 
+TEST(EnergyModel, NoReturnLegWhenNotRequired)
+{
+  // platforms.yaml 的 must_return: false（2026-12-11）：做完不用回返航點，耗電只算去程加執行（同上一個測試：11）
+  AgentState agent = makeAgent();
+  agent.must_return = false;
+  const std::vector<Task> tasks{makeTask(0, 2.0, 0.0, 2.0), makeTask(1, 5.0, 0.0, 4.0)};
+  const PathEnergy e = pathEnergy(agent, tasks);
+  EXPECT_DOUBLE_EQ(e.return_energy, 0.0);
+  EXPECT_DOUBLE_EQ(e.total, 11.0);
+}
+
 TEST(EnergyModel, EmptyPathCostsNothing)
 {
   AgentState agent = makeAgent();

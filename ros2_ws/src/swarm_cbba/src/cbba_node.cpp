@@ -383,6 +383,7 @@ public:
     }
     s.battery = declare_parameter<double>("battery", 100.0);
     s.safety_reserve = declare_parameter<double>("safety_reserve", s.safety_reserve);
+    s.must_return = declare_parameter<bool>("must_return", s.must_return);   // 有註冊表時預設照 platforms.yaml
     s.energy_per_meter = declare_parameter<double>("energy_per_meter", s.energy_per_meter);
     s.hover_energy_per_sec = declare_parameter<double>("hover_energy_per_sec", s.hover_energy_per_sec);
     s.cruise_speed = declare_parameter<double>("cruise_speed", s.cruise_speed);
@@ -1342,6 +1343,8 @@ private:
       };
     pick("cruise_speed", s.cruise_speed, p.cruise_speed);
     pick("safety_reserve", s.safety_reserve, p.safety_reserve);
+    // 做完要不要回返航點（2026-12-11）：原本讀進來沒用，耗電一律算回程；參數 must_return 優先
+    s.must_return = given.count("must_return") > 0 ? get_parameter("must_return").as_bool() : p.must_return;
     const bool explicit_energy = given.count("energy_per_meter") > 0 || given.count("hover_energy_per_sec") > 0;
     double endurance = p.endurance_s;
     if (given.count("endurance_s") > 0) {
@@ -1355,9 +1358,10 @@ private:
       pick("energy_per_meter", s.energy_per_meter, p.energy_per_meter);
       pick("hover_energy_per_sec", s.hover_energy_per_sec, p.hover_energy_per_sec);
     }
-    RCLCPP_INFO(get_logger(), "註冊表的平台 %s：速度 %.2f m/s、每公尺 %.4f %%、每秒 %.4f %%%s、存量 %.0f %%、bundle 上限 %zu",
+    RCLCPP_INFO(get_logger(), "註冊表的平台 %s：速度 %.2f m/s、每公尺 %.4f %%、每秒 %.4f %%%s、存量 %.0f %%、bundle 上限 %zu、%s",
       p.name.c_str(), s.cruise_speed, s.energy_per_meter, s.hover_energy_per_sec,
-      endurance > 0.0 && !explicit_energy ? "（續航換算）" : "", s.safety_reserve, p.max_bundle);
+      endurance > 0.0 && !explicit_energy ? "（續航換算）" : "", s.safety_reserve, p.max_bundle,
+      s.must_return ? "耗電算回程" : "不用回返航點");
   }
 
   // ===========================================================================

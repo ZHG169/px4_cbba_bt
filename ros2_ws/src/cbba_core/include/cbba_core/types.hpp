@@ -212,6 +212,7 @@ struct AgentState
   Vec3 home{};                      // 返航點
   double battery{100.0};            // 目前電量
   double safety_reserve{20.0};      // 安全存量：做完並返航後至少要剩這麼多
+  bool must_return{true};           // 做完要回返航點（platforms.yaml 的 must_return，2026-12-11）：false 時耗電不算回程
   double energy_per_meter{0.5};     // 每公尺耗能
   double hover_energy_per_sec{0.2}; // 現場懸停每秒耗能
   double cruise_speed{0.0};         // 標稱速度 (m/s)；0 表示使用 ScoringParams 的預設值
