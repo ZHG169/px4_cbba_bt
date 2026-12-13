@@ -1,5 +1,8 @@
 # swarm_interfaces — 空地 CBBA 介面規格 v2.0
 
+> **2.20.0（2026-12-12）**：新增 `srv/RestoreCapability.srv`（閘道的 `/gcs/restore_capability`：值班確認某台的工具修好了，下達恢復）。
+> E_HW 回報的故障能力是「故障」狀態，不是拿掉；修好後用這個放回來（機間封包 CAPABILITY_RESTORE，種類 17）。訊息、action 不變。
+
 > **2.19.0（2026-12-10）**：`ExecuteStep.action` 併入伯宇 11/23 在他 bt_ws 加的 Result `attachments`、Feedback `attachment`（狗的 adapter 拍一張送一張）。他 12/09 的 task_manager 用到這兩個欄位，併進來後兩邊是同一份；我們的無人機 adapter 不拍照，留空。
 >
 > **2.18.0（2026-12-02）**：`Teammate.msg` 加 `depends_on_me`（這個角色在等我：precedence 或 spec 的 wait_for 指到我；2-1b M3 追蹤交接，BT 只看這些角色）。

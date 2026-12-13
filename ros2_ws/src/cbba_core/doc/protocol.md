@@ -328,3 +328,16 @@ PDF 的四個驗收項目對照在 `test_time_contract.cpp` 開頭。
 | 送法 | 錯開送 3 份（0、0.3、1.0 s），每份換新序號；收的一端依 (task_id, executor, assign_version) 合併 |
 | 推定 | 沒收到 TASK_RELEASE、但 CBBA_STATE 的指派從別台已承擔的換掉：推定 UNKNOWN（持有者失聯時 LOST_COMMUNICATION），`release_inferred`；之後收到明確的蓋掉，推定的不蓋明確的 |
 | 給誰用 | 閘道的 `assignments`（`TaskAssignment` 的 `released_*`、`release_reason`）；event_manager 的到場保留（`swarm_events/presence.hpp`） |
+
+## 十一、CAPABILITY_RESTORE（種類 17，2026-12-12，故障能力的恢復）
+
+E_HW 回報的故障能力是「故障」狀態（`failed_caps`），不是拿掉；修好後由值班從閘道下達恢復。協定版本 5 不變（沒升級的節點在
+parseHeader 丟掉這種封包）。
+
+| 項目 | 做法 |
+|---|---|
+| 格式 | 表頭 20｜轉送區塊 14｜target_id 2｜capability 1（tools.yaml 的位元位置）｜t_ms 8，共 45 B（`wire_capability_restore.hpp`） |
+| 誰送 | `cancel_authorities` 裡的節點（閘道），`/gcs/restore_capability`（`RestoreCapability.srv`）；錯開送 3 份（0、0.3、1.0 s），每份換新序號 |
+| 收的一端 | 轉送；來源要在 `cancel_authorities`、目標是自己才套用：清掉那個能力的故障標記、印 log，之後的 AGENT_STATE 帶回這個能力 |
+| 簽章 | 有權限意義，`security_mode` 開時要簽（`isSignedType`） |
+| 閘道的故障清單 | `/gcs/capability_faults`（std_msgs/String JSON）：fleet.yaml 宣告的能力 − 各台 AGENT_STATE 的可用能力（線上的），有變化才發；新故障 WARN、恢復 INFO |

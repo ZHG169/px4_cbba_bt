@@ -14,6 +14,8 @@
 | [`planner_task_definition_plan.md`](planner_task_definition_plan.md) | 自己 | 〈2-1〉第二節任務定義的關聯性：載具適合性（F1～F9）、航行限制（N1～N5）、前後順序與協同（P1～P8）的現況與補齊做法；初步規劃器（PL-1～5） | 規劃 |
 | [`protocol_v2_notice.md`](protocol_v2_notice.md) | 狗端（伯宇）、規格作者 | 機間通訊協定版本 2 的變更通知（不相容於規格書） | 有效，還沒送給規格作者 |
 | [`nav2_udp_drop_analysis.md`](nav2_udp_drop_analysis.md) | 狗端模擬 | **Nav2「等不到 controller_server 接單」的根本原因**：sim 容器的 discovery 爆量（程式開關時，容器內一則送 4 份）；排除的假設、分層 A/B 的結果、改法 | 2026-12-11 |
+| [`cbba_validation_20261213.md`](cbba_validation_20261213.md) | CBBA | **CBBA 的範圍與驗證現況**：流程分工、CBBA 外／內各考慮什麼與測過沒、12/11～13 補測的結果（弱網、分區、斷網、搶占、故障能力）、決定、還沒測的 | 2026-12-13 |
+| [`scenario_design_cbba_gaps.md`](scenario_design_cbba_gaps.md) | itest | 補測情境：搶占（m3_preempt）、協同出價（設計）、回報故障能力（m3_hw_fault）的設計與實作 | 2026-12-13 |
 | [`sim_architecture_plan.md`](sim_architecture_plan.md) | 模擬環境 | **模擬架構調整**：sim 只當世界，狗的 Nav2＋身體搬到 dogK、相機橋接與 PX4 搬到 uavK；問題整理、目標架構、各部分要做的事、要決定的事 | 2026-12-11 |
 | [`nav2_integration_plan.md`](nav2_integration_plan.md) | 自己、狗端（伯宇） | 模擬裡導入 Nav2：伯宇的 task_manager＋Nav2 取代假狗（dog 容器、Gazebo V60、座標、假雲台、itest） | 草案，還沒實作 |
 | [`task_insertion_guide.md`](task_insertion_guide.md) | 自己 | **插入任務點的使用方法**：itest demo 的 `--interactive`（terminal 手動、隨機插入）、`--scenario`（情境檔）、手動 SITL 的腳本 | 2026-10-14 |
