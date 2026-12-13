@@ -15,6 +15,7 @@ uint8 status
 # 2-1b「前者確認後者已鎖定才釋放」的「後者」：track 跟到這些角色看到目標才結束（BT 的交接只看它們）
 bool depends_on_me
 uint16 holder                    # 正式指派的執行者；0 = 沒有
+bool holder_lost                 # 執行者失聯（s 超過 lost_timeout 沒更新；CBBA 先鎖著，到失聯接手的時限才換人）。2.21.0
 uint8 phase                      # TaskProgress 的 PHASE_*
 uint8 step_index                 # 255 = 不知道
 string[] milestones              # gate 用的里程碑（目前的指派版本、revision；完成 = 全部）

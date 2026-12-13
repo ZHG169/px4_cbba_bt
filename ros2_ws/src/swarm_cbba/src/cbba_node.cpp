@@ -1470,7 +1470,7 @@ private:
         TeammateMsg & r = msg.roles.back();
         r.depends_on_me = t != tid && dependsOn(t, me.ext.role_index);
         sig += std::to_string(r.task_id) + ":" + std::to_string(r.status) + ":" + std::to_string(r.holder) + ":" +
-          (r.depends_on_me ? "d:" : "") +
+          (r.depends_on_me ? "d:" : "") + (r.holder_lost ? "l:" : "") +
           std::to_string(r.phase) + ":" + std::to_string(r.step_index) + ":";
         for (const std::string & m : r.milestones) {
           sig += m + ",";
@@ -1742,6 +1742,11 @@ private:
         reason == wire::kCloseExpired ? TeammateMsg::STATUS_EXPIRED : TeammateMsg::STATUS_CANCELLED;
     }
     m.holder = locking ? a.assignee : 0;
+    // 執行者失聯（2026-12-13，追蹤交接：失聯的角色不等）：鎖著、但持有者 s 超過 lost_timeout 沒更新
+    if (m.holder != 0 && m.holder != agent_id_) {
+      const auto lost = comm_->lockedByLostAgents(now);
+      m.holder_lost = std::find(lost.begin(), lost.end(), std::make_pair(t, static_cast<AgentId>(m.holder))) != lost.end();
+    }
     m.phase = m.status == TeammateMsg::STATUS_DONE ? TaskProgressMsg::PHASE_DONE : TaskProgressMsg::PHASE_UNKNOWN;
     m.step_index = TaskProgressMsg::STEP_UNKNOWN;
     const ProgressRecord * p = comm_->progress(t);

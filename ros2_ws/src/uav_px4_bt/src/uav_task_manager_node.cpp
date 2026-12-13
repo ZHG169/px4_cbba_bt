@@ -17,8 +17,9 @@
 //     （低電量 E_LOW_BATTERY、被人接管 PREEMPTED_BY_MANUAL、PX4 失效保護 E_SAFETY_STOP）
 //   - optional 角色（例如 fire_response 的空中監看）：同組的必要角色都 DONE（teammates）就結束手上這一步、回報成功
 //     （2026-11-28：盯到狗處理完是「完成」；閘道的 O3 對有正式指派的 optional 角色等執行者自己結束）
-//   - 追蹤交接（2026-12-02，M3）：track 跟到在等我的角色（teammates 的 depends_on_me，2-1b 的「後者」）回報 has_observation／target_locked（teammates）就結束、
-//     回報成功；duration_s 只是上限（RosStepPort::handedOver，判斷在共用的 ExecuteStep）
+//   - 追蹤交接（2026-12-02，M3；2026-12-13 改「全部」）：track 跟到在等我的角色（teammates 的 depends_on_me，2-1b 的「後者」）
+//     **都**回報 target_locked（或 has_observation、已完成）才結束、回報成功；沒有執行者、執行者失聯的不等，但至少要一個已鎖定
+//     （handoverReady）。duration_s 只是上限（RosStepPort::handedOver，判斷在共用的 ExecuteStep）
 //   - 人工指派 /<ns>/manual_override（照伯宇的 onManualOverride）：手上的 CBBA 點以 PREEMPTED_BY_MANUAL 交還、mode MANUAL →
 //     go_to＋wait（duration_sec）→ 做完自動恢復 AUTO；clear 提早解除
 //   - 急停 /<ns>/emergency_stop（參數 emergency_topic，各台分開）：樹 halt（取消 adapter 的 goal）、對 adapter 下長時間的
@@ -338,19 +339,27 @@ private:
     if (group_id_ == 0 || task_id_ == 0 || handed_over_ == task_id_ || teammates_.task_id != task_id_) {
       return;
     }
+    using TM = swarm_interfaces::msg::Teammate;
+    std::vector<HandoverRole> roles;
+    std::string text;
     for (const auto & r : teammates_.roles) {
       if (r.task_id == task_id_ || r.optional || !r.depends_on_me) {
         continue;
       }
-      const bool done = r.status == swarm_interfaces::msg::Teammate::STATUS_DONE;
-      const bool seen = std::any_of(r.milestones.begin(), r.milestones.end(),
+      HandoverRole h;
+      h.done = r.status == TM::STATUS_DONE;
+      h.active = r.status == TM::STATUS_ASSIGNED && r.holder != 0;
+      h.lost = r.holder_lost;
+      h.locked = std::any_of(r.milestones.begin(), r.milestones.end(),
           [](const std::string & m) {return m == "has_observation" || m == "target_locked";});
-      if (done || seen) {
-        handed_over_ = task_id_;
-        RCLCPP_INFO(logger_, "追蹤交接：同組角色 %u（機號 %u）%s → 可以結束 track", static_cast<unsigned>(r.role_index),
-          static_cast<unsigned>(r.holder), done ? "已完成" : "已看到目標");
-        return;
-      }
+      roles.push_back(h);
+      text += (text.empty() ? "" : "、") + std::string("角色 ") + std::to_string(r.role_index) + "（機號 " +
+        std::to_string(r.holder) + "）" + (h.done ? "已完成" : !h.active ? "沒有執行者、不等" : h.lost ? "失聯、不等" :
+        h.locked ? "已鎖定" : "還沒鎖定");
+    }
+    if (handoverReady(roles)) {
+      handed_over_ = task_id_;
+      RCLCPP_INFO(logger_, "追蹤交接：在等我的角色 %s → 可以結束 track", text.c_str());
     }
   }
 

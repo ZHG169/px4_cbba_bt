@@ -94,11 +94,46 @@ public:
   virtual void localize(std::uint64_t /*task_id*/, double /*x*/, double /*y*/, std::uint32_t /*track_id*/ = 0) {}
   // 這個 goal 最近一次 feedback 裡 track 正在跟的目標（沒有 → nullopt）。預設沒有
   virtual std::optional<StepTarget> target(std::uint64_t /*token*/) {return std::nullopt;}
-  // 追蹤交接（2026-12-02，M3 第 3 項；2-1b「前者確認後者已鎖定才釋放」）：在等我的角色（後一棒：precedence 或 wait_for 指到我）已經看到目標
-  // （teammates 的 has_observation、target_locked，或那個角色已完成）。看到一次就記住到換任務（目標改版時事件結果型的
-  // 里程碑會被清掉，不能因此又不交接）。不是角色組 → false。預設 false
+  // 追蹤交接（2026-12-02，M3 第 3 項；2-1b「前者確認後者已鎖定才釋放」）：在等我的角色（後一棒：precedence 或 wait_for 指到我）
+  // 都已經鎖定目標（handoverReady）。成立一次就記住到換任務（目標改版時事件結果型的里程碑會被清掉，不能因此又不交接）。
+  // 不是角色組 → false。預設 false
   virtual bool handedOver(std::uint64_t /*task_id*/) {return false;}
 };
+
+// ===== 追蹤交接的條件（2026-12-13，使用者定：「全部」＋「不等＋底線」） =====
+
+// 一個在等我的角色（後一棒）的狀況，從 teammates 換算
+struct HandoverRole
+{
+  bool done{false};        // 已完成（算已鎖定）
+  bool active{false};      // 有正式指派、還在做（OPEN、取消、略過、過期 = false：沒有執行者，不等）
+  bool lost{false};        // 執行者失聯（不等）
+  bool locked{false};      // 目前的執行者回報 target_locked 或 has_observation（換人時 cbba_node 清掉舊執行者的里程碑）
+};
+
+// 交接（結束 track）的條件：
+//   全部：目前還有執行者、連得上的後一棒，都已鎖定（或已完成）
+//   不等：沒有執行者（還沒人接、換人中、被取消）或執行者失聯的角色不算——不為它們把無人機綁住，30 s 的 duration_s 上限照舊
+//   底線：至少一個後一棒已鎖定（或已完成）——後一棒都失聯、換人中時，不放手（跟到上限），目標不會沒人看著
+// 2026-12-02～12-13 的舊規則是「任一個看到就交接」：front、rear 兩隻狗，rear 看到時 front 還沒（晚 5 s），無人機就先走了
+inline bool handoverReady(const std::vector<HandoverRole> & roles)
+{
+  int locked = 0;
+  for (const HandoverRole & r : roles) {
+    if (r.done) {
+      ++locked;
+      continue;
+    }
+    if (!r.active || r.lost) {
+      continue;
+    }
+    if (!r.locked) {
+      return false;
+    }
+    ++locked;
+  }
+  return locked > 0;
+}
 
 // ===== spec → 外部點 =====
 

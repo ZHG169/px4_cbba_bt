@@ -1,5 +1,7 @@
 # swarm_interfaces — 空地 CBBA 介面規格 v2.0
 
+> **2.21.0（2026-12-13）**：`Teammate.msg` 加 `holder_lost`（執行者失聯；無人機的追蹤交接不等失聯的角色）。
+>
 > **2.20.0（2026-12-12）**：新增 `srv/RestoreCapability.srv`（閘道的 `/gcs/restore_capability`：值班確認某台的工具修好了，下達恢復）。
 > E_HW 回報的故障能力是「故障」狀態，不是拿掉；修好後用這個放回來（機間封包 CAPABILITY_RESTORE，種類 17）。訊息、action 不變。
 

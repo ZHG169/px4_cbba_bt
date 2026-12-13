@@ -1092,3 +1092,31 @@ TEST(FailureReason, TakeoverIsPreemptedAndFailsafeIsStopped)
   EXPECT_EQ(task_manager::failureReason(false, "PREEMPTED_BY_MANUAL"), task_manager::reason::PREEMPTED);
   EXPECT_EQ(task_manager::failureReason(false, "PX4_FAILSAFE"), task_manager::reason::STOPPED);
 }
+
+TEST(Handover, AllActiveFollowersMustLock)
+{
+  // 2026-12-13（使用者定「全部」）：front、rear 都在等無人機；只有 rear 鎖定時不交接（舊規則是任一個就交接，front 晚 5 s 才看到）
+  using uav_px4_bt::HandoverRole;
+  using uav_px4_bt::handoverReady;
+  HandoverRole front{false, true, false, false};
+  HandoverRole rear{false, true, false, true};
+  EXPECT_FALSE(handoverReady({front, rear}));
+  front.locked = true;
+  EXPECT_TRUE(handoverReady({front, rear}));
+  // 已完成算已鎖定
+  EXPECT_TRUE(handoverReady({HandoverRole{true, false, false, false}, rear}));
+}
+
+TEST(Handover, LostOrUnassignedFollowersAreNotWaitedFor)
+{
+  // 「不等」：失聯、沒有執行者（換人中、取消）的後一棒不算；「底線」：至少一個已鎖定，否則不放手
+  using uav_px4_bt::HandoverRole;
+  using uav_px4_bt::handoverReady;
+  const HandoverRole locked{false, true, false, true};
+  const HandoverRole lost{false, true, true, false};
+  const HandoverRole unassigned{false, false, false, false};
+  EXPECT_TRUE(handoverReady({locked, lost}));
+  EXPECT_TRUE(handoverReady({locked, unassigned}));
+  EXPECT_FALSE(handoverReady({lost, unassigned}));   // 底線：沒有人鎖定目標
+  EXPECT_FALSE(handoverReady({}));                   // 沒有後一棒：照 duration_s 上限
+}
