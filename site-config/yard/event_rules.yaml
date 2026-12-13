@@ -239,3 +239,62 @@ rules:
         steps:
           - {action: go_to}
           - {action: inspect, params: {duration_s: 5}}
+  # 一件事要同一種平台的三台（2026-12-13，itest m3_close_tasks）：三個角色的觀察點都是事件位置，
+  # 規劃器展開時依 station_separation_m（2 m）把同一組後面的角色往外挪（log「站位挪開」）；distinct 保證三台不同、
+  # all_or_nothing 讓三台一起出發（湊齊才提交）
+  inspection_team_air:
+    priority: P2
+    coupling: {all_or_nothing: true, distinct: [team_a, team_b, team_c]}
+    roles:
+      - role: team_a
+        platform: uav
+        required_capabilities: [mobility_air, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}
+      - role: team_b
+        platform: uav
+        required_capabilities: [mobility_air, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}
+      - role: team_c
+        platform: uav
+        required_capabilities: [mobility_air, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}
+  inspection_team_ground:
+    priority: P2
+    coupling: {all_or_nothing: true, distinct: [team_a, team_b, team_c]}
+    roles:
+      - role: team_a
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}
+      - role: team_b
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}
+      - role: team_c
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 10
+        steps:
+          - {action: go_to}
+          - {action: inspect, params: {duration_s: 5}}

@@ -26,6 +26,8 @@
 #    bash docker/itest/test.sh full       完整系統一輪（錄影開著、--soak 600：量滿 600 s），L1 印各容器的 RcvbufErrors 增量
 #    bash docker/itest/test.sh network    弱網、斷網、分區（2026-12-11）：comm --dogs 3（含 C9 斷網、C10 分區）、loss --dogs 3
 #                                         （LOSS_LEVELS 預設 30,70、LOSS_TRIALS 20）、demo blackout（新流程，閘道一起斷）
+#    bash docker/itest/test.sh batch1213  2026-12-13 這一批（Claude 跑過）：unit shared nodes（must_iface、skew_iface）itest（m3_close_tasks＋6 個情境）
+#                                         sign（全隊簽章 require）coop（group S3 協同出價 A/B）replay（重播錄影的試驗）；BATCH_STEPS、BATCH_SCENARIOS 選
 #  輸出：docker/itest/out/test_<時間>/（各步驟的 log）；最後印 SUMMARY（也寫在 summary.txt）
 #  一輪 SITL 約 6 分鐘（不做影片；做影片約 15 分鐘）；全部 6 個情境約 40 分鐘
 #  2026-12-10 晚：避碰的解除門檻改成 yield_exit（要重編 uav_px4_bt：unit、shared 都要跑）、L1 多記 Gazebo 的 real-time factor
@@ -198,6 +200,73 @@ network() {
     grep -E '^\s+✗' "${OUT}/net_blackout.log" | cut -c1-300 | tee -a "${SUMMARY}"
 }
 
+# ---------- 9 2026-12-13 這一批（Claude 跑；O3 甲、Nav2 擦近、一件事多台、must_return、時鐘偏差、簽章、協同出價、重播錄影）----------
+#   bash docker/itest/test.sh batch1213        全部（約 100 分鐘）；BATCH_STEPS 選步驟，例如 BATCH_STEPS="nodes coop"
+batch1213() {
+    local steps="${BATCH_STEPS:-unit shared nodes itest sign coop replay}"
+    say "=== 9 2026-12-13 這一批：${steps}"
+    for st in ${steps}; do
+        case "${st}" in
+        unit|shared) "${st}" ;;
+        nodes)
+            # must_return、時鐘偏差的節點測試（uav1 容器，各自隔離的 domain／port）
+            for t in must_iface skew_iface; do
+                docker exec cbba_uav1 bash -lc "cd /home/ncrl/CBBA_BT && OUT=/tmp/cbba_${t} timeout 600 bash ros2_ws/src/swarm_cbba/test/${t}.sh" \
+                    > "${OUT}/${t}.log" 2>&1
+                say "--- ${t}：$(grep -c '^PASS' "${OUT}/${t}.log") PASS、$(grep -c '^FAIL' "${OUT}/${t}.log") FAIL"
+                grep -E '^(FAIL|INFO)' "${OUT}/${t}.log" | cut -c1-300 | tee -a "${SUMMARY}"
+            done ;;
+        itest)
+            # 一件事多台、O3 甲（A1）、Nav2 參數（Z2）：m3_close_tasks＋原本 6 個情境回歸
+            SCENARIOS="${BATCH_SCENARIOS:-m3_close_tasks m3_two_persons m3_dog_spots_intruder s4_multi_dog m3_uav_absent m3_uav_fails patrol_events}" itest
+            for f in "${OUT}"/itest_*.log; do
+                grep -E '^\s+[✓✗·] (A1|M1|S1|Z2|D7) ' "$f" | cut -c1-400 | sed "s|^|  $(basename "$f" .log)：|" | tee -a "${SUMMARY}"
+            done ;;
+        sign)
+            # 簽章：全隊（閘道、無人機、狗）security_mode require 跑一輪入侵情境；金鑰檔放這次的輸出目錄（不進 repo：out/ 在 .gitignore）
+            local keys="${OUT}/keys.txt"
+            { echo "# 測試用金鑰（每次隨機）：機號 key_id 金鑰"
+              for a in 1 2 3 50 51 52 200; do echo "$a 1 $(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"; done; } > "${keys}"
+            local ckeys="/home/ncrl/CBBA_BT/${keys#"${REPO}/"}"
+            python3 "${REPO}/docker/itest/itest.py" demo --world yard --scenario m3_two_persons --seed 7 --dog nav2 --kill-existing \
+                ${ITEST_ARGS} --node-param security_mode=require --node-param "security_keys_file=${ckeys}" > "${OUT}/sign.log" 2>&1
+            no_result "${OUT}/sign.log"
+            rep=$(grep -o '報告：[^ ]*report.md' "${OUT}/sign.log" | tail -1 | sed 's/報告：//')
+            say "--- 簽章 require（m3_two_persons）：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/sign.log" | tail -1 | sed 's/；報告.*//') ${rep}"
+            grep -E '^\s+✗' "${OUT}/sign.log" | cut -c1-300 | tee -a "${SUMMARY}"
+            if [ -n "${rep}" ]; then
+                local d; d=$(dirname "${rep}")
+                say "    簽章：啟動 $(cat "${d}"/node_gcs.log "${d}"/stack_uav*.log "${d}"/dog_cbba_*.log 2>/dev/null | grep -c '簽章：require') 個節點；" \
+                    "擋下的 $(cat "${d}"/node_gcs.log "${d}"/stack_uav*.log "${d}"/dog_cbba_*.log 2>/dev/null | grep -cE '沒簽章|驗不過|未授權的 issuer') 行"
+            fi ;;
+        coop)
+            # 協同出價 A/B：itest group 場景三（G17）預設 vs coop_bidding=false
+            for mode in on off; do
+                local extra=""; [ "${mode}" = off ] && extra="--node-param coop_bidding=false"
+                python3 "${REPO}/docker/itest/itest.py" group --dogs 3 --only S3 --kill-existing --no-video ${extra} \
+                    > "${OUT}/coop_${mode}.log" 2>&1
+                no_result "${OUT}/coop_${mode}.log"
+                say "--- 協同出價 ${mode}（group S3）：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/coop_${mode}.log" | tail -1 | sed 's/；報告.*//')"
+                grep -E 'G17' "${OUT}/coop_${mode}.log" | grep -E '[✓✗]' | cut -c1-500 | tee -a "${SUMMARY}"
+                grep -E '^\s+✗' "${OUT}/coop_${mode}.log" | cut -c1-300 | tee -a "${SUMMARY}"
+            done ;;
+        replay)
+            # 重播錄影的試驗：錄即時的 gazebo.mp4＋Gazebo 狀態紀錄，跑完重播、錄、比
+            python3 "${REPO}/docker/itest/itest.py" demo --world yard --scenario m3_two_persons --seed 7 --dog nav2 --kill-existing \
+                --headless --no-video --gz-state-log > "${OUT}/replay_run.log" 2>&1
+            no_result "${OUT}/replay_run.log"
+            rep=$(grep -o '報告：[^ ]*report.md' "${OUT}/replay_run.log" | tail -1 | sed 's/報告：//')
+            say "--- 重播試驗的那一輪（m3_two_persons，錄影開著）：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/replay_run.log" | tail -1 | sed 's/；報告.*//') ${rep}"
+            grep -E 'L1 主機負載' "${OUT}/replay_run.log" | sed -E 's/^\s+· //' | cut -c1-600 | tee -a "${SUMMARY}"
+            if [ -n "${rep}" ]; then
+                bash "${REPO}/docker/itest/gz_replay.sh" "$(dirname "${rep}")" > "${OUT}/replay.log" 2>&1
+                tee -a "${SUMMARY}" < "${OUT}/replay.log"
+            fi ;;
+        *) say "不認得的步驟 ${st}" ;;
+        esac
+    done
+}
+
 case "${STAGE}" in
     unit) unit ;;
     shared) shared ;;
@@ -207,7 +276,8 @@ case "${STAGE}" in
     layers) layers ;;
     full) full ;;
     network) network ;;
+    batch1213) batch1213 ;;
     all) unit && shared && itest ;;
-    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network]"; exit 1 ;;
+    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network|batch1213]"; exit 1 ;;
 esac
 say "=== SUMMARY 寫在 ${SUMMARY}"

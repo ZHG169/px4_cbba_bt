@@ -106,7 +106,10 @@ class GcsSim(Node):
             self.sent_requests.add(r["name"])
             self.get_logger().info(f"巡檢需求 {r['name']} ({r['x']:.1f}, {r['y']:.1f})")
             # 指定平台（2026-12-09）：platform uav → operator_request_air、quadruped → operator_request_ground（各自的事件種類、範本）
-            det = {"uav": "operator_request_air", "quadruped": "operator_request_ground"}.get(r.get("platform", ""), "operator_request")
+            # uav_team／quadruped_team（2026-12-13）：一件事要同一種平台的三台（範本 inspection_team_air／_ground）
+            det = {"uav": "operator_request_air", "quadruped": "operator_request_ground",
+                   "uav_team": "operator_request_team_air", "quadruped_team": "operator_request_team_ground"}.get(
+                r.get("platform", ""), "operator_request")
             self.send(det, "operator", "inspection", r["x"], r["y"], score=0.99,
                       attrs={"source_kind": "operator", "request": r["name"]})
 

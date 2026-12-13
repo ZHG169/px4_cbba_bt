@@ -122,7 +122,15 @@ if [ -n "${CBBA_WORLD:-}" ] && ! pgrep -f "gz[ ]sim" >/dev/null 2>&1; then
     # shellcheck disable=SC1091
     set +u; . "${ROOTFS}/gz_env.sh"; set -u     # gz_env.sh 會讀還沒設定的變數
     echo "[px4_sitl] 開啟場景 ${WORLD_FILE}"
-    gz sim --verbose=1 -r -s "${WORLD_FILE}" > /tmp/gz_server.log 2>&1 &
+    # GZ_RECORD_DIR（2026-12-13，錄影改成「先跑、事後重播錄」的試驗）：Gazebo 的狀態紀錄（每 0.05 s 一份），跑完用
+    # docker/itest/gz_replay.sh 重播、錄俯瞰攝影機
+    GZ_REC=()
+    if [ -n "${GZ_RECORD_DIR:-}" ]; then
+        mkdir -p "${GZ_RECORD_DIR}"
+        GZ_REC=(--record-path "${GZ_RECORD_DIR}" --record-period 0.05 --log-overwrite)
+        echo "[px4_sitl] Gazebo 狀態紀錄 → ${GZ_RECORD_DIR}"
+    fi
+    gz sim --verbose=1 -r -s "${GZ_REC[@]}" "${WORLD_FILE}" > /tmp/gz_server.log 2>&1 &
     if [ -z "${HEADLESS:-}" ]; then
         # 專案的視窗設定（docker/gz/gui/cbba_gui.config）：地面網格、俯瞰鏡頭（依場景，西南方往東北看）；
         # 錄影用場景裡的俯瞰攝影機（overview_camera，gen_patrol_site.py）
@@ -197,6 +205,9 @@ configure_dds() {
     "${BIN}/px4-param" --instance "${N}" set SIM_BAT_DRAIN "${SIM_BAT_DRAIN:-900}"
     "${BIN}/px4-param" --instance "${N}" set SIM_BAT_MIN_PCT "${SIM_BAT_MIN_PCT:-20}"
     echo "[px4_sitl] uav${N}: 模擬電池續航 ${SIM_BAT_DRAIN:-900} s，最低 ${SIM_BAT_MIN_PCT:-20}%"
+    # PX4 會把改過的參數存進 rootfs/<N>/parameters.bson、下次開機讀回來：itest 的 uav_fail（m3_uav_fails）為了模擬
+    # 電量耗盡設 COM_LOW_BAT_ACT 0（PX4 的低電量只警告、不自己 RTL），之後每一輪都還是 0（2026-12-13 查到 uav1 殘留）→ 開機還原
+    "${BIN}/px4-param" --instance "${N}" reset COM_LOW_BAT_ACT
 
     "${BIN}/px4-uxrce_dds_client" --instance "${N}" stop || true
     sleep 1

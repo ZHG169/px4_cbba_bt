@@ -86,7 +86,9 @@
     # 禁區遮罩那層用預設的覆寫，把靜態地圖的設備整張蓋掉 → 路徑直接穿過 TB2、TA5（itest 實測 global costmap 那格是 0）。
     # 禁區縮小前整排變壓器都是禁區，看不出來
     use_maximum: true
-    update_frequency: 5.0
+    # 2026-12-13：5 → 20 Hz。兩隻狗 Nav2 交會擦近到 0.77 m（Z2）：別隻狗（others_layer）在 costmap 裡最多落後 0.2 s，
+    # 3 m/s 對向時差 1.2 m；20 Hz 時最多 0.05 s
+    update_frequency: 20.0
     publish_frequency: 2.0
     global_frame: {ns}/odom
     robot_base_frame: {ns}/base_link
@@ -95,6 +97,7 @@
     height: 12
     resolution: 0.1
     robot_radius: 0.45
+    footprint_padding: 0.15       # 2026-12-13：交會擦近（Z2 0.77 m），碰撞檢查時機身多留 0.15 m
     transform_tolerance: 0.3
     plugins: ["static_layer", "keepout_layer", "others_layer", "inflation_layer"]
     static_layer:
@@ -142,6 +145,7 @@
     robot_base_frame: {ns}/base_link
     resolution: 0.1
     robot_radius: 0.45
+    footprint_padding: 0.15       # 2026-12-13：和 local costmap 一致
     track_unknown_space: false
     transform_tolerance: 0.3
     plugins: ["static_layer", "keepout_layer", "others_layer", "inflation_layer"]

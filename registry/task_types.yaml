@@ -63,3 +63,6 @@ roles:
   inspector:           {id: 31, description: 巡檢需求的執行者（inspection_point；無人機、狗都可以）}
   gas_checker:         {id: 32, description: 氣體外洩確認（gas_check：要 gas_sensor，2026-12-10）}
   gauge_reader:        {id: 33, description: 儀表讀值（gauge_read：inspect mode zoom，要 zoom，2026-12-10）}
+  team_a:              {id: 34, description: 多台同做一件事的第 1 個（inspection_team_*，2026-12-13）}
+  team_b:              {id: 35, description: 多台同做一件事的第 2 個（inspection_team_*，2026-12-13）}
+  team_c:              {id: 36, description: 多台同做一件事的第 3 個（inspection_team_*，2026-12-13）}

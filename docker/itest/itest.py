@@ -22,7 +22,8 @@
   --kill-existing     容器裡已經有在跑的節點、PX4、Gazebo 時先關掉（預設會停下來，避免打斷你正在做的事）
   --levels 0,10,30    loss：要測的掉包率（%）；--trials 20 每個掉包率試驗幾次；--delay 50 --jitter 30（ms）；
                       --tasks 9 每次試驗的任務數（理論上每台分到 tasks／台數 個）
-  --node-param K=V    comm、loss：每台 cbba_node 多加的參數，可以給多次（例如 resend_gap=0.5、completion_retry=0.5）
+  --node-param K=V    每台 cbba_node 多加的參數，可以給多次（例如 resend_gap=0.5、completion_retry=0.5）；
+                      comm、loss，2026-12-13 起 uav、demo 也套（閘道、無人機、狗；簽章、時鐘偏差的補測）
 
 結果：每一項 PASS／FAIL／INFO，寫到 docker/itest/out/<時間>/report.md（各節點的輸出也在那個目錄）。
 """
@@ -275,6 +276,10 @@ class Env:
         """指令裡的註冊表路徑換成這一輪專用的副本（情境的 fleet_caps，2026-12-10）；沒有副本時照原樣"""
         reg_dir = getattr(self, "registry_dir", None)
         return cmd.replace(f"{self.repo}/registry", reg_dir) if reg_dir else cmd
+
+    def cbba_extra(self):
+        """--node-param 給 demo、uav 的每個 cbba_node（閘道、無人機、狗）多加的參數（2026-12-13：簽章、時鐘偏差的補測）"""
+        return "".join(f" -p {k}:={shlex.quote(v)}" for k, v in getattr(self, "node_params", []))
 
     def to_container(self, host_path):
         rel = os.path.relpath(os.path.abspath(host_path), self.host_repo)
@@ -617,7 +622,8 @@ class GcsPipeline:
 
     def start(self):
         state, ev_state = f"{self.run.cout}/gw_state", f"{self.run.cout}/ev_state"
-        self.env.exec(self.gcs, f"mkdir -p {state}; exec " + self.env.reg(self.g["gateway_start"].format(state_dir=state)), detach=True,
+        self.env.exec(self.gcs, f"mkdir -p {state}; exec " + self.env.reg(self.g["gateway_start"].format(state_dir=state)) +
+                      self.env.cbba_extra(), detach=True,
                       log=f"{self.run.cout}/node_gcs.log")
         for topic, typ, path in (("/gcs/detections", "swarm_interfaces/msg/Detection", self.detection_file),
                                  ("/gcs/incidents", "swarm_interfaces/msg/EventIncident", self.incidents_file),
@@ -2859,15 +2865,28 @@ class GroupSuite(CommSuite):
             self.finish_role(t)
         for v in rest:
             self.set_mode(v, 0)
-        self.check("G17", "協同出價：要等 UAV 觀測的地面角色由正在巡檢的狗接，巡檢做完再前往；觀測完 gate 才 OPEN",
-                   hp == a_dog and ha is not None and not env.is_dog(ha) and queued and not early and hg == a_dog and
-                   t_pd is not None and t_obs is not None and t_pd < t_obs and waiting and opened,
-                   f"巡檢 → {env.name(hp) if hp else '沒人'}、空中 → {env.name(ha) if ha else '沒人'}；地面角色 " +
-                   (f"排在 {env.name(a_dog)} 的巡檢後面" if queued else f"沒排在 {env.name(a_dog)} 後面（提早拿到：{'、'.join(early) or '無'}）") +
-                   "；出價 " + "、".join(f"{env.name(v)} {b:.1f}（{w}）" for v, (b, w) in sorted(bids.items()) if env.is_dog(v)) +
-                   f"；最後由 {env.name(hg) if hg else '沒人'} 做、gate {'先等後 OPEN' if waiting and opened else '不對'}",
-                   f"{env.name(a_dog)} patrolled first, then took the coordinated role; gate opened after the observation",
-                   latency=round(t_obs - t_pd, 2) if t_pd and t_obs else None)
+        # 對照組（2026-12-13，--node-param coop_bidding=false）：不算「等 UAV 觀測」的有效到達，空閒的 B 自己到得早、出價較高
+        # → 地面角色給 B（到了乾等觀測）；預期反過來。和預設那輪比，就是協同出價的效果
+        coop_off = ("coop_bidding", "false") in [(k, v.lower()) for k, v in getattr(env, "node_params", [])]
+        if coop_off:
+            self.check("G17", "協同出價對照（coop_bidding=false）：地面角色改由空閒的狗接（自己到得早、到了乾等觀測）",
+                       hp == a_dog and ha is not None and hg == b_dog and waiting and opened,
+                       f"巡檢 → {env.name(hp) if hp else '沒人'}、空中 → {env.name(ha) if ha else '沒人'}；地面角色 → "
+                       f"{env.name(hg) if hg else '沒人'}（預期空閒的 {env.name(b_dog)}）；出價 " +
+                       "、".join(f"{env.name(v)} {b:.1f}（{w}）" for v, (b, w) in sorted(bids.items()) if env.is_dog(v)) +
+                       f"；gate {'先等後 OPEN' if waiting and opened else '不對'}",
+                       f"without coop bidding the idle {env.name(b_dog)} takes the role and waits for the observation",
+                       latency=round(t_obs - t_pd, 2) if t_pd and t_obs else None)
+        else:
+            self.check("G17", "協同出價：要等 UAV 觀測的地面角色由正在巡檢的狗接，巡檢做完再前往；觀測完 gate 才 OPEN",
+                     hp == a_dog and ha is not None and not env.is_dog(ha) and queued and not early and hg == a_dog and
+                     t_pd is not None and t_obs is not None and t_pd < t_obs and waiting and opened,
+                     f"巡檢 → {env.name(hp) if hp else '沒人'}、空中 → {env.name(ha) if ha else '沒人'}；地面角色 " +
+                     (f"排在 {env.name(a_dog)} 的巡檢後面" if queued else f"沒排在 {env.name(a_dog)} 後面（提早拿到：{'、'.join(early) or '無'}）") +
+                     "；出價 " + "、".join(f"{env.name(v)} {b:.1f}（{w}）" for v, (b, w) in sorted(bids.items()) if env.is_dog(v)) +
+                     f"；最後由 {env.name(hg) if hg else '沒人'} 做、gate {'先等後 OPEN' if waiting and opened else '不對'}",
+                     f"{env.name(a_dog)} patrolled first, then took the coordinated role; gate opened after the observation",
+                     latency=round(t_obs - t_pd, 2) if t_pd and t_obs else None)
 
         # ---------- 優先級搶占（G13）：唯一能做的狗在 P3 巡檢中被 P0 搶占，做完接回 P3 ----------
         sp = self.special_dog()
@@ -3190,13 +3209,15 @@ class UavSuite(Suite):
             stack_env.setdefault("CBBA_SITE_DIR", f"{env.repo}/site-config/{world}")
             stack_env.setdefault("CBBA_REGISTRY_DIR", env.reg(f"{env.repo}/registry"))
         for vid in ids:
-            env.exec(env.uav(vid), u["start"].format(id=vid, ns=env.ns(vid)), detach=True, env=stack_env,
+            env.exec(env.uav(vid), u["start"].format(id=vid, ns=env.ns(vid)) + env.cbba_extra(), detach=True, env=stack_env,
                      log=f"{run.cout}/stack_uav{vid}.log")
         run.sleep(8.0)
         for i, vid in enumerate(ids):
             senv = {**env.spawn_env(), **({"HEADLESS": "1"} if headless else {})}
             if i == 0 and world:
                 senv["CBBA_WORLD"] = world
+                if getattr(env, "gz_state_log", False):   # --gz-state-log（2026-12-13）：重播錄影的試驗
+                    senv["GZ_RECORD_DIR"] = f"{run.cout}/gz_log"
             env.exec(env.sim(), u["px4_start"].format(id=vid), detach=True, env=senv,
                      log=f"{run.cout}/px4_{vid}.log")
             if i == 0 and together and world:
@@ -4872,6 +4893,48 @@ class DemoSuite(UavSuite):
                                                                   if not (s == "DONE" or (t and self.role_done(t))))))
         self.res.add("F1", "UAV 缺席降級：沒有無人機也不卡住", "PASS" if ok else "FAIL", "；".join(rows))
 
+    def check_air_role_end(self, plan, t0):
+        """A1（2026-12-13，使用者選「甲」）：入侵範本的空中角色交接就是終點（不再接 return_to_dock）。無人機接了、而且不是
+        故意讓它出事的那台（uav_fail）時，角色要由它回報成功（DONE），不能被閘道 O3 略過（node_gcs.log「略過（O3」）。
+        沒有無人機接（缺席、O1／O2 略過）不檢查——那是 F1 的範圍"""
+        fail = (plan.get("uav_fail") or {}).get("uav")
+        optional = self.optional_roles()
+        try:
+            gcs_log = open(os.path.join(self.run.out, "node_gcs.log"), encoding="utf-8", errors="replace").read()
+        except OSError:
+            gcs_log = ""
+        rows, ok, n = [], True, 0
+        for eid, e in sorted(self.gcs.events_now().items()):
+            if e.get("event_type") != "perimeter_intrusion" or "-fb" in eid:
+                continue
+            for r, t in zip(e.get("roles") or [], [int(x) for x in e.get("task_ids") or []]):
+                if r not in optional.get(e.get("rule"), set()) or not t:
+                    continue
+                who = [h for h in self.role_holders(t, t0) if h.startswith("uav")]
+                if not who or (fail and f"uav{fail}" in who):
+                    continue
+                n += 1
+                hex_id = f"{(t >> 48) & 0xFFFF:04X}.{(t >> 32) & 0xFFFF:04X}.{t & 0xFFFFFFFF:08X}"
+                skipped = re.search(re.escape(hex_id) + r" 略過（O3", gcs_log) is not None
+                done = self.role_done(t)
+                good = done and not skipped
+                ok = ok and good
+                # 交接當下在等它的角色的狀況（2026-12-13 起「全部鎖定才交接」：uav_task_manager_node 的「追蹤交接：…」）
+                hand = ""
+                for v in (int(h[3:]) for h in who):
+                    try:
+                        for line in open(os.path.join(self.run.out, f"stack_uav{v}.log"), encoding="utf-8", errors="replace"):
+                            m = re.search(r"追蹤交接：(.*?) → 可以結束 track", line)
+                            if m:
+                                hand = f"；交接時 {m.group(1)}"
+                    except OSError:
+                        pass
+                rows.append(f"{eid} {r} → {' → '.join(who)}：" + ("DONE（交接後回報成功）" if good else
+                            "被 O3 略過" if skipped else "沒有回報成功") + hand)
+        if n == 0:
+            return
+        self.res.add("A1", "空中角色交接後以 DONE 結束（不是被 O3 略過）", "PASS" if ok else "FAIL", "；".join(rows))
+
     def check_stations(self, plan):
         """S1（2026-12-07，任務點太近 → agent 反覆避讓、晃動）：event_manager 的站位間距——別的事件還開著的角色，同平台的站位
         隔 station_separation_m（2 m）；Planner 挪開（log「站位挪開」）、挪不開依優先級排先後（「排在它後面」「照常注入」）。
@@ -4891,6 +4954,45 @@ class DemoSuite(UavSuite):
             return
         self.res.add("S1", "站位間距：太近的任務 Planner 挪開、挪不開排先後", "FAIL" if expect and not rows else "PASS" if rows else "INFO",
                      "；".join(rows) or "沒有需要挪的站位")
+
+    def check_team(self, plan, t0):
+        """M1（2026-12-13，m3_close_tasks 改成「一件事要多台」）：情境的 expect_team {需求名稱: 台數}——那則需求的事件派出
+        這麼多個角色，由不同的載具做完，站位（角色的任務位置）彼此 ≥ station_separation_m（2 m，規劃器錯開）"""
+        expect = (self.scenario or {}).get("expect_team") or {}
+        if not expect:
+            return
+        f_id = self.cfg["fields"]["task_id"]
+        sep = 2.0
+        events = list(self.gcs.events_now().values())
+        rows, ok = [], True
+        for name, n in expect.items():
+            req = next((r for r in plan.get("requests") or [] if r["name"] == name), None)
+            e = req and self.gcs.nearest_event(events, req["x"], req["y"])
+            if not e:
+                ok = False
+                rows.append(f"{name}：沒有事件")
+                continue
+            tids = [int(t) for t in e.get("task_ids") or [] if int(t)]
+            holders, spots, done = [], [], []
+            for t in tids:
+                who = self.role_holders(t, t0)
+                holders.append(who[-1] if who else "")
+                pos = None
+                for ev in self.run.events:
+                    if ev["kind"] in ("assigned", "dog_assigned") and ev["msg"].get(f_id) == t:
+                        q = ev["msg"].get("position") or {}
+                        if "x" in q:
+                            pos = (float(q["x"]), float(q["y"]))
+                spots.append(pos)
+                done.append(self.role_done(t))
+            gaps = [math.hypot(a[0] - b[0], a[1] - b[1]) for i, a in enumerate(spots) for b in spots[i + 1:] if a and b]
+            good = (len(tids) == n and all(holders) and len(set(holders)) == n and all(done) and
+                    len(gaps) == n * (n - 1) // 2 and min(gaps) >= sep - 0.05)
+            ok = ok and good
+            rows.append(f"{name}（{e.get('event_type')}，{e.get('rule')}）：{len(tids)} 個角色 → " +
+                        "、".join(f"{h or '沒人接'}{'✓' if d else '✗'}" for h, d in zip(holders, done)) +
+                        (f"；站位最近 {min(gaps):.2f} m" if gaps else "；站位不明") + ("" if good else "【不符】"))
+        self.res.add("M1", "一件事派多台：角色由不同的載具做完、站位錯開 ≥ 2 m", "PASS" if ok else "FAIL", "；".join(rows))
 
     def check_track_handover(self, plan):
         """T1（2026-12-02，M3 第 4 項）：無人機 track 接手的機上目標是入侵者，不是路人（bystander）。
@@ -6346,7 +6448,8 @@ class DemoSuite(UavSuite):
               ("和狗" if dog_cbba else "") + "的 cbba_node 同時開始出價")
         run.sleep(3.0)
         for u, f in dog_cbba:
-            env.exec(env.dog_container(u), env.reg(dog["start"].format(**f)), detach=True, log=f"{run.cout}/dog_cbba_{u['ns']}.log")
+            env.exec(env.dog_container(u), env.reg(dog["start"].format(**f)) + env.cbba_extra(), detach=True,
+                     log=f"{run.cout}/dog_cbba_{u['ns']}.log")
         # uav_absent：cbba_node 不啟動＝不在機隊裡（不出價、不收任務），入侵範本的 optional 空中角色沒有能做的載具；
         # 2026-12-08 起也不起飛（launch 的 grounded），停在起降板上
         plan["uav_absent"] = sorted(absent)
@@ -6571,7 +6674,9 @@ class DemoSuite(UavSuite):
         self.check_track_handover(plan)    # T1（2026-12-02，M3 第 4 項）
         self.check_first_seen(plan)        # E3（2026-12-03；12/04 改成「每個入侵者一個事件」）
         self.check_degrade(plan)           # F1（2026-12-04，M3 第 5 項）
+        self.check_air_role_end(plan, t0)  # A1（2026-12-13，O3 甲）
         self.check_stations(plan)          # S1（2026-12-07）
+        self.check_team(plan, t0)          # M1（2026-12-13）
         self.check_events(plan, t0)
         self.check_dog_zones()
         self.check_dog_equipment()         # Z3（2026-12-10）
@@ -6988,6 +7093,9 @@ def main():
                     help="loss：每個掉包率不重新啟動 cbba_node（2026-10-27 起預設重新啟動；要重現長時間累積的問題時用）")
     ap.add_argument("--gdb", action="store_true",
                     help="comm、loss：cbba_node 在 gdb 底下跑，當掉時 backtrace 印在 node_uavN.log（2026-10-27；要 RelWithDebInfo 編譯）")
+    ap.add_argument("--gz-state-log", action="store_true",
+                    help="demo：Gazebo 伺服器另外存狀態紀錄（out/<run>/gz_log），跑完可以用 docker/itest/gz_replay.sh 重播、"
+                         "錄俯瞰攝影機（2026-12-13，錄影改成事後重播的試驗）")
     ap.add_argument("--node-param", action="append", default=[], metavar="KEY=VALUE",
                     help="comm、loss：每台 cbba_node 多加的參數（可以給多次），例如 --node-param resend_gap=0.5 "
                          "--node-param completion_retry=0.5；記在 trials.csv、levels.csv 的 node_params，"
@@ -7001,6 +7109,7 @@ def main():
     env.executor = args.executor
     env.dog_mode = args.dog
     env.gdb = args.gdb
+    env.gz_state_log = args.gz_state_log
     env.node_params = []
     for kv in args.node_param:
         k, sep, v = kv.partition("=")

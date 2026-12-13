@@ -791,7 +791,7 @@ private:
     }
     for (const auto & r : plan.roles) {   // 站位挪開（2026-12-07）：itest S1 讀這一行
       if (r.location_source.find("-> spaced") != std::string::npos) {
-        RCLCPP_INFO(get_logger(), "%s 角色 %s 站位挪開：%s（離別的事件的站位至少 %.1f m）", a.event_id.c_str(), r.role.c_str(),
+        RCLCPP_INFO(get_logger(), "%s 角色 %s 站位挪開：%s（離別的站位〔別的事件或同一組〕至少 %.1f m）", a.event_id.c_str(), r.role.c_str(),
           r.location_source.c_str(), station_separation_m_);
       }
     }

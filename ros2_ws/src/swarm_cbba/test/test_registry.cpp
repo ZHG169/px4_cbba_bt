@@ -164,7 +164,7 @@ TEST(Registry, RepoRegistryLoadsAndMatchesCode)
   EXPECT_FALSE(reg.objectClass("gauge")->safety_distance_m.at("uav").has_value());   // 原文的「—」
 
   // 事件：原文的 perimeter_intrusion、unknown＋我們的 4 種；只有火警的偵測器（apriltag_fire_detector）已經有
-  EXPECT_EQ(reg.event_types.size(), 11u);   // 2026-11-28 加 inspection_request；2026-12-09 加 air_／ground_inspection_request；2026-12-10 加 gas_leak、gauge_anomaly
+  EXPECT_EQ(reg.event_types.size(), 13u);   // 2026-11-28 加 inspection_request；2026-12-09 加 air_／ground_inspection_request；2026-12-10 加 gas_leak、gauge_anomaly；2026-12-13 加 team_air_／team_ground_inspection_request
   const EventType * intrusion = reg.eventType("perimeter_intrusion");
   ASSERT_NE(intrusion, nullptr);
   EXPECT_EQ(intrusion->priority, 0);

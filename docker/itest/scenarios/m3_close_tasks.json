@@ -1,48 +1,20 @@
 {
-  "_說明": "2026-12-07：不同任務點、但兩點太近（< 2 m）。python3 docker/itest/itest.py demo --world yard --scenario m3_close_tasks --seed 7 --dog nav2。2026-12-09（使用者：一台無人機加一隻狗去做就不會遇到太近的問題，要兩台以上同一種平台）：兩群值班巡檢需求，每群三點、彼此相距 1.5 m——K1～K3 只派狗（platform quadruped → operator_request_ground → ground_inspection_request → 範本 inspection_point_ground），H1～H3 只派無人機（uav → air_inspection_request → inspection_point_air）。同一群一定是同一種平台的多台去，event_manager（Planner）展開時新站位要離別的事件還開著的同平台站位 ≥ 2 m（station_separation_m），太近就往外挪（log「站位挪開」）；挪不開時依優先級排先後（2-1 驗收情境 5）。S1 列出挪站位的紀錄（expect_spacing：沒挪就 FAIL）；D7（無人機）、Z2（狗）看 agent 之間的距離。",
+  "_說明": "2026-12-13 改（使用者：改成「一件事要多隻狗／多台無人機」）：兩則值班需求，各自要同一種平台的三台——K1 platform quadruped_team → operator_request_team_ground → team_ground_inspection_request → 範本 inspection_team_ground（三個狗角色 team_a～c，distinct、all_or_nothing，觀察點都是事件位置）；H1 uav_team → team_air_inspection_request → inspection_team_air（三台無人機）。規劃器展開時把同一組後面的角色往外挪 station_separation_m（2 m，log「站位挪開」）。S1 列出挪站位的紀錄（expect_spacing：沒挪就 FAIL）；M1 檢查每件事由三台不同的載具做、站位彼此 ≥ 2 m；D7（無人機）、Z2（狗）看 agent 之間的距離。12/09 版（兩群各三點、相距 1.5 m）的問題：CBBA 把 K1～K3 全給同一隻狗依序做，沒測到多台擠在一起。python3 docker/itest/itest.py demo --world yard --scenario m3_close_tasks --seed 7 --dog nav2",
   "expect_spacing": true,
   "requests": [
     {
       "name": "K1",
-      "x": 12.0,
-      "y": 22.0,
-      "at": 30,
-      "platform": "quadruped"
-    },
-    {
-      "name": "K2",
-      "x": 13.5,
-      "y": 22.0,
-      "at": 30,
-      "platform": "quadruped"
-    },
-    {
-      "name": "K3",
       "x": 12.75,
-      "y": 23.3,
+      "y": 22.4,
       "at": 30,
-      "platform": "quadruped"
+      "platform": "quadruped_team"
     },
     {
       "name": "H1",
-      "x": -2.0,
-      "y": -22.0,
-      "at": 30,
-      "platform": "uav"
-    },
-    {
-      "name": "H2",
-      "x": -0.5,
-      "y": -22.0,
-      "at": 30,
-      "platform": "uav"
-    },
-    {
-      "name": "H3",
       "x": -1.25,
-      "y": -20.7,
+      "y": -21.4,
       "at": 30,
-      "platform": "uav"
+      "platform": "uav_team"
     }
   ],
   "timeout": 600,
@@ -51,5 +23,9 @@
     "y": 0.0,
     "width": 60
   },
-  "_zoom說明": "2026-12-09：放大視角（跑完從 gazebo.mp4 裁出這一塊放大 → gazebo_zoom_labeled.mp4，不另加鏡頭）：兩群巡檢需求都在畫面裡，寬 60 m"
+  "_zoom說明": "2026-12-09：放大視角（跑完從 gazebo.mp4 裁出這一塊放大 → gazebo_zoom_labeled.mp4，不另加鏡頭）：兩群巡檢需求都在畫面裡，寬 60 m",
+  "expect_team": {
+    "K1": 3,
+    "H1": 3
+  }
 }
