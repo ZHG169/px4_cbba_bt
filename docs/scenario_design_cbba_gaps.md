@@ -32,7 +32,12 @@ event_rules 加這兩個欄位、event_manager 填進 inject_task，巡檢需求
 **要做的**：情境檔（`requests`、`fires` 照 `after` 觸發：「dog50 拿到 K1 而且離 K1 還有 15 m 以上」、「dog51 離 K2 < commit_radius」）；
 itest 加觸發條件（看狗的位置與 dog_assigned）與 P1～P3 檢查。程式本身不用改。
 
-## 2. 協同出價：`m3_coop_bid`（A/B）
+## 2. 協同出價：`m3_coop_bid`（A/B）——2026-12-13 改用 group 場景三 G17 做 A/B（完成）
+
+實作：itest group 的 G17 本來就是這個情境（巡檢中的狗 A 接要等 UAV 觀測的地面角色）。加 `--node-param coop_bidding=false` 的對照組，預期反過來由空閒的 B 接（`docs/cbba_validation_20261213.md` 第 8 節：預設 dog1 90.3 對 89.1、關掉 dog2 93.1 對 91.5，兩組 6／6）。SITL 的 demo 版（下面的構想）沒做：分配對位置很敏感，group 的假身體比較穩定。
+
+（以下是原本的構想）
+
 
 **要驗的**：角色要等前置角色（precedence）或會合隊友（sync）時，CBBA 用「有效到達時間 = max(自己, 前置角色, 會合隊友)」出價，
 不會因為「某隻狗自己到得最快」就硬搶，讓真正順路的狗接、其他狗留給別的任務。

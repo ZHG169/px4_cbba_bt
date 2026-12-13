@@ -50,7 +50,7 @@
 | 4 | 可行性 | 樓層 | 單元、節點（場景都單一樓層） |
 | 5 | 可行性 | 禁入區、禁飛區 | 單元、節點、情境（G16） |
 | 6 | 可行性 | 高度上限、室內飛行 | 單元、節點 |
-| 7 | 可行性 | 電量（做完並返航後 ≥ 存量；`must_return`＝false 時不算回程） | 單元、情境（m3_uav_fails）；`must_return` 只有單元 |
+| 7 | 可行性 | 電量（做完並返航後 ≥ 存量；`must_return`＝false 時不算回程） | 單元、節點（`must_iface.sh`，12/13）、情境（m3_uav_fails） |
 | 8 | 可行性 | 硬期限、release、expires | 單元、節點 |
 | 9 | 可行性 | bundle 上限 | 單元、情境（U5） |
 | 10 | 可行性 | 同組不同人（distinct） | 單元、節點、情境（G5） |
@@ -60,7 +60,7 @@
 | 14 | 分數 | 時間折扣（half_life） | 單元、離線實驗（TDR 階段 A～D） |
 | 15 | 分數 | 耗電比例 × w_E | 單元、離線實驗（狗的速度、耗電是佔位值） |
 | 16 | 分數 | 成功率打折 | 單元、節點 |
-| 17 | 分數 | 協同出價（等前置角色、會合隊友） | 單元（情境還沒做，見第 6 節） |
+| 17 | 分數 | 協同出價（等前置角色、會合隊友） | 單元、情境（group G17 A/B，12/13） |
 | 18 | 排序 | 優先級 → 分數 → 機號 | 單元、情境 |
 | 19 | 共識 | 17 條消解規則 | 單元（逐條） |
 | 20 | 共識 | 鄰居失聯釋放 | 單元、情境（comm） |
@@ -96,17 +96,34 @@
 
 ## 6. 還沒測、或測得不夠
 
-- **協同出價**：只有單元測試。情境已設計（`docs/scenario_design_cbba_gaps.md` 第 2 節，A/B 對照 `coop_bidding`），還沒實作
 - **弱網用新流程**：loss 的任務還是機器人直接建，沒經過閘道、TASK_SPEC、角色組
-- **多樓層、室內高度、`must_return`＝false**：只有單元或節點測試（場景本身沒有這些條件）
-- **簽章**（`security_mode` sign／require）：只有節點腳本，itest 都用 none
-- **時鐘偏差**：只有單元測試（模擬裡所有容器同一個時鐘）
-- **TDR 參數**：E（狗的實測速度、耗電）、F（Gazebo）沒做
+- **多樓層**：只有單元、節點（使用者 12/13：沒有場景，先不做）
+- **TDR 參數**：E（狗的實測速度、耗電）、F（Gazebo）沒做（使用者 12/13：等伯宇的實測資料）
 - **VLM、開放事件**：只有介面
 - **實機**：真狗、Node-RED 無人機、真的 mesh、chrony、Jetson；實機狗上的 cbba_node 要跟伯宇一樣用 Cyclone DDS
+- 12/13 補上的：協同出價（情境）、`must_return`＝false（節點）、簽章（完整系統）、時鐘偏差（節點），見第 8 節
 
 ## 7. 相關文件
 
 - `docs/scenario_design_cbba_gaps.md`：搶占、協同出價、故障能力三個情境的設計與實作
 - `docs/nav2_udp_drop_analysis.md`、`docs/sim_architecture_plan.md`：Nav2 丟包的原因、模擬架構調整
 - `cbba_core/doc/protocol.md`：協定（CAPABILITY_RESTORE 的格式在 `wire_capability_restore.hpp`）
+
+## 8. 12/13 的第二批（使用者 12/13 定的五件事＋補測；`docker/itest/test.sh batch1213`）
+
+| 項目 | 做法 | 結果（記錄） |
+|---|---|---|
+| O3：空中角色被略過 | **甲**：入侵範本的 aerial_overwatch 拿掉最後的 `return_to_dock`，交接就是角色的終點，回程交給平台（做完照平常接回巡邏）。和 2-1b 範本不同，原因寫在 `event_rules.yaml`。itest 新檢查 **A1**（空中角色交接後 DONE、不是被 O3 略過） | 入侵情境 3 輪 A1 PASS；O3 一次都沒觸發（m3_uav_absent 走 O1、m3_uav_fails 走 O2，照設計） |
+| 追蹤交接的條件 | 使用者 12/13：**全部＋不等＋底線**。在等無人機的角色（front、rear）裡，目前有執行者、連得上的都 `target_locked`（或 has_observation、已完成）才交接；沒有執行者、執行者失聯的不等；至少一個已鎖定才放手；最多跟 30 s。`handoverReady`（`step_leaves.hpp`，`test_skeleton` +2）；`Teammate.holder_lost`（swarm_interfaces **2.21.0**）；狗 BT patch 第 9 項：inspect 一開始就發 `target_locked` | `20261213_173052`、`173547`、`174146` 的 A1 都列出交接時兩隻狗都已鎖定或已完成 |
+| Nav2 擦近 | `nav2_dog_params.yaml`：`footprint_padding` 0.15 m、local costmap 5 → 20 Hz | Z2 最近 1.63～12.98 m（原本 0.77 m）；Nav2 等不到接單 0、CPU 沒變重 |
+| 一件事派多台 | 範本 `inspection_team_ground`／`_air`（三個角色、distinct、all_or_nothing）、事件 `team_*_inspection_request`（id 12、13）、角色 team_a～c；m3_close_tasks 改成兩則需求各要三台；itest 新檢查 **M1** | `20261213_121009` 11／11：三隻狗、三台無人機各一個角色，站位錯開剛好 2.00 m |
+| 斷網後完成被拒收 | 不改，照設計（火警寧可重複） | — |
+| `must_return`＝false | `swarm_cbba/test/must_iface.sh`（M0～M2） | 3／3：遠點 60 m 算回程的狗 infeasible、不算回程的出價 67.8 得標；近點 83.1 對 88.1 |
+| 時鐘偏差 | `swarm_cbba/test/skew_iface.sh`＋`clock_skew_shim.c`（LD_PRELOAD 只偏一個程序的 CLOCK_REALTIME） | ±2 s 各 3／3：告警、持有者沒被誤判失聯、expires 兩邊差 < 5 s |
+| 簽章 | itest 的 `--node-param` 擴充到 demo（閘道、無人機、狗），全隊 `security_mode require` 跑 m3_two_persons | `20261213_124746` 12／12，7 個節點都簽章、擋下 0 |
+| 協同出價 | group 場景三 G17 加 `coop_bidding=false` 對照組 | 預設：巡檢中的 dog1 接（90.3 對 89.1）；關掉：空閒的 dog2 接、到了乾等觀測（93.1 對 91.5）。兩組 6／6 |
+| 錄影改成事後重播 | 可行性試驗：`px4_sitl.sh` 的 `GZ_RECORD_DIR`、itest `--gz-state-log`、`docker/itest/gz_replay.sh`（重播＋錄俯瞰攝影機＋PSNR 比對）、`gz_replay_server.config` | ① 錄得出來：重播的世界叫 `default`、不載入紀錄裡的外掛 → 重播時用 `entity/system/add` 替俯瞰攝影機補掛 CameraVideoRecorder；PX4 的 server.config 重播時 Imu 當掉 → 只留場景廣播＋Sensors。248 s 對即時 228 s，差約 4 s。② 畫面一不一樣，PSNR 分不出（重播對即時 35.8～47.0 dB，即時自己隔 20 s 也有 37.9～45.2 dB）→ 要人看 `gz_replay/live_*.png`、`replay_*.png`。③ 省多少負載還沒量（這輪即時錄影也開著） |
+| 順便修的 | PX4 會把改過的參數存進 `rootfs/<N>/parameters.bson`：m3_uav_fails 設的 `COM_LOW_BAT_ACT 0` 之後每一輪 uav1 都留著 → `px4_sitl.sh` 開機時還原；`test_registry` 的事件數量 11 → 13 | s4_multi_dog 第一輪 uav3 起飛時 PX4 報電池異常、自己返航（141 輪只有這一次），重跑 11／11 |
+
+**target_locked 是代用（使用者 12/13：先用 A，單純測功能）**：雲台 action 只有「每存一張照片」才回 feedback，模擬的雲台不拍照、等幾秒就回 OK，沒有「轉到位」的訊號，所以用 inspect 開始（狗已站到位、gate 開了、雲台開始轉向）代替「相機鎖到人」。
+影響：狗已經在站位等無人機定位時，無人機一定位、gate 一開，兩隻狗同時開始 inspect、同時鎖定 → 無人機接手目標後很快就交接（`20261213_173547`：0.4 s）。之後：B 實機改成「第一張照片」；C 用狗前方相機的偵測（要接到 BT，和伯宇對）。

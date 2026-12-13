@@ -630,7 +630,11 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 
 ## 目前狀態（2026-12-11）
 
-### 12/10～11 摘要（先看這裡；12/09 起的工作**都還沒 commit**，最後一個 commit 是 `dfc2ae3`）
+### 12/13 摘要（先看這裡；**還沒 commit**，細節在 `docs/cbba_validation_20261213.md` 第 8 節）
+
+使用者 12/13 定、Claude 跑測試（`test.sh batch1213`，背景跑、跑完再分析，不輪詢）：O3 用**甲**（入侵範本的空中角色拿掉 return_to_dock，交接就是終點；itest A1）；追蹤交接改成**全部＋不等＋底線**（在等它的角色裡有執行者、連得上的都 target_locked 才放手，至少一個已鎖定；`handoverReady`、`Teammate.holder_lost`，swarm_interfaces 2.21.0；狗 BT patch 第 9 項 inspect 一開始就發 target_locked——**代用**，不是真的看到人，B 第一張照片／C 狗相機偵測之後再做）；Nav2 `footprint_padding` 0.15＋local costmap 20 Hz（Z2 0.77 → ≥ 1.63 m）；一件事派多台（`inspection_team_*`、m3_close_tasks、itest M1）；must_return、時鐘偏差的節點測試；全隊簽章；協同出價 A/B（group G17）；錄影重播試驗（錄得出來，畫面要人看、省多少還沒量）；`px4_sitl.sh` 開機還原 `COM_LOW_BAT_ACT`。TDR E／F、多樓層使用者說先不做。全部通過。
+
+### 12/10～11 摘要（舊；已 commit 到 `f6bf641`）
 
 測試改成**我寫 `docker/itest/test.sh`、使用者跑**（單元測試也放進去；`test.sh` 的 unit／shared／itest／load／nav2exp）。
 
