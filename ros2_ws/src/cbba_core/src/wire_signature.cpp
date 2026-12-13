@@ -14,6 +14,7 @@ bool isSignedType(PacketType type)
     case PacketType::TASK_SPEC:
     case PacketType::TASK_CLOSE:
     case PacketType::INCIDENT_UPDATE:
+    case PacketType::CAPABILITY_RESTORE:   // 有權限意義（2026-12-12）：只有授權的管理端能下達
       return true;
     default:
       return false;

@@ -36,6 +36,7 @@ add_library(${PROJECT_NAME}_core
   src/task_report.cpp
   src/wire_task_report.cpp
   src/wire_task_release.cpp
+  src/wire_capability_restore.cpp
   src/crypto.cpp
   src/wire_signature.cpp
   src/udp_link.cpp
@@ -85,6 +86,7 @@ set(CBBA_CORE_TESTS
   test_approval
   test_wire_task_report
   test_wire_task_release
+  test_wire_capability_restore
   test_task_release
   test_task_report
   test_crypto

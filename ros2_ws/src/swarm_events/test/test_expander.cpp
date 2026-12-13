@@ -314,6 +314,39 @@ TEST(Expander, FleetFeasibilityUsesAvailableAgents)
   EXPECT_TRUE(warned);
 }
 
+TEST(Expander, CommitRadiusFromRules)
+{
+  // 搶占的 commit_radius_m、preempt_margin_pct（2026-12-11）：規則有寫就帶到角色（再由 event_manager 填進 inject_task），
+  // 沒寫是 0；yard 的巡檢需求範本到點前 3 m 內不被搶
+  ExpandOptions opt;
+  opt.rule = "inspection_point_ground";
+  const Plan plan = swarm_events::expand(incident("ground_inspection_request", 10.0, -5.0), fx().rules, fx().registry,
+      fx().site, opt);
+  ASSERT_TRUE(plan.ok) << plan.code << " " << plan.reason;
+  EXPECT_DOUBLE_EQ(role(plan, "inspector").commit_radius_m, 3.0);
+  const Plan fire = swarm_events::expand(incident("fire", 10.0, -5.0), fx().rules, fx().registry, fx().site);
+  ASSERT_TRUE(fire.ok) << fire.reason;
+  for (const auto & r : fire.roles) {
+    EXPECT_DOUBLE_EQ(r.commit_radius_m, 0.0) << r.role;
+  }
+  const auto rules = swarm_events::loadEventRules(writeRules(
+    "  margin:\n"
+    "    roles:\n"
+    "      - role: inspector\n"
+    "        platform: quadruped\n"
+    "        required_capabilities: [mobility_ground, rgb_camera]\n"
+    "        commit_radius_m: 2.5\n"
+    "        preempt_margin_pct: 20\n"
+    "        steps:\n"
+    "          - {action: go_to}\n"));
+  ExpandOptions o2;
+  o2.rule = "margin";
+  const Plan p2 = swarm_events::expand(incident("fire", 0.0, 0.0), rules, fx().registry, fx().site, o2);
+  ASSERT_TRUE(p2.ok) << p2.reason;
+  EXPECT_DOUBLE_EQ(p2.roles[0].commit_radius_m, 2.5);
+  EXPECT_EQ(p2.roles[0].preempt_margin_pct, 20);
+}
+
 TEST(Expander, EnduranceWarning)
 {
   // 作業時間超過 UAV 的續航（900 s）→ 只警告，不擋

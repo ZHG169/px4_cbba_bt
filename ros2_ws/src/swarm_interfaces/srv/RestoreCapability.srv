@@ -1,0 +1,9 @@
+# 能力恢復（2026-12-12）：值班確認某台的工具修好了，從閘道下達恢復（閘道的 /gcs/restore_capability）。
+# E_HW 回報的故障能力是「故障」狀態（不是拿掉）：不需要它的任務照接；修好後用這個放回來。
+# 閘道送 CAPABILITY_RESTORE（機間封包，種類 17，轉送）給那台；那台的 cbba_node 清掉故障標記、印 log，
+# 之後的 AGENT_STATE 帶回這個能力（閘道的 /gcs/capability_faults 跟著更新）。
+uint16 agent_id          # 哪一台（機號）
+string capability        # 能力名稱（tools.yaml 的 name，例如 thermal_camera）
+---
+bool accepted            # 已送出（agent_id、能力不認得、或這個節點不是授權的管理端時 false）
+string detail

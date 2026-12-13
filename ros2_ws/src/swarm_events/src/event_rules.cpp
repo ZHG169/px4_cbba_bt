@@ -79,6 +79,18 @@ RoleRule parseRole(const YAML::Node & node, const std::string & path, const std:
   if (node["service_time_s"]) {
     r.service_time_s = node["service_time_s"].as<double>();
   }
+  if (node["commit_radius_m"]) {
+    r.commit_radius_m = node["commit_radius_m"].as<double>();
+    if (r.commit_radius_m < 0.0) {
+      fail(path, w + ".commit_radius_m", "不能是負的");
+    }
+  }
+  if (node["preempt_margin_pct"]) {
+    r.preempt_margin_pct = node["preempt_margin_pct"].as<int>();
+    if (r.preempt_margin_pct < 0 || r.preempt_margin_pct > 255) {
+      fail(path, w + ".preempt_margin_pct", "要在 0～255");
+    }
+  }
   r.retarget = node["retarget"] ? node["retarget"].as<bool>() : true;
   if (!node["steps"] || !node["steps"].IsSequence()) {
     fail(path, w + ".steps", "要是清單");

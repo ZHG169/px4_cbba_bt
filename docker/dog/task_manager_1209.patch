@@ -10,12 +10,15 @@
 #     （11/20 版在 BT 的 GoTo，12/09 起 Nav2 在 adapter，改在 dog_adapter.py 的 move()）
 #   7（2026-12-10）inspect 的 mode：BT 收 rgb、thermal、zoom 並傳給 adapter（原本只收 rgb）；dog_adapter.py 的參數 inspect_modes
 #     （預設 [rgb]）列這隻狗能做的模式，沒有的回 E_PRECONDITION。模擬只有一顆相機，模式不影響雲台的動作（itest s4：狗各有專長）
+#   8（2026-12-12）E_HW 的故障能力：adapter 回 E_HW＋failed_capability 時，BT 的 task_result 照填 failed_capability（原本刻意留空）。
+#     cbba_node 把那個能力標成「故障」（不是拿掉）：不需要它的任務照接，修好後值班從閘道下達恢復（或狗上發 capability_restored）。
+#     dog_adapter.py 的參數 hw_fault_modes（itest 的故障注入：用這些模式 inspect 時回 E_HW；dog_bt.sh 的 DOG_HW_FAULT）
 #   測試：test/test_dog_adapter_retry.py（第 6 項；假的 NavigateToPose：立刻失敗沒錯誤碼 → 重送、有錯誤碼 → 不重送）
 # 介面：swarm_interfaces 2.19.0（ExecuteStep 有他加的 attachment／attachments）
 # 套法：dog_bt.sh prepare（預設從 docs/reference 的 12/09 快照複製到 dog_src/，DOG_PATCH 指到這個檔案）
 diff -ruN a/task_manager/adapter/dog_adapter.py b/task_manager/adapter/dog_adapter.py
---- a/task_manager/adapter/dog_adapter.py	2026-12-10 11:42:38.444270113 +0800
-+++ b/task_manager/adapter/dog_adapter.py	2026-12-10 14:24:00.930978501 +0800
+--- a/task_manager/adapter/dog_adapter.py	2026-12-12 01:15:00.002574983 +0800
++++ b/task_manager/adapter/dog_adapter.py	2026-12-12 01:15:12.155208256 +0800
 @@ -10,6 +10,7 @@
  The emergency stop is task_manager's alone (it cancels the running step, we cancel Nav2): this adapter keeps no e-stop state of its own,
  a second listener of that one-shot topic can miss the release and refuse every step after it. A step without a deadline gets timeout_s of its action (actions_file = registry/actions.yaml). A Nav2 goal accepted after its step
@@ -24,17 +27,20 @@ diff -ruN a/task_manager/adapter/dog_adapter.py b/task_manager/adapter/dog_adapt
  """
  import math
  import time
-@@ -43,6 +44,9 @@
+@@ -43,6 +44,12 @@
          self.ptz = self.client(PtzInspect, p('ptz_action', 'ptz_inspect'))
          self.own_dock = dict(zip(('x', 'y', 'yaw'), p('dock', [0.0, 0.0, 0.0])))   # this dog's dock
          self.ptz_timeout = p('ptz_timeout_s', 30.0)   # for the gimbal to turn and shoot, when the step has no deadline
 +        # px4_cbba_bt (2026-12-10): inspect modes this dog can do (registry/actions.yaml: rgb; thermal needs thermal_camera, zoom
 +        # needs zoom). The gimbal goal is the same for each (the sim has one camera); a real dog lists only what it carries
 +        self.inspect_modes = list(p('inspect_modes', ['rgb']))
++        # px4_cbba_bt (2026-12-12): fault injection for the itest (m3_hw_fault). inspect in one of these modes fails with E_HW and the
++        # broken capability, as a real gimbal / camera fault would. Empty in normal runs
++        self.hw_fault_modes = [m for m in p('hw_fault_modes', ['']) if m]
          self.server_wait = p('server_wait_s', 5.0)    # Nav2 / the gimbal not there: wait this long (task_manager's nav_wait_ms)
          self.ack_wait = p('ack_wait_s', 1.0)          # ... and this long for it to accept a goal (nav_ack_ms)
          tpl = p('speak_templates_file', '')
-@@ -119,7 +123,18 @@
+@@ -119,7 +126,18 @@
              if not first and self._remaining > 0:
                  first.append(self._remaining)
  
@@ -54,20 +60,25 @@ diff -ruN a/task_manager/adapter/dog_adapter.py b/task_manager/adapter/dog_adapt
          if r.status == GoalStatus.STATUS_SUCCEEDED:
              return
          if r.status == GoalStatus.STATUS_CANCELED:
-@@ -132,8 +147,8 @@
+@@ -132,8 +150,12 @@
      def do_inspect(self, s):
          if not s.loc:
              raise StepError('E_PRECONDITION', 'inspect 缺 location（要看哪裡）')
 -        if s.params.get('mode', 'rgb') != 'rgb':
 -            raise StepError('E_PRECONDITION', f"inspect 的 mode 只有 rgb：{s.params['mode']}")
++        if s.params.get('mode', 'rgb') in self.hw_fault_modes:
++            mode = s.params.get('mode', 'rgb')
++            cap = {'rgb': 'rgb_camera', 'thermal': 'thermal_camera', 'zoom': 'zoom'}.get(mode, mode)
++            raise StepError('E_HW', f'inspect 的 {mode} 故障（hw_fault_modes 模擬）', cap)
 +        if s.params.get('mode', 'rgb') not in self.inspect_modes:
 +            raise StepError('E_PRECONDITION', f"inspect 的 mode {s.params['mode']} 這隻狗沒有（inspect_modes {self.inspect_modes}）")
          n = s.params.get('snapshots', 1)
          if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 255:
              raise StepError('E_PRECONDITION', f'inspect 的 snapshots 要是 0..255 的整數：{n}')
+Binary files a/task_manager/adapter/__pycache__/dog_adapter.cpython-312.pyc and b/task_manager/adapter/__pycache__/dog_adapter.cpython-312.pyc differ
 diff -ruN a/task_manager/bt/mission.xml b/task_manager/bt/mission.xml
---- a/task_manager/bt/mission.xml	2026-12-10 11:42:38.444323684 +0800
-+++ b/task_manager/bt/mission.xml	2026-12-10 11:43:19.289878822 +0800
+--- a/task_manager/bt/mission.xml	2026-12-12 01:15:00.002623478 +0800
++++ b/task_manager/bt/mission.xml	2026-12-12 01:15:00.007870016 +0800
 @@ -30,6 +30,8 @@
        <LoopTask queue="{tasks}" value="{task}" if_empty="SUCCESS">
          <Fallback name="RunOrHandleFailure">
@@ -78,9 +89,23 @@ diff -ruN a/task_manager/bt/mission.xml b/task_manager/bt/mission.xml
              <SubTree ID="RunOneTask" _autoremap="true"/>
            </Sequence>
 diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/include/task_manager/bt_nodes.hpp
---- a/task_manager/include/task_manager/bt_nodes.hpp	2026-12-10 11:42:38.444465452 +0800
-+++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-12-10 14:24:00.930655854 +0800
-@@ -118,6 +118,19 @@
+--- a/task_manager/include/task_manager/bt_nodes.hpp	2026-12-12 01:15:00.002746157 +0800
++++ b/task_manager/include/task_manager/bt_nodes.hpp	2026-12-12 01:15:12.154816291 +0800
+@@ -89,8 +89,11 @@
+   double      track_distance = 2.0;                         // Track -> its GoTo (a `track` step): how far from the target to stand, m
+   // The last step the adapter failed: the line it gave (last_error starts with it) and its failure_code. failureCode() answers from here:
+   // which Nav2 / gimbal error is which E_* code is the adapter's table, not ours.
+-  struct StepFail { std::string detail, code; } step_fail;
+-  void failStep(const std::string& detail, const std::string& code) { last_error = detail; step_fail = {detail, code}; }
++  // px4_cbba_bt (2026-12-12): + the broken capability the adapter named with E_HW (ExecuteStep.Result.failed_capability)
++  struct StepFail { std::string detail, code, capability; } step_fail;
++  void failStep(const std::string& detail, const std::string& code, const std::string& capability = "") {
++    last_error = detail; step_fail = {detail, code, capability};
++  }
+   uint16_t    revision = 0;                                 // revision of the CBBA task in hand; rides in every step
+   bool        aborted = false;
+   bool        abort_requested = false;
+@@ -118,6 +121,19 @@
    int step = 0;                                                // the step in hand: its position in the list it came from, 0 = not from a list
    std::vector<std::string> step_findings;                      // photos of the step in hand, moved into its record
    std::function<void(const std::string&)> step_status_pub;     // /<ns>/step_status (std_msgs/String, JSON): one message per step state change
@@ -100,7 +125,7 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
    struct OpenStep { bool on = false; std::string waypoint, action; int step = 0; } open_step;   // announced `running`, not closed yet
    void record(Record r, bool announce = true);                 // fills step / failure_code / findings, stores it, announces done / failed
    void stepStart(const std::string& wp, const std::string& action, int step_no);   // announces running
-@@ -185,6 +198,16 @@
+@@ -185,6 +201,16 @@
        + ",\"failure_code\":" + jstr(code) + ",\"detail\":" + jstr(detail) + ",\"findings\":[";
    for (size_t i = 0; i < findings.size(); ++i) o += (i ? "," : "") + jstr(findings[i]);
    g_ctx.step_status_pub(o + "]}");
@@ -117,7 +142,28 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
  }
  inline void Ctx::record(Record r, bool announce) {
    const bool walk = r.action == "goto" || r.action == "waypoint" || r.action == "report_result";
-@@ -405,9 +428,22 @@
+@@ -257,7 +283,7 @@
+ // A step that did not succeed -> a line for the log and the report, and the adapter's failure_code kept with it (g_ctx.step_fail).
+ // The line is the first word of the adapter's detail when that is a name (NAV_FAILED(208), PTZ_TIMEOUT: kept as text, never read here).
+ inline std::string stepFailed(const std::shared_ptr<ExecuteStepAction::Result>& r, const char* canceled, const char* timeout) {
+-  std::string line, code;
++  std::string line, code, capability;
+   if (!r) { line = "STEP_NO_RESULT"; code = "E_COMM"; }
+   else if (r->status == ExecuteStepAction::Result::CANCELED || (r->failure_code.empty() && r->status == ExecuteStepAction::Result::FAILED && r->detail.find("INTERNAL_ERROR") != 0))
+     line = canceled;   // a newer goal took its place, or somebody else stopped what the adapter was running: nobody's failure
+@@ -266,9 +292,10 @@
+     const std::string head = r->detail.substr(0, r->detail.find(' '));
+     const bool name = !head.empty() && std::all_of(head.begin(), head.end(), [](unsigned char c) { return std::isupper(c) || std::isdigit(c) || c == '_' || c == '(' || c == ')'; });
+     code = r->failure_code;
++    if (code == "E_HW") capability = r->failed_capability;
+     line = name ? head : (code.empty() ? std::string("STEP_FAILED") : code) + " " + r->detail;
+   }
+-  g_ctx.failStep(line, code);
++  g_ctx.failStep(line, code, capability);
+   return line;
+ }
+ 
+@@ -405,9 +432,22 @@
        return;
      }
      t_ = in.value();
@@ -141,7 +187,7 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
      if (!t_.get("timeout").empty()) goal_.deadline = node_->now() + rclcpp::Duration::from_seconds(g.timeout);   // the task's own `timeout`; none = the adapter's (timeout_s of inspect in registry/actions.yaml)
      say("PtzInspect", "→ inspect  " + g_ctx.current_waypoint + " 盯 ("
          + fmt(g.target.point.x) + ", " + fmt(g.target.point.y) + ", " + fmt(g.target.point.z)
-@@ -635,6 +671,45 @@
+@@ -635,6 +675,45 @@
    }
  };
  
@@ -187,7 +233,7 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
  class HandleTaskFailure : public BT::SyncActionNode {
  public:
    HandleTaskFailure(const std::string& n, const BT::NodeConfig& c) : SyncActionNode(n, c) {}
-@@ -1282,6 +1357,7 @@
+@@ -1282,6 +1361,7 @@
    f.registerNodeType<HandleWaypointFailure>("HandleWaypointFailure");
    f.registerNodeType<LoadTasks>("LoadTasks");
    f.registerNodeType<SplitTask>("SplitTask");
@@ -196,8 +242,8 @@ diff -ruN a/task_manager/include/task_manager/bt_nodes.hpp b/task_manager/includ
    f.registerNodeType<MarkMissionAborted>("MarkMissionAborted");
    f.registerNodeType<ReportTaskResult>("ReportTaskResult");
 diff -ruN a/task_manager/include/task_manager/step_format.hpp b/task_manager/include/task_manager/step_format.hpp
---- a/task_manager/include/task_manager/step_format.hpp	2026-12-10 11:42:38.444506865 +0800
-+++ b/task_manager/include/task_manager/step_format.hpp	2026-12-10 14:24:00.929817068 +0800
+--- a/task_manager/include/task_manager/step_format.hpp	2026-12-12 01:15:00.002783542 +0800
++++ b/task_manager/include/task_manager/step_format.hpp	2026-12-12 01:15:00.008183356 +0800
 @@ -109,7 +109,12 @@
      }
    } else if (a == "inspect") {                          // location = where the camera looks; none = the task's position
@@ -213,8 +259,8 @@ diff -ruN a/task_manager/include/task_manager/step_format.hpp b/task_manager/inc
      if (!loc.IsNull() && !lookAt(loc, tb, t, err)) return false;
    } else if (a == "track") {                            // location (last seen) and object are taken and not used: the task's own target is followed
 diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manager_node.cpp
---- a/task_manager/src/task_manager_node.cpp	2026-12-10 11:42:38.444603360 +0800
-+++ b/task_manager/src/task_manager_node.cpp	2026-12-10 11:43:19.290718770 +0800
+--- a/task_manager/src/task_manager_node.cpp	2026-12-12 01:15:00.002863511 +0800
++++ b/task_manager/src/task_manager_node.cpp	2026-12-12 01:15:12.155087293 +0800
 @@ -12,7 +12,9 @@
  #include <sensor_msgs/msg/battery_state.hpp>
  #include <swarm_interfaces/msg/robot_state.hpp>
@@ -265,7 +311,26 @@ diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manag
      alert_pub_ = create_publisher<std_msgs::msg::String>("/operator_alerts", rclcpp::QoS(10).reliable());   // fleet-wide: one list for the person on duty
      g_ctx.alert_pub = [this](const std::string& json) {
        std_msgs::msg::String m; m.data = "{\"robot\":" + jstr(get_namespace()) + "," + json.substr(1); alert_pub_->publish(m);
-@@ -368,7 +403,21 @@
+@@ -149,9 +184,15 @@
+     g_ctx.task_result_pub = [this](TaskId id, bool ok, const std::string& detail) {
+       swarm_interfaces::msg::TaskResult r;
+       r.task_id = id; r.success = ok; r.detail = detail; r.reason = failureReason(ok, detail);
+-      // swarm_interfaces v2.0: with a failure_code cbba_node classes the failure by it and ignores `reason`. failed_capability stays
+-      // empty: it would take the dog out of every task needing that tool until cbba_node restarts, too much for one failed attempt
+-      if (!ok) r.failure_code = resultFailureCode(detail);
++      // swarm_interfaces v2.0: with a failure_code cbba_node classes the failure by it and ignores `reason`.
++      // px4_cbba_bt (2026-12-12): E_HW also names the broken tool (failed_capability). cbba_node marks that capability FAULTY, not
++      // gone: the dog keeps every task that does not need it, and the tool comes back when the operator restores it from the
++      // gateway (or a capability_restored on this dog) once it is fixed. Was left empty (out until cbba_node restarted).
++      if (!ok) {
++        r.failure_code = resultFailureCode(detail);
++        if (r.failure_code == "E_HW" && !g_ctx.step_fail.capability.empty() && detail.rfind(g_ctx.step_fail.detail, 0) == 0)
++          r.failed_capability = g_ctx.step_fail.capability;
++      }
+       const std::string mine = "cbba_" + std::to_string(id) + "  ";
+       if (g_ctx.finding.first == id) r.findings_uri = g_ctx.finding.second;   // the evidence file ReportFinding just wrote
+       else for (const auto& img : g_ctx.images)
+@@ -368,7 +409,21 @@
      }
      if (t.task_id == cur) {   // resend / transient_local replay; a newer revision of the task in hand is its target having moved
        // ponytail: only the position of a new revision is taken; its spec is not re-read (the bridge never changes the steps of a card)
@@ -288,7 +353,7 @@ diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manag
        return;
      }
      if (g_ctx.emergency) {
-@@ -607,6 +656,11 @@
+@@ -607,6 +662,11 @@
    rclcpp::Subscription<SwarmTask>::SharedPtr task_update_sub_;
    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr task_kind_sub_;
    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr alert_pub_, action_pub_, step_status_pub_;
@@ -302,7 +367,7 @@ diff -ruN a/task_manager/src/task_manager_node.cpp b/task_manager/src/task_manag
    std::string last_action_;
 diff -ruN a/task_manager/test/test_dog_adapter_retry.py b/task_manager/test/test_dog_adapter_retry.py
 --- a/task_manager/test/test_dog_adapter_retry.py	1970-01-01 08:00:00.000000000 +0800
-+++ b/task_manager/test/test_dog_adapter_retry.py	2026-12-10 14:23:25.257663454 +0800
++++ b/task_manager/test/test_dog_adapter_retry.py	2026-12-12 01:15:00.008447847 +0800
 @@ -0,0 +1,94 @@
 +#!/usr/bin/env python3
 +"""px4_cbba_bt (2026-12-10): dog_adapter.move() sends a goal again when Nav2 fails within seconds with no error code
@@ -399,8 +464,8 @@ diff -ruN a/task_manager/test/test_dog_adapter_retry.py b/task_manager/test/test
 +if __name__ == '__main__':
 +    main()
 diff -ruN a/task_manager/test/test_tree.cpp b/task_manager/test/test_tree.cpp
---- a/task_manager/test/test_tree.cpp	2026-12-10 11:42:38.444903401 +0800
-+++ b/task_manager/test/test_tree.cpp	2026-12-10 14:25:44.247665578 +0800
+--- a/task_manager/test/test_tree.cpp	2026-12-12 01:15:00.003136776 +0800
++++ b/task_manager/test/test_tree.cpp	2026-12-12 01:15:00.008572857 +0800
 @@ -1667,7 +1667,7 @@
      {R"([{"action":"alert_operator","params":{"message":"m","level":"high"}}])",     "第 1 步", "level 已改名 severity"},
      {R"([{"action":"alert_operator","params":{"message":"m","severity":"high"}}])",  "第 1 步", "severity"},

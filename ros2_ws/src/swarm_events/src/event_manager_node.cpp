@@ -873,6 +873,8 @@ private:
       req->position.z = r.z;
       req->value = static_cast<float>(r.value);
       req->service_time_s = static_cast<float>(r.service_time_s);
+      req->commit_radius = static_cast<float>(r.commit_radius_m);                 // 2026-12-11：原本沒填（一直是 0）
+      req->preempt_margin_pct = static_cast<std::uint8_t>(r.preempt_margin_pct);
       req->expires_sec = static_cast<float>(r.expires_s);
       req->role_index = r.role_index;
       req->role_count = r.role_count;

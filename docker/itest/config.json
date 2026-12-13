@@ -174,7 +174,7 @@
     "stop_pattern": "__node:=v60[a-z0-9_]*_cbba_node( |$)",
     "sim_start": "exec python3 {repo}/docker/scripts/fake_dog.py --world {world} --ns {ns} --id {id} --model {ns}_standin --start {x} {y} --speed {speed}",
     "sim_stop_pattern": "fake_dog.py",
-    "bt_start": "DOG_DOCK={x},{y} DOG_INSPECT_MODES={modes} DOG_TF_TOPIC=/tf_slow exec dog_bt.sh start {ns} {id} {mission}",
+    "bt_start": "DOG_DOCK={x},{y} DOG_INSPECT_MODES={modes} DOG_TF_TOPIC=/tf_slow DOG_HW_FAULT={hwfault} exec dog_bt.sh start {ns} {id} {mission}",
     "_bt_說明": "2026-12-10：伯宇 12/09 的 task_manager 要和他的 dog_adapter.py 一起開（dog_bt.sh start 會開）；DOG_DOCK 是 return_to_dock 的停靠點（狗的出生點）；停的時候兩個都要關",
     "bt_stop_pattern": "lib/task_manager/(task_manager_node|dog_adapter.py)",
     "bt_check": "test -f /home/ncrl/CBBA_BT/dog_ws/install/setup.bash",

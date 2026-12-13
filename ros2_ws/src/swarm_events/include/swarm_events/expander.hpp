@@ -67,6 +67,8 @@ struct PlannedRole
   double expires_s{0.0};
   double value{100.0};
   double service_time_s{30.0};
+  double commit_radius_m{0.0};    // 規則的 commit_radius_m（2026-12-11）
+  int preempt_margin_pct{0};      // 規則的 preempt_margin_pct
   bool retarget{true};            // false：changedRoles 不看位置的變化（規則的 retarget）
   std::string spec;               // 角色 TaskSpec（JSON）：{"template", "role", "steps", "report_policy"?}
   // 站位（2026-12-07）：agent 真正站的地方＝第一個 go_to 的位置（有 standoff 的是 stand，否則是 x, y）

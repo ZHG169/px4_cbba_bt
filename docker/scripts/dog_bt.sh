@@ -17,7 +17,7 @@
 #                                          到 <repo>/dog_ws（overlay 在 ros2_ws/install 上；不碰共用的 ros2_ws/build、install）
 #    dog_bt.sh start <ns> <機號> [任務檔]     啟動一隻狗的 dog_adapter.py（背景，log 在 /tmp/dog_adapter_<ns>.log）和 task_manager（前景；
 #                                          itest 用 docker exec -d 開）；return_to_dock 的停靠點用環境變數 DOG_DOCK="x,y[,yaw]"
-#                                          （沒給時 adapter 的預設是 (0, 0)：yard 是變壓器，要給）；DOG_INSPECT_MODES="rgb,thermal"
+#                                          （沒給時 adapter 的預設是 (0, 0)：yard 是變壓器，要給）；DOG_INSPECT_MODES="rgb,thermal"；DOG_HW_FAULT="thermal"：故障注入（patch 第 8 項，itest m3_hw_fault），用這些模式 inspect 回 E_HW
 #                                          是這隻狗 inspect 能用的模式（patch 第 7 項，預設 rgb）；DOG_TF_TOPIC=/tf_slow 時
 #                                          adapter 改聽降頻的 TF（要有一個 tf_throttle 在跑：ros2 run task_manager tf_throttle，
 #                                          照伯宇 12/09；itest 會開）；預設 /tf；
@@ -102,6 +102,7 @@ case "${1:-}" in
                 -p base_frame:="${NS}/base_link" "${DOCK_ARG[@]}" \
                 -p actions_file:="${REPO}/registry/actions.yaml" \
                 -p "inspect_modes:=[${DOG_INSPECT_MODES:-rgb}]" \
+                -p "hw_fault_modes:=[${DOG_HW_FAULT:-''}]" \
                 -r "/tf:=${DOG_TF_TOPIC:-/tf}" \
                 -p speak_templates_file:="${SHARE}/config/speak_templates.yaml" \
                 > "/tmp/dog_adapter_${NS}.log" 2>&1 &

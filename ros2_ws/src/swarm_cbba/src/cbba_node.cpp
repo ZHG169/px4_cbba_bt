@@ -112,6 +112,7 @@
 #include <swarm_interfaces/msg/teammates.hpp>
 #include <swarm_interfaces/srv/approve_task.hpp>
 #include <swarm_interfaces/srv/inject_task.hpp>
+#include <swarm_interfaces/srv/restore_capability.hpp>
 
 #include "cbba_core/assignment_manager.hpp"
 #include "cbba_core/capabilities.hpp"
@@ -140,6 +141,7 @@ using AssignmentsMsg = swarm_interfaces::msg::TaskAssignments;
 using PresencesMsg = swarm_interfaces::msg::AgentPresences;
 using InjectTaskSrv = swarm_interfaces::srv::InjectTask;
 using ApproveTaskSrv = swarm_interfaces::srv::ApproveTask;
+using RestoreCapabilitySrv = swarm_interfaces::srv::RestoreCapability;
 using ApprovalStateMsg = swarm_interfaces::msg::ApprovalState;
 using TaskReportMsg = swarm_interfaces::msg::TaskReport;
 using IncidentEvidenceMsg = swarm_interfaces::msg::IncidentEvidence;
@@ -798,6 +800,14 @@ public:
       inject_srv_ = create_service<InjectTaskSrv>(topic("inject_task"),
           [this](const std::shared_ptr<InjectTaskSrv::Request> req,
           std::shared_ptr<InjectTaskSrv::Response> res) {onInject(*req, *res);});
+      // 能力的故障與恢復（2026-12-12）：E_HW 回報的故障能力是「故障」狀態，不是拿掉。值班從這裡看誰的哪個工具壞了
+      // （capability_faults：fleet.yaml 宣告的扣掉 AGENT_STATE 的可用能力），修好後下達恢復（restore_capability）
+      restore_topic_ = topic("restore_capability");
+      restore_srv_ = create_service<RestoreCapabilitySrv>(restore_topic_,
+          [this](const std::shared_ptr<RestoreCapabilitySrv::Request> req,
+          std::shared_ptr<RestoreCapabilitySrv::Response> res) {onRestoreCapability(*req, *res);});
+      faults_pub_ = create_publisher<std_msgs::msg::String>(topic("capability_faults"),
+          rclcpp::QoS(1).reliable().transient_local());
       if (epoch_ == 0) {
         RCLCPP_WARN(get_logger(), "閘道沒有世代：inject_task 會全部拒絕");
       }
@@ -2474,7 +2484,8 @@ private:
     }
   }
 
-  // 能力恢復（任務欄位補齊 08，2026-11-18）：E_HW 拿掉的能力，BT／維修確認好了發 capability_restored（能力名稱）放回來
+  // 能力恢復（任務欄位補齊 08，2026-11-18）：E_HW 標成故障的能力，BT／維修確認好了發 capability_restored（能力名稱）放回來；
+  // 2026-12-12 起也可以由值班從閘道下達（CAPABILITY_RESTORE）
   void onCapabilityRestored(const std_msgs::msg::String & msg)
   {
     const auto cap = capabilityFromName(msg.data);
@@ -2482,14 +2493,100 @@ private:
       RCLCPP_WARN(get_logger(), "capability_restored：不認得的能力「%s」", msg.data.c_str());
       return;
     }
-    if ((state_.failed_caps & capBit(*cap)) == 0) {
-      RCLCPP_INFO(get_logger(), "capability_restored：%s 本來就沒有標成故障", capabilityName(*cap));
+    restoreLocalCapability(*cap, "capability_restored");
+  }
+
+  void restoreLocalCapability(Capability cap, const char * source)
+  {
+    if ((state_.failed_caps & capBit(cap)) == 0) {
+      RCLCPP_INFO(get_logger(), "%s：%s 本來就沒有標成故障", source, capabilityName(cap));
       return;
     }
-    state_.failed_caps &= ~capBit(*cap);
-    RCLCPP_INFO(get_logger(), "能力 %s 恢復：之後可以對需要它的任務出價；可用能力 %s", capabilityName(*cap),
+    state_.failed_caps &= ~capBit(cap);
+    RCLCPP_INFO(get_logger(), "能力 %s 恢復（%s）：之後可以對需要它的任務出價；可用能力 %s", capabilityName(cap), source,
       capabilitiesToString(availableCaps(state_)).c_str());
     updateSupportedActions(wallNow());
+  }
+
+  // 閘道：值班下達「這台的這個能力修好了」（2026-12-12）
+  void onRestoreCapability(const RestoreCapabilitySrv::Request & req, RestoreCapabilitySrv::Response & res)
+  {
+    const auto cap = capabilityFromName(req.capability);
+    if (!cap) {
+      res.accepted = false;
+      res.detail = "不認得的能力「" + req.capability + "」（tools.yaml 的 name）";
+      return;
+    }
+    res.accepted = comm_->restoreCapability(req.agent_id, static_cast<std::uint8_t>(*cap), wallNow());
+    res.detail = res.accepted ? "已送出 CAPABILITY_RESTORE" : "沒送出：機號不合法，或這個節點不在 cancel_authorities";
+    RCLCPP_INFO(get_logger(), "能力恢復：agent %u 的 %s → %s", static_cast<unsigned>(req.agent_id), capabilityName(*cap),
+      res.detail.c_str());
+  }
+
+  // 閘道：各台故障中的能力 = fleet.yaml 宣告的 − AGENT_STATE 的可用能力（還在線上的；2026-12-12）。有變化才發、印 log
+  void publishCapabilityFaults(double now)
+  {
+    if (now - faults_checked_ < 1.0) {
+      return;
+    }
+    faults_checked_ = now;
+    const auto alive = comm_->aliveNeighbors(now);
+    std::map<AgentId, Capabilities> faults;
+    for (const auto & robot : registry_->robots) {
+      if (std::find(alive.begin(), alive.end(), robot.id) == alive.end()) {
+        continue;
+      }
+      const auto & ns = comm_->neighbors();
+      const auto n = ns.find(robot.id);
+      if (n == ns.end() || !n->second.has_status || n->second.gateway) {
+        continue;
+      }
+      Capabilities declared = 0;
+      for (const auto & name : robot.capabilities) {
+        if (const auto c = capabilityFromName(name)) {
+          declared |= capBit(*c);
+        }
+      }
+      const Capabilities missing = declared & ~n->second.capabilities;
+      if (missing != 0) {
+        faults[robot.id] = missing;
+      }
+    }
+    if (faults == last_faults_) {
+      return;
+    }
+    for (const auto & [agent, caps] : faults) {
+      const auto old = last_faults_.find(agent);
+      const Capabilities fresh = caps & ~(old == last_faults_.end() ? 0 : old->second);
+      if (fresh != 0) {
+        RCLCPP_WARN(get_logger(), "值班：agent %u 的 %s 故障（E_HW）：需要它的任務不會派給這台；修好後呼叫 %s",
+          static_cast<unsigned>(agent), capabilitiesToString(fresh).c_str(), restore_topic_.c_str());
+      }
+    }
+    for (const auto & [agent, caps] : last_faults_) {
+      const auto now_f = faults.find(agent);
+      const Capabilities back = caps & ~(now_f == faults.end() ? 0 : now_f->second);
+      if (back != 0) {
+        RCLCPP_INFO(get_logger(), "值班：agent %u 的 %s 恢復", static_cast<unsigned>(agent), capabilitiesToString(back).c_str());
+      }
+    }
+    last_faults_ = faults;
+    std::string json = "{\"t\":" + std::to_string(now) + ",\"faults\":[";
+    bool first = true;
+    for (const auto & [agent, caps] : faults) {
+      json += std::string(first ? "" : ",") + "{\"agent\":" + std::to_string(agent) + ",\"capabilities\":[";
+      bool f2 = true;
+      for (const auto & name : capabilityNames(caps)) {
+        json += std::string(f2 ? "" : ",") + "\"" + name + "\"";
+        f2 = false;
+      }
+      json += "]}";
+      first = false;
+    }
+    json += "]}";
+    std_msgs::msg::String m;
+    m.data = json;
+    faults_pub_->publish(m);
   }
 
   // 這台能做的動作（2026-11-20）：註冊表的動作 × 平台實作 × 可用能力（宣告的扣掉故障的）；變了才交給協定層、印 log
@@ -2832,6 +2929,13 @@ private:
       }
       last_lost_ = lost;
     }
+    // 閘道下達的能力恢復（CAPABILITY_RESTORE，2026-12-12）
+    for (const std::uint8_t bit : comm_->takeCapabilityRestores()) {
+      restoreLocalCapability(static_cast<Capability>(bit), "閘道下達");
+    }
+    if (gateway_ && registry_) {
+      publishCapabilityFaults(now);
+    }
     for (const TaskId task : comm_->takeExpired()) {
       RCLCPP_WARN(get_logger(), "任務 %s 過期（expires 到了）：這台不再出價%s", taskName(task).c_str(),
         taskCreator(task) == agent_id_ ? "，我是建立者，送 TASK_CLOSE（reason 3）" : "，等建立者關閉");
@@ -2965,6 +3069,11 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr zone_warning_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr capability_sub_;
   rclcpp::Service<InjectTaskSrv>::SharedPtr inject_srv_;
+  rclcpp::Service<RestoreCapabilitySrv>::SharedPtr restore_srv_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr faults_pub_;
+  std::map<AgentId, Capabilities> last_faults_;   // 上次發的各台故障能力
+  std::string restore_topic_;
+  double faults_checked_{-1e9};
   rclcpp::Publisher<AssignmentsMsg>::SharedPtr assignments_pub_;
   rclcpp::Publisher<PresencesMsg>::SharedPtr presence_pub_;
   double presence_period_{0.5};

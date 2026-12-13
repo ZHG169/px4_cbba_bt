@@ -40,6 +40,9 @@ struct RoleRule
   std::array<double, 2> offset{{0.0, 0.0}};
   double value{100.0};
   double service_time_s{30.0};
+  // 搶占（2026-12-11，〈2-1〉的 commit_radius_m、preempt_margin）：原本 CBBA 和閘道都支援、範本沒有填，完整系統裡一直是 0
+  double commit_radius_m{0.0};    // 執行者離目標這麼近之後不可被搶占（m）；0 = 不用
+  int preempt_margin_pct{0};      // 同級搶占時，新出價要高出被搶任務分數的百分比
   bool retarget{true};            // false：事件位置更新（incident revision）時不跟著改位置（追蹤目標的 UAV、遠處的觀察員）
   YAML::Node steps;               // 原樣保留；展開時代換、轉成 JSON
 };

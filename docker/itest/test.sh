@@ -24,6 +24,8 @@
 #                                         閘道＋event_manager＋CBBA → 錄影，每層 600 s；再逐一停掉各個來源各 300 s。約 95 分鐘。
 #                                         LAYER_SEC、ABL_SEC、ABL=0 可以改（例：LAYER_SEC=300 ABL_SEC=120）
 #    bash docker/itest/test.sh full       完整系統一輪（錄影開著、--soak 600：量滿 600 s），L1 印各容器的 RcvbufErrors 增量
+#    bash docker/itest/test.sh network    弱網、斷網、分區（2026-12-11）：comm --dogs 3（含 C9 斷網、C10 分區）、loss --dogs 3
+#                                         （LOSS_LEVELS 預設 30,70、LOSS_TRIALS 20）、demo blackout（新流程，閘道一起斷）
 #  輸出：docker/itest/out/test_<時間>/（各步驟的 log）；最後印 SUMMARY（也寫在 summary.txt）
 #  一輪 SITL 約 6 分鐘（不做影片；做影片約 15 分鐘）；全部 6 個情境約 40 分鐘
 #  2026-12-10 晚：避碰的解除門檻改成 yield_exit（要重編 uav_px4_bt：unit、shared 都要跑）、L1 多記 Gazebo 的 real-time factor
@@ -175,6 +177,27 @@ full() {
     grep -E '^\s+✗' "${OUT}/full_${sc}.log" | cut -c1-300 | tee -a "${SUMMARY}"
 }
 
+network() {
+    # 弱網、斷網、分區（2026-12-11）：協定版本 5、CB-4、閘道加進來之後重跑
+    #   comm --dogs 3（C0～C10：C9 100% 斷網、C10 網路分區）→ loss --dogs 3（掉包 LOSS_LEVELS，每級 LOSS_TRIALS 次）
+    #   → demo blackout（新流程：閘道＋event_manager＋角色組，閘道也一起斷）
+    say "=== 8 弱網、斷網、分區"
+    python3 "${REPO}/docker/itest/itest.py" comm --dogs 3 --kill-existing > "${OUT}/net_comm.log" 2>&1
+    no_result "${OUT}/net_comm.log"
+    say "--- comm：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/net_comm.log" | tail -1 | sed 's/；報告.*//') $(grep -o '報告：[^ ]*' "${OUT}/net_comm.log" | tail -1)"
+    grep -E '^\s+✗' "${OUT}/net_comm.log" | cut -c1-300 | tee -a "${SUMMARY}"
+    python3 "${REPO}/docker/itest/itest.py" loss --dogs 3 --levels "${LOSS_LEVELS:-30,70}" --trials "${LOSS_TRIALS:-20}" \
+        --kill-existing > "${OUT}/net_loss.log" 2>&1
+    no_result "${OUT}/net_loss.log"
+    say "--- loss：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/net_loss.log" | tail -1 | sed 's/；報告.*//') $(grep -o '報告：[^ ]*' "${OUT}/net_loss.log" | tail -1)"
+    grep -E '^\s+✗' "${OUT}/net_loss.log" | cut -c1-300 | tee -a "${SUMMARY}"
+    python3 "${REPO}/docker/itest/itest.py" demo --world yard --scenario blackout --seed 7 --dog nav2 --kill-existing \
+        --headless --no-record --no-video > "${OUT}/net_blackout.log" 2>&1
+    no_result "${OUT}/net_blackout.log"
+    say "--- blackout：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/net_blackout.log" | tail -1 | sed 's/；報告.*//') $(grep -o '報告：[^ ]*' "${OUT}/net_blackout.log" | tail -1)"
+    grep -E '^\s+✗' "${OUT}/net_blackout.log" | cut -c1-300 | tee -a "${SUMMARY}"
+}
+
 case "${STAGE}" in
     unit) unit ;;
     shared) shared ;;
@@ -183,7 +206,8 @@ case "${STAGE}" in
     nav2exp) nav2exp ;;
     layers) layers ;;
     full) full ;;
+    network) network ;;
     all) unit && shared && itest ;;
-    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full]"; exit 1 ;;
+    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network]"; exit 1 ;;
 esac
 say "=== SUMMARY 寫在 ${SUMMARY}"

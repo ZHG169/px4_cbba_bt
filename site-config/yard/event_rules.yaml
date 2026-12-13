@@ -21,6 +21,8 @@
 #                        {asset: <設備>}（設備清單的觀察姿態）、{zone: <區域>}（區域中心）、{dock: <id>}
 #   offset             [dx, dy]：加在 incident 位置上（poi 找不到時也用）
 #   value、service_time_s   CBBA 的價值、現場執行時間（預設 100、30 s）
+#   commit_radius_m    執行者離目標這麼近之後不可被搶占（m；0 = 不用，預設）。〈2-1〉：接近後鎖定，避免來回切換（2026-12-11）
+#   preempt_margin_pct 同級搶占時新出價要高出的百分比（預設 0；要 can_preempt 允許同級才有用）
 #   retarget           false：事件位置更新時不跟著改這個角色（追蹤目標的 UAV 靠 track_id 跟著走、遠處的觀察員）；預設 true
 #   steps              2-1b 的通用 steps；wait_for 用角色名稱（{role: aerial_overwatch, milestone: target_localized}），
 #                      展開時換成 role_index。字串裡的 {incident.track_id}、{incident.object}、{incident.asset}、
@@ -179,6 +181,7 @@ rules:
         required_capabilities: [rgb_camera]
         location: incident
         service_time_s: 10
+        commit_radius_m: 3.0      # 到點前 3 m 內不被搶占（〈2-1〉：接近後鎖定，2026-12-11）
         steps:
           - {action: go_to}
           - {action: inspect, params: {duration_s: 5}}
@@ -219,6 +222,7 @@ rules:
         required_capabilities: [mobility_air, rgb_camera]
         location: incident
         service_time_s: 10
+        commit_radius_m: 3.0      # 到點前 3 m 內不被搶占（〈2-1〉：接近後鎖定，2026-12-11）
         steps:
           - {action: go_to}
           - {action: inspect, params: {duration_s: 5}}
@@ -230,6 +234,7 @@ rules:
         required_capabilities: [mobility_ground, rgb_camera]
         location: incident
         service_time_s: 10
+        commit_radius_m: 3.0      # 到點前 3 m 內不被搶占（〈2-1〉：接近後鎖定，2026-12-11）
         steps:
           - {action: go_to}
           - {action: inspect, params: {duration_s: 5}}

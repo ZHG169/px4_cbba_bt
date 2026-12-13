@@ -1,0 +1,13 @@
+{
+  "_說明": "搶占（2026-12-11，docs/scenario_design_cbba_gaps.md 第 1 節）。python3 docker/itest/itest.py demo --world yard --scenario m3_preempt --seed 7 --dog nav2。fleet_caps：三隻狗都加氣體偵測器 gas_sensor（這一輪專用；誰接告警只看誰近，不寫死）。K1：值班的地面巡檢需求（P2，inspection_point_ground，commit_radius_m 3）放在東南角 (37, −23)（離每條狗巡檢線 31 m 以上，得標的狗一定要走一段），某隻狗得標出發；那隻狗離 K1 還有 18 m 以上時（告警從觸發到指派約 5.5 s、狗又走 8 m，到時仍在 commit_radius 外），在牠「5.5 s 後會到的位置」旁、而且比別隻狗近 5 m 以上的狗巡檢點來一個氣體外洩 GS1（P1，gas_check）→ 預期那隻狗搶占：放下 K1 去處理 GS1，K1 交回、之後由某隻狗做完（P1 的 preempt）。K2：另一個地面巡檢需求；拿著 K2 的狗離 K2 不到 2.5 m（commit_radius 3 m 內）時，在牠身邊來 GS2 → 預期不被搶：K2 照樣做完、GS2 由別隻狗接（P1 的 keep）。",
+  "fleet_caps": {"50": ["gas_sensor"], "51": ["gas_sensor"], "52": ["gas_sensor"]},
+  "requests": [
+    {"name": "K1", "x": 37.0, "y": -23.0, "platform": "quadruped", "at": 15},
+    {"name": "K2", "x": -25.0, "y": -7.5, "platform": "quadruped", "at": 150}
+  ],
+  "alarms": [
+    {"name": "GS1", "alarm": "gas", "near_holder": true, "after_hold": {"of": "K1", "min_dist": 18}, "expect": "preempt"},
+    {"name": "GS2", "alarm": "gas", "near_holder": true, "after_hold": {"of": "K2", "max_dist": 2.5}, "expect": "keep", "at": 155}
+  ],
+  "timeout": 600
+}

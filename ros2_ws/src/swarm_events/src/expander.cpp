@@ -444,6 +444,8 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     p.expires_s = et->expires_s;
     p.value = r.value;
     p.service_time_s = r.service_time_s;
+    p.commit_radius_m = r.commit_radius_m;
+    p.preempt_margin_pct = r.preempt_margin_pct;
     p.retarget = r.retarget;
 
     // ---- 1 位置 ----

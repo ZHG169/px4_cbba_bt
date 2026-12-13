@@ -709,6 +709,7 @@ void CbbaComm::receive(const std::uint8_t * data, std::size_t size, double now)
     case PacketType::TASK_PROGRESS: onTaskProgress(bytes, now); break;
     case PacketType::INCIDENT_UPDATE: onIncidentUpdate(bytes, now); break;
     case PacketType::TASK_RELEASE: onTaskRelease(bytes, now); break;
+    case PacketType::CAPABILITY_RESTORE: onCapabilityRestore(bytes, now); break;
   }
 }
 
@@ -827,6 +828,7 @@ std::vector<Bytes> CbbaComm::poll(double now)
   sendDetections(now);
   sendReports(now);
   sendReleases(now);
+  sendCapabilityRestores(now);
 
   std::vector<Bytes> out;
   out.swap(outbox_);
@@ -2992,6 +2994,85 @@ void CbbaComm::onTaskRelease(const Bytes & bytes, double now)
   rec.reason = static_cast<ReleaseReason>(b->reason);
   rec.t = now;   // 本機收到的時刻（寬限期用本機時鐘算，不受對時誤差影響）
   recordRelease(b->task_id, rec);
+}
+
+// ===========================================================================
+// CAPABILITY_RESTORE（2026-12-12）：E_HW 的故障能力修好了，閘道下達恢復
+// ===========================================================================
+bool CbbaComm::isAuthority(AgentId agent) const
+{
+  return std::find(config_.cancel_authorities.begin(), config_.cancel_authorities.end(), agent) !=
+         config_.cancel_authorities.end();
+}
+
+bool CbbaComm::restoreCapability(AgentId target, std::uint8_t capability, double now)
+{
+  if (!isAuthority(id()) || target == kNoAgent || target > wire::kMaxAgentId ||
+    capability > static_cast<std::uint8_t>(Capability::COMM_RELAY))
+  {
+    return false;
+  }
+  RestoreTx tx;
+  tx.target = target;
+  tx.capability = capability;
+  tx.issued = now;
+  tx.due = {now, now + 0.3, now + 1.0};
+  restore_tx_.push_back(tx);
+  return true;
+}
+
+std::vector<std::uint8_t> CbbaComm::takeCapabilityRestores()
+{
+  std::vector<std::uint8_t> out;
+  out.swap(restores_in_);
+  return out;
+}
+
+void CbbaComm::sendCapabilityRestores(double now)
+{
+  for (auto it = restore_tx_.begin(); it != restore_tx_.end();) {
+    if (it->due.empty()) {
+      it = restore_tx_.erase(it);
+      continue;
+    }
+    if (now >= it->due.front()) {
+      const bool retry = it->due.size() < 3;
+      it->due.erase(it->due.begin());
+      const wire::Header h = newHeader(PacketType::CAPABILITY_RESTORE);   // 每次都換新序號
+      wire::CapabilityRestoreBody b;
+      b.relay = wire::originOf(h);
+      b.target_id = it->target;
+      b.capability = it->capability;
+      b.t_ms = static_cast<std::uint64_t>(std::llround(std::max(it->issued, 0.0) * 1e3));
+      dedup_.firstSeen(PacketType::CAPABILITY_RESTORE, b.relay, now);
+      send(wire::encodeCapabilityRestore(h, b), PacketType::CAPABILITY_RESTORE, retry ? TxKind::RETRY : TxKind::BASE);
+    }
+    ++it;
+  }
+}
+
+void CbbaComm::onCapabilityRestore(const Bytes & bytes, double now)
+{
+  const auto b = wire::decodeCapabilityRestore(bytes);
+  if (!b) {
+    ++stats_.malformed;
+    return;
+  }
+  if (!dedup_.firstSeen(PacketType::CAPABILITY_RESTORE, b->relay, now)) {
+    ++stats_.duplicates;
+    return;
+  }
+  if (rejectedOrigin(b->relay)) {
+    ++stats_.conflict_dropped;
+    return;
+  }
+  if (b->relay.origin_id != id()) {
+    relay(bytes);
+  }
+  // 來源要是授權的管理端（和取消同一份 cancel_authorities）；不是的照樣轉送、不套用
+  if (b->target_id == id() && isAuthority(b->relay.origin_id)) {
+    restores_in_.push_back(b->capability);
+  }
 }
 
 void CbbaComm::sendReports(double now)

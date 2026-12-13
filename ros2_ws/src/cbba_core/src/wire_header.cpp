@@ -11,7 +11,7 @@ namespace cbba_core::wire
 
 namespace
 {
-constexpr std::uint8_t kMaxType = static_cast<std::uint8_t>(PacketType::TASK_RELEASE);
+constexpr std::uint8_t kMaxType = static_cast<std::uint8_t>(PacketType::CAPABILITY_RESTORE);
 constexpr std::size_t kLengthOffset = 18;   // payload_length 在表頭裡的位置
 }  // namespace
 
@@ -72,6 +72,7 @@ bool isRelayed(PacketType type)
     case PacketType::TASK_REPORT:
     case PacketType::TASK_REPORT_ACK:
     case PacketType::TASK_RELEASE:
+    case PacketType::CAPABILITY_RESTORE:
       return true;
     default:
       return false;
@@ -122,6 +123,7 @@ const char * toString(PacketType type)
     case PacketType::TASK_REPORT: return "TASK_REPORT";
     case PacketType::TASK_REPORT_ACK: return "TASK_REPORT_ACK";
     case PacketType::TASK_RELEASE: return "TASK_RELEASE";
+    case PacketType::CAPABILITY_RESTORE: return "CAPABILITY_RESTORE";
   }
   return "?";
 }

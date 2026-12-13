@@ -77,6 +77,7 @@
 #include "cbba_core/detection.hpp"
 #include "cbba_core/group_progress.hpp"
 #include "cbba_core/wire_agent_state.hpp"
+#include "cbba_core/wire_capability_restore.hpp"
 #include "cbba_core/wire_cbba_state.hpp"
 #include "cbba_core/wire_completion.hpp"
 #include "cbba_core/wire_detection.hpp"
@@ -512,6 +513,12 @@ public:
   // 建立者不在線時任務先開著、沒人出價，建立者回來後看到就關。poll() 裡判斷
   bool expired(TaskId id, double now) const;
   std::vector<TaskId> takeExpired();   // 上次呼叫之後本機判定過期的（給節點印 log）
+
+  // 能力恢復（CAPABILITY_RESTORE，2026-12-12）：值班確認 target 的某個能力（capabilities.hpp 的位元位置）修好了。
+  // 只有 cancel_authorities 裡的節點能下達（閘道）；錯開送 3 份。false = 沒有權限或參數不對
+  bool restoreCapability(AgentId target, std::uint8_t capability, double now);
+  // 上次呼叫之後收到、要恢復「自己」的能力（位元位置）；節點清掉 failed_caps、印 log
+  std::vector<std::uint8_t> takeCapabilityRestores();
   // 已結束任務的 TASK_CLOSE reason（1 完成、2 取消、3 過期、4 略過）；還開著、或不知道原因時 nullopt
   std::optional<std::uint8_t> closeReason(TaskId id) const;
 
@@ -923,6 +930,18 @@ private:
     std::vector<double> due;   // 錯開的 3 份（0、0.3、1.0 s）
   };
   std::vector<ReleaseTx> release_tx_;
+  struct RestoreTx
+  {
+    AgentId target{kNoAgent};
+    std::uint8_t capability{0};
+    double issued{0.0};
+    std::vector<double> due;   // 錯開的 3 份（0、0.3、1.0 s）
+  };
+  std::vector<RestoreTx> restore_tx_;
+  std::vector<std::uint8_t> restores_in_;   // 收到、要恢復自己的能力
+  bool isAuthority(AgentId agent) const;
+  void sendCapabilityRestores(double now);
+  void onCapabilityRestore(const Bytes & bytes, double now);
   std::map<TaskId, std::uint64_t> used_versions_;   // 自己發過的最大版本：作廢的版本不再使用
   ExecReport exec_report_;
   void updateLocks(double now);

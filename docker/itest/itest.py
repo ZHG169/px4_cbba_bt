@@ -3,7 +3,8 @@
 
   python3 docker/itest/itest.py comm     CBBA 之間的通訊（不開 PX4、BT）：每台在自己的容器啟動 CBBA Node，
                                          位置用假的 robot_state，測分配、完成、失敗交回、停止送狀態、節點停止、
-                                         重開機、掉包 30%、斷網（C8 只有建立者知道、C9 100% 斷網後各自完成與恢復）
+                                         重開機、掉包 30%、斷網（C8 只有建立者知道、C9 100% 斷網後各自完成與恢復、
+                                         C10 網路分區：兩群互相聽不到，2026-12-11）
   python3 docker/itest/itest.py uav      UAV 整串（PX4 SITL＋Gazebo＋CBBA Node＋BT）：起飛、單一任務、火警、
                                          誘餌、三台分配與避碰、PX4 斷線接手
   python3 docker/itest/itest.py demo     展示：demo_site 開 Gazebo 畫面（錄成 gazebo.mp4），全部起飛後才開始 CBBA，3 個固定任務；出發後火點出現在某台的
@@ -26,6 +27,7 @@
 結果：每一項 PASS／FAIL／INFO，寫到 docker/itest/out/<時間>/report.md（各節點的輸出也在那個目錄）。
 """
 import argparse
+import bisect
 import glob
 import json
 import math
@@ -619,7 +621,9 @@ class GcsPipeline:
                       log=f"{self.run.cout}/node_gcs.log")
         for topic, typ, path in (("/gcs/detections", "swarm_interfaces/msg/Detection", self.detection_file),
                                  ("/gcs/incidents", "swarm_interfaces/msg/EventIncident", self.incidents_file),
-                                 ("/gcs/task_orphaned", "swarm_interfaces/msg/TaskOrphaned", self.orphan_file)):
+                                 ("/gcs/task_orphaned", "swarm_interfaces/msg/TaskOrphaned", self.orphan_file),
+                                 ("/gcs/capability_faults", "std_msgs/msg/String",           # 2026-12-12：E_HW 的故障能力
+                                  os.path.join(self.run.out, "gcs_capability_faults.txt"))):
             self.env.exec(self.gcs, f"exec ros2 topic echo {topic} {typ}", detach=True, log=self.env.to_container(path))
         self.env.exec(self.gcs, f"mkdir -p {ev_state}; exec " + self.env.reg(self.p["events_start"].format(state_dir=ev_state)),
                       detach=True, log=f"{self.run.cout}/node_events.log")
@@ -928,6 +932,110 @@ class CommSuite(Suite):
 
         if self.want("C9"):
             self.blackout()
+        if self.want("C10"):
+            self.partition()
+
+    def partition(self, cut_sec=8.0):
+        """C10：網路分區（2026-12-11）。全隊照機號分成兩群（前半、後半；有狗時空地混在一起），兩群互相收不到、群內照常
+        （mesh_partition.sh：收的那端用 tc ingress 丟掉另一群的來源 IP）。和 C9 的全部斷網不同：每一群都還有鄰居，CBBA 會在
+        群內照常協調。cut_sec 秒（> lost_timeout 1.5 s、< takeover_patrol 30 s）：
+          ① 分區前每台身邊一個任務、各自拿著 → 分區後照樣拿著（另一群失聯，任務鎖著不釋放）
+          ② 分區中各自回報 ① 完成 → 群內確認結束
+          ③ 分區中每一群各建一個任務，放在「另一群」某台的身邊（全隊看最適合的是對面那台）→ 只有建立的那群知道、
+             由群內某一台接來做（群內只有一個持有者），另一群不知道
+        恢復後 20 s 內：全隊都知道 ① 完成、③ 的任務；③ 仍由分區中接的那台做（執行中鎖定，對面那台出價再高也不搶），
+        沒有重複認領。2026-12-11 第一版沒先完成 ①，③ 排在 ① 後面、一直不是「正在做」，檢查看不到持有者（測試的錯）"""
+        run, ids, res, env = self.run, list(self.env.ids), self.res, self.env
+        half = len(ids) // 2
+        groups = [ids[:half], ids[half:]]
+        if self.env.dogs:     # 空地混在一起：兩群各有無人機和狗
+            uavs = [v for v in ids if not env.is_dog(v)]
+            dogs = [v for v in ids if env.is_dog(v)]
+            groups = [uavs[:len(uavs) // 2 + len(uavs) % 2] + dogs[:len(dogs) // 2],
+                      uavs[len(uavs) // 2 + len(uavs) % 2:] + dogs[len(dogs) // 2:]]
+        side = {v: k for k, g in enumerate(groups) for v in g}
+        mesh = {v: env.exec(env.uav(v), "printenv MESH_IP").stdout.strip() for v in ids}
+        title = "網路分區：兩群各自協調、恢復後一致、不重複認領"
+        pos = self.positions()
+        pre = {}
+        for i, v in enumerate(ids):
+            x, y = pos[v]
+            tid, _ = self.new_task(x + 1.5, y + 1.0, creator=ids[(i + 1) % len(ids)],
+                                   task_type=2 if env.is_dog(v) else None)
+            pre[tid] = v
+        if run.until(lambda: all(run.holders(t) == [v] for t, v in pre.items()), 10.0) is None:
+            res.add("C10", title, "FAIL", "分區前 10 s 內沒有各自拿到身邊的任務：" +
+                    "、".join(f"{t:08X}→{run.holders(t)}" for t in pre))
+            for t in pre:
+                self.finish(t)
+            return
+        new, notes = {}, []        # 分區中建的任務 → 建立的那群
+        try:
+            for v in ids:
+                other = [mesh[u] for u in ids if side[u] != side[v]]
+                env.exec(env.uav(v), "mesh_partition.sh set " + " ".join(other), check=True)
+            t_cut = time.time()
+            run.sleep(2.5)                        # > lost_timeout：另一群判定失聯
+            kept = all(run.holders(t) == [v] for t, v in pre.items())
+            for t, v in pre.items():              # ② 回報完成：③ 的任務才會變成「正在做」
+                self.report(v, t, True)
+            closed_local = run.until(lambda: all(t in run.closed.get(v, {}) for t, v in pre.items()), 3.0)
+            for k, g in enumerate(groups):
+                target = groups[1 - k][0]         # 放在另一群第一台的身邊：最適合的是對面那台
+                x, y = pos[target]
+                # 對面那台若是狗、建立者的群裡也要有能做的（空地混在一起時兩群都有狗、都有無人機）
+                tid, _ = self.new_task(x - 1.5, y - 1.0, creator=g[0], task_type=2 if env.is_dog(target) else None)
+                new[tid] = k
+
+            def local_ok():
+                for t, k in new.items():
+                    h = run.holders(t)
+                    if len(h) != 1 or side[h[0]] != k:
+                        return False
+                    if any(t in run.known.get(u, {}) for u in groups[1 - k]):
+                        return False
+                return True
+            local = run.until(local_ok, 5.0)
+            holder_in = {t: (run.holders(t) or [None])[0] for t in new}
+            leaked = {t: [env.name(u) for u in groups[1 - k] if t in run.known.get(u, {})] for t, k in new.items()}
+            run.sleep(max(0.0, cut_sec - (time.time() - t_cut)))
+        finally:
+            for v in ids:
+                env.exec(env.uav(v), "mesh_partition.sh clear")
+        t_back = time.time()
+
+        def synced():
+            return (all(t in run.closed.get(u, {}) for t in pre for u in ids) and
+                    all(t in run.known.get(u, {}) for t in new for u in ids) and
+                    all(run.holders(t) == [holder_in[t]] for t in new if holder_in[t] is not None))
+        t_sync = run.until(synced, 20.0)
+        run.sleep(1.0)
+        dup = {t: run.ever_held(t, t_cut) for t in new if len(run.ever_held(t, t_cut)) > 1}
+        if not kept:
+            notes.append("分區後手上的任務被釋放：" + "、".join(f"{t:08X}→{run.ever_held(t, t_cut)}" for t in pre))
+        if closed_local is None:
+            notes.append("分區中回報完成後，3 s 內沒有確認結束")
+        if local is None:
+            notes.append("分區中 5 s 內沒有在建立的那群裡各由一台接、或另一群知道了：" + "、".join(
+                f"{t:08X}（群 {k + 1}）→{run.holders(t)}" + (f"，另一群知道：{leaked[t]}" if leaked[t] else "")
+                for t, k in new.items()))
+        if t_sync is None:
+            notes.append("恢復後 20 s 內沒有一致：" + "、".join(
+                f"{t:08X} 持有 {run.holders(t)}、不知道的 "
+                f"{[env.name(u) for u in ids if t not in run.known.get(u, {})]}" for t in new) +
+                ("；沒收到 ① 的完成：" + "、".join(f"{t:08X}@{env.name(u)}" for t in pre for u in ids
+                                              if t not in run.closed.get(u, {}))))
+        if dup:
+            notes.append("重複認領：" + "、".join(f"{t:08X}→{h}" for t, h in dup.items()))
+        names = " / ".join("、".join(env.name(v) for v in g) for g in groups)
+        ok = not notes
+        res.add("C10", title, "PASS" if ok else "FAIL",
+                (f"分區 {cut_sec:.0f} s（{names}）：手上的任務照樣拿著、回報完成後群內確認結束；每群各建一個放在對面身邊的任務，由群內 "
+                 + "、".join(env.name(holder_in[t]) for t in new) + " 接、對面不知道；恢復後 "
+                 f"{t_sync - t_back:.2f} s 全隊一致、持有者不變，沒有重複認領") if ok else "；".join(notes),
+                resync=(t_sync - t_back) if t_sync else None)
+        for t in new:
+            self.finish(t)
 
     def blackout(self, cut_sec=6.0):
         """C9：100% 斷網（週計畫第 5 週「100% 斷網 → 單機貪婪、安全完成手上的任務」，2026-11-04）。
@@ -3320,7 +3428,7 @@ class DemoSuite(UavSuite):
     def scenario_items(self, sc, pts):
         """情境檔的 tasks、fires → 待插入的項目（座標用 point 查 CSV，或直接給 x、y）"""
         items = []
-        for kind in ("task", "fire", "manual", "request", "intruder", "dock", "alarm"):
+        for kind in ("task", "fire", "manual", "request", "intruder", "dock", "alarm", "restore"):
             # count N（2026-10-24）：同一筆展開成 N 個（名稱後面加 1～N），位置要 random；at_range [a, b]：開始後幾秒在這之間隨機
             entries = []
             for it in sc.get(kind + "s", []):
@@ -3332,11 +3440,13 @@ class DemoSuite(UavSuite):
             for i, it in enumerate(entries):
                 if "at_range" in it:
                     it = {**it, "at": round(self.rng.uniform(*it["at_range"]), 1)}
-                if kind == "intruder":
+                if kind == "restore":
+                    x = y = 0.0                   # 能力恢復（2026-12-12）：沒有位置
+                elif kind == "intruder":
                     x, y = it["path"][0]          # 入侵者：沿 path 走（2026-11-28）
                 elif kind == "alarm" and "asset" in it and "x" not in it:
                     x, y = self.device_xy(it["asset"])   # 感測告警（2026-12-10）：設備清單的位置
-                elif it.get("random") or it.get("pair") or it.get("behind"):
+                elif it.get("random") or it.get("pair") or it.get("behind") or it.get("near_holder"):
                     x = y = None              # 插入時才在範圍內隨機（2026-10-20，使用者：隨機才測得到 CBBA）；對調時才知道
                 elif "point" in it:
                     if it["point"] not in pts:
@@ -3356,7 +3466,10 @@ class DemoSuite(UavSuite):
                                   pair=it.get("pair"), min_dist=float(it.get("min_dist", 15.0)),
                                   wait=float(it.get("wait", 30.0)), behind=it.get("behind"),
                                   path=it.get("path"), speed=float(it.get("speed", 0.6)), stay=float(it.get("stay", 10.0)),
-                                  bystander=bool(it.get("bystander")), platform=it.get("platform", "")))
+                                  bystander=bool(it.get("bystander")), platform=it.get("platform", ""),
+                                  after_hold=it.get("after_hold"), near_holder=bool(it.get("near_holder")),
+                                  expect=it.get("expect"), agent=it.get("agent"), capability=it.get("capability"),
+                                  after_fault=it.get("after_fault")))
         names = [it["name"] for it in items if it["kind"] == "task"]
         manuals = [it["name"] for it in items if it["kind"] == "manual"]
         for it in items:
@@ -3398,6 +3511,33 @@ class DemoSuite(UavSuite):
                     if not any(e["kind"] == "result" and e["msg"].get(f_id) == p["task_id"]
                                and e["msg"].get(f_ok) is True for e in run.events):
                         continue
+                elif it.get("after_fault"):
+                    # 能力故障之後（2026-12-12，m3_hw_fault）：閘道的 /gcs/capability_faults 報了 {agent, capability} 才觸發
+                    if now - t0 < it["at"] or not self.fault_seen(it["after_fault"]):
+                        continue
+                elif it.get("after_hold"):
+                    # 搶占的情境（2026-12-11，m3_preempt）：某個值班需求的執行者（狗）離需求點在 [min_dist, max_dist] 時才觸發
+                    if now - t0 < it["at"]:
+                        continue
+                    h = self.hold_state(it["after_hold"], plan)
+                    lo, hi = float(it["after_hold"].get("min_dist", 0.0)), float(it["after_hold"].get("max_dist", 1e9))
+                    if h is None or not lo <= h["dist"] <= hi:
+                        continue
+                    if it.get("near_holder"):
+                        # 執行者要是明顯最近的那隻（2026-12-12：20261212_013048_demo 挑到的點離另一隻狗更近，
+                        # CBBA 照距離給了那隻——分配沒錯，但測不到搶占）；沒有這種點就下一拍再挑
+                        others = [xy for d in self.dog_ids(plan) if d != h["holder"] for xy in [self.dog_now(d)] if xy]
+                        # 告警從觸發到真的指派給狗約 5.5 s（事件累積、規劃、注入；20261212_061851），這段時間狗照樣往需求點走：
+                        # 照「那時牠會在哪」挑點（往需求點走 lead_s × 速度，不超過需求點）
+                        lead = float(it["after_hold"].get("lead_s", 5.5)) * float((self.cfg.get("dog") or {}).get("speed", 1.5))
+                        tx, ty = h["target"]
+                        k = min(1.0, lead / max(h["dist"], 1e-6))
+                        ahead = (h["xy"][0] + k * (tx - h["xy"][0]), h["xy"][1] + k * (ty - h["xy"][1]))
+                        spot = self.spot_near_dog(ahead, away_from=h["target"], others=others)
+                        if spot is None:
+                            continue
+                        it["x"], it["y"] = spot
+                    it["holder"], it["holder_task"] = h["holder"], h["task_id"]
                 elif now - t0 < it["at"]:
                     continue
                 it["ready_t"] = now
@@ -3411,6 +3551,8 @@ class DemoSuite(UavSuite):
                 self.intruder_now(it, plan, t0)
             elif it["kind"] == "alarm":
                 self.alarm_now(it, plan, t0)
+            elif it["kind"] == "restore":
+                self.restore_now(it, plan, t0)
             elif it["kind"] == "dock":
                 self.dock_now(it, plan, t0)
             else:
@@ -3474,6 +3616,7 @@ class DemoSuite(UavSuite):
         self.env.exec(self.env.sim(), f"patrol_scenario.sh mark-at {it['x']} {it['y']} {it['name']} T {z:g}",
                       env={"CBBA_SCENARIO": self.cfg["demo"]["world"]})
         plan.setdefault("requests", []).append(dict(name=it["name"], x=it["x"], y=it["y"], t=now, platform=it.get("platform", ""),
+                                                    during_fault=bool(it.get("after_fault")),
                                                     where=self.where_text(it["x"], it["y"])))
         self.reply(f"  {now - t0:5.1f} s  巡檢需求 {it['name']} ({it['x']:g}, {it['y']:g}) → event_manager")
 
@@ -3503,7 +3646,9 @@ class DemoSuite(UavSuite):
         it["done"] = True
         if it.get("alarm") not in self.ALARMS:
             raise SystemExit(f"情境檔：alarm 要是 {', '.join(self.ALARMS)}：{it.get('alarm')}")
-        plan.setdefault("alarms", []).append(dict(name=it["name"], alarm=it["alarm"], x=it["x"], y=it["y"], t=now))
+        plan.setdefault("alarms", []).append(dict(name=it["name"], alarm=it["alarm"], x=it["x"], y=it["y"], t=now,
+                                                  holder=it.get("holder"), holder_task=it.get("holder_task"),
+                                                  after_hold=it.get("after_hold"), expect=it.get("expect")))
         self.env.exec(self.env.sim(), f"patrol_scenario.sh mark-at {it['x']} {it['y']} {it['name']} T 0",
                       env={"CBBA_SCENARIO": self.cfg["demo"]["world"]})
         self.reply(f"  {now - t0:5.1f} s  {self.ALARMS[it['alarm']]} {it['name']} ({it['x']:g}, {it['y']:g}) → event_manager")
@@ -3874,6 +4019,244 @@ class DemoSuite(UavSuite):
             rows.append(f"uav{v} 巡過 {','.join(seen) or '沒有'}" +
                         (f"；做了 {len(ends)} 個任務，最後一個結束後回到 {','.join(back) or '沒有回到巡邏'}" if ends else ""))
         res.add("D5", "例行巡邏：每台巡自己的路線，有任務時切換、做完接著巡", "PASS" if ok else "FAIL", "；".join(rows))
+
+    # ------------------------------------------------------------------ 搶占（2026-12-11，m3_preempt）
+    def dog_now(self, dog_id):
+        """狗最近的位置（ros_bridge 的 dog 事件）"""
+        for e in reversed(self.run.events):
+            if e["kind"] == "dog" and e.get("dog") == dog_id and e.get("x") is not None:
+                return e["x"], e["y"]
+        return None
+
+    def hold_state(self, cond, plan):
+        """after_hold 的條件：值班需求 cond["of"] 的事件、它（第一個）角色的任務、現在拿著的狗、狗離需求點多遠"""
+        req = next((r for r in plan.get("requests") or [] if r["name"] == cond.get("of")), None)
+        if req is None:
+            return None
+        ev = GcsPipeline.nearest_event([e for e in self.gcs.events_now().values()
+                                        if str(e.get("event_type", "")).endswith("inspection_request")], req["x"], req["y"])
+        if ev is None:
+            return None
+        tids = [int(t) for t in ev.get("task_ids") or [] if int(t)]
+        if not tids:
+            return None
+        f_id = self.cfg["fields"]["task_id"]
+        holder = None
+        last = {}
+        for e in self.run.events:
+            if e["kind"] == "dog_assigned":
+                last[e["dog"]] = e["msg"].get(f_id, 0)
+        for d, t in last.items():
+            if t == tids[0]:
+                holder = d
+        xy = self.dog_now(holder) if holder is not None else None
+        if xy is None:
+            return None
+        return dict(holder=holder, task_id=tids[0], xy=xy, target=(req["x"], req["y"]),
+                    dist=math.hypot(xy[0] - req["x"], xy[1] - req["y"]))
+
+    def dog_ids(self, plan):
+        return [int(d["id"]) for d in plan.get("dog") or []]
+
+    def free_grid(self, step=5.0, clear=2.0):
+        """場地裡 5 m 格點中 Nav2 到得了的：離設備 clear 以上、不在禁狗區（gen_nav2_map 的障礙物、zones.geojson）；算一次就記著"""
+        if getattr(self, "_free_grid", None) is not None:
+            return self._free_grid
+        self._free_grid = []
+        try:
+            sys.path.insert(0, os.path.join(self.env.host_repo, "docker/scripts"))
+            import gen_nav2_map  # noqa: E402
+            world = self.cfg["demo"]["world"]
+            nm = (self.cfg.get("worlds", {}).get(world, {}).get("nav2_map") or {})
+            obs = [shape for _, shape in gen_nav2_map.load_obstacles(
+                os.path.join(self.env.host_repo, f"docker/gz/worlds/{world}_env.sdf.inc"), 1.0, 0.15,
+                tuple(nm.get("obstacles", [])) if isinstance(nm, dict) else ())]
+            zones = json.load(open(os.path.join(self.env.host_repo, "site-config", world, "zones.geojson"), encoding="utf-8"))
+        except (OSError, ValueError, ImportError):
+            return self._free_grid
+
+        def inside(poly, x, y):
+            c = False
+            for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
+                if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+                    c = not c
+            return c
+        nodog = [f["geometry"]["coordinates"][0] for f in zones.get("features", [])
+                 if "quadruped" in json.dumps((f.get("properties") or {}).get("no_entry", ""))]
+        xs = [p[0] for f in zones.get("features", []) for p in f["geometry"]["coordinates"][0]]
+        ys = [p[1] for f in zones.get("features", []) for p in f["geometry"]["coordinates"][0]]
+        if not xs:
+            return self._free_grid
+        x = math.ceil(min(xs)) + 3.0
+        while x <= max(xs) - 3.0:
+            y = math.ceil(min(ys)) + 3.0
+            while y <= max(ys) - 3.0:
+                ring = [(x + dx, y + dy) for dx in (-clear, 0.0, clear) for dy in (-clear, 0.0, clear)]
+                if not any(gen_nav2_map.occupied(o, px, py) for o in obs for px, py in ring) and \
+                        not any(inside(z, px, py) for z in nodog for px, py in ring):
+                    self._free_grid.append((x, y))
+                y += step
+            x += step
+        return self._free_grid
+
+    def spot_near_dog(self, xy, away_from=None, others=(), margin=5.0):
+        """離狗最近、Nav2 一定到得了的點：場景的狗巡檢點與出生點（都在禁區、設備外）；離需求點 6 m 內的不用（要是另一個地方）。
+        others（別隻狗的位置）：只挑這隻狗比每一隻別的狗都近 margin 以上的點；沒有 → None"""
+        w = self.cfg.get("worlds", {}).get(self.cfg["demo"]["world"], {})
+        # 只取座標（dog_patrol、dog_start 裡還有「_說明」之類的字串欄位）
+        def is_xy(p):
+            return isinstance(p, (list, tuple)) and len(p) >= 2 and all(isinstance(v, (int, float)) for v in p[:2])
+        pts = [tuple(p[:2]) for k, route in (w.get("dog_patrol") or {}).items() if not k.startswith("_")
+               and isinstance(route, list) for p in route if is_xy(p)]
+        pts += [tuple(p[:2]) for k, p in (w.get("dog_start") or {}).items() if not k.startswith("_") and is_xy(p)]
+        pts += self.free_grid()   # 地圖上的空地（2026-12-12：只有巡檢點時，旁邊常有別隻狗在巡，挑不到「明顯最近」的點）
+        if away_from:
+            pts = [p for p in pts if math.hypot(p[0] - away_from[0], p[1] - away_from[1]) >= 6.0] or pts
+        if others:
+            pts = [p for p in pts if math.hypot(p[0] - xy[0], p[1] - xy[1]) + margin <=
+                   min(math.hypot(p[0] - o[0], p[1] - o[1]) for o in others)]
+            if not pts:
+                return None
+        return min(pts, key=lambda p: math.hypot(p[0] - xy[0], p[1] - xy[1]))
+
+    # ------------------------------------------------------------------ 能力故障與恢復（2026-12-12，m3_hw_fault）
+    def capability_faults(self):
+        """閘道發的 /gcs/capability_faults 每一則：[(收到的時刻, {機號: [能力]})]（ros2 topic echo 的 data 是 JSON）"""
+        out = []
+        try:
+            text = open(os.path.join(self.run.out, "gcs_capability_faults.txt"), encoding="utf-8", errors="replace").read()
+        except OSError:
+            return out
+        for m in re.finditer(r"data: '(\{.*?\})'", text):
+            try:
+                d = json.loads(m.group(1))
+            except ValueError:
+                continue
+            out.append((float(d.get("t", 0.0)), {int(f["agent"]): list(f["capabilities"]) for f in d.get("faults", [])}))
+        return out
+
+    def fault_seen(self, cond):
+        rows = self.capability_faults()
+        return bool(rows) and cond.get("capability") in rows[-1][1].get(int(cond.get("agent", 0)), [])
+
+    def restore_now(self, it, plan, t0):
+        """值班確認修好了：/gcs/restore_capability（閘道送 CAPABILITY_RESTORE 給那台）"""
+        now = time.time()
+        it["done"] = True
+        req = f"{{agent_id: {int(it['agent'])}, capability: '{it['capability']}'}}"
+        r = self.env.exec(self.gcs.gcs, "ros2 service call /gcs/restore_capability swarm_interfaces/srv/RestoreCapability "
+                          + shlex.quote(req))
+        ok = "accepted=True" in r.stdout
+        plan.setdefault("restores", []).append(dict(name=it["name"], agent=int(it["agent"]), capability=it["capability"],
+                                                    t=now, accepted=ok))
+        self.reply(f"  {now - t0:5.1f} s  值班：dog{it['agent']} 的 {it['capability']} 修好了 → 閘道下達恢復" +
+                   ("" if ok else f"（沒送出：{r.stdout.strip()[-200:]}）"))
+
+    def check_hw_fault(self, plan, t0):
+        """HW1～HW4（2026-12-12，m3_hw_fault；情境有 hw_fault 時）：E_HW 的故障能力是「故障」狀態，不是拿掉——
+          HW1 故障注入的那隻狗接到需要那個工具的告警 → 回報 E_HW → 告警交回、由別隻有同樣工具的狗做完
+          HW2 閘道的 capability_faults 報了那隻狗的那個能力故障；故障期間需要它的告警（after_fault 的）不給那隻狗
+          HW3 故障期間那隻狗照樣接不需要那個工具的任務（值班需求）
+          HW4 值班從閘道下達恢復後，capability_faults 不再列它"""
+        faults = (self.scenario or {}).get("hw_fault") or {}
+        if not faults:
+            return
+        rows = self.capability_faults()
+        for agent_s, modes in faults.items():
+            agent = int(agent_s)
+            cap = {"thermal": "thermal_camera", "zoom": "zoom", "rgb": "rgb_camera"}.get(modes[0], modes[0])
+            h = f"dog{agent}"
+            alarms = plan.get("alarms") or []
+            # HW1：第一個需要這個工具的告警
+            first = next((a for a in alarms if not a.get("after_fault")), None)
+            hw1, why1 = False, "沒有告警"
+            if first:
+                ev = self.alarm_event(first)
+                tids = [int(t) for t in (ev or {}).get("task_ids") or [] if int(t)]
+                who = [w for t in tids for w in self.role_holders(t, first["t"])]
+                done = any(self.role_done(t) for t in tids)
+                hw1 = bool(who) and who[0] == h and len(who) > 1 and done
+                why1 = (f"{first['name']}：{' → '.join(who) or '沒人'}，{'做完' if done else '沒做完'}"
+                        + ("" if hw1 else f"（要先 {h}、回報 E_HW 後換別隻做完）"))
+            self.res.add("HW1", "E_HW：故障的那隻狗交回告警，由別隻有同樣工具的狗做完", "PASS" if hw1 else "FAIL", why1)
+            # HW2：故障狀態、故障期間的告警不給牠
+            t_fault = next((t for t, f in rows if cap in f.get(agent, [])), None)
+            later = [a for a in alarms if a.get("after_fault")]
+            bad = []
+            for a in later:
+                ev = self.alarm_event(a)
+                tids = [int(t) for t in (ev or {}).get("task_ids") or [] if int(t)]
+                rest = [r for r in plan.get("restores") or [] if r["agent"] == agent]
+                until = rest[0]["t"] if rest else 1e18
+                if any(w == h for t in tids for w in self.role_holders(t, a["t"])) and a["t"] < until:
+                    bad.append(a["name"])
+            hw2 = t_fault is not None and not bad
+            self.res.add("HW2", "故障狀態：閘道列出故障的能力；故障期間需要它的告警不給那隻狗", "PASS" if hw2 else "FAIL",
+                         (f"capability_faults 在開始後 {t_fault - t0:.1f} s 列出 {h} 的 {cap}" if t_fault else
+                          f"capability_faults 沒有列出 {h} 的 {cap}") +
+                         ("" if not later else f"；故障期間的 {'、'.join(a['name'] for a in later)} " +
+                          (f"派給了 {h}：{'、'.join(bad)}" if bad else f"都沒給 {h}")))
+            # HW3：故障期間照樣做不需要那個工具的任務（值班需求）
+            reqs = [r for r in plan.get("requests") or [] if r.get("during_fault")]
+            got = []
+            for r in reqs:
+                ev = GcsPipeline.nearest_event([e for e in self.gcs.events_now().values()
+                                                if str(e.get("event_type", "")).endswith("inspection_request")], r["x"], r["y"])
+                tids = [int(t) for t in (ev or {}).get("task_ids") or [] if int(t)]
+                got += [w for t in tids for w in self.role_holders(t, r["t"])]
+            hw3 = (not reqs) or h in got
+            self.res.add("HW3", "故障期間照樣接不需要那個工具的任務", "PASS" if hw3 else "FAIL",
+                         ("沒有故障期間的值班需求" if not reqs else f"故障期間的需求由 {'、'.join(got) or '沒人'} 接（要有 {h}）"))
+            # HW4：恢復後不再列出
+            rest = [r for r in plan.get("restores") or [] if r["agent"] == agent]
+            if rest:
+                cleared = next((t for t, f in rows if t >= rest[0]["t"] - 1.0 and cap not in f.get(agent, [])), None)
+                self.res.add("HW4", "恢復：值班從閘道下達後，capability_faults 不再列出", "PASS" if cleared else "FAIL",
+                             (f"下達後 {cleared - rest[0]['t']:.1f} s 恢復" if cleared else "下達後沒有恢復") +
+                             ("" if rest[0]["accepted"] else "（服務沒有接受）"))
+
+    def check_preempt(self, plan):
+        """P1（2026-12-11，m3_preempt）：情境的告警有 after_hold＋expect 時，看觸發時拿著需求的那隻狗「實際的執行順序」
+        （它的 current_task 依序換成什麼）：
+          expect "preempt"：需求還沒做完，牠就先切去做告警（高優先級搶占），需求之後由某隻狗做完
+          expect "keep"：牠已接近需求點（commit_radius 內）→ 需求做完之前不切走（告警由誰接、排在後面都可以）
+        2026-12-11 第一版要求 keep 時告警一定給別隻狗——太嚴：那隻狗幾秒就做完、又最近，排在後面接是合理的分配"""
+        f_id = self.cfg["fields"]["task_id"]
+        rows, ok = [], True
+        fired = {a["name"] for a in plan.get("alarms") or []}
+        for it in (self.scenario or {}).get("alarms") or []:
+            if it.get("expect") and it.get("name") not in fired:   # 條件一直沒成立：沒測到，不能當成通過
+                ok = False
+                rows.append(f"✗ {it['name']}：觸發條件一直沒成立（after_hold {it.get('after_hold')}），沒測到")
+        for a in plan.get("alarms") or []:
+            if not a.get("expect") or a.get("holder") is None:
+                continue
+            ev = self.alarm_event(a)
+            atids = {int(t) for t in (ev or {}).get("task_ids") or [] if int(t)}
+            k_task = a["holder_task"]
+            seq = [(e["t"], e["msg"].get(f_id, 0)) for e in self.run.events
+                   if e["kind"] == "dog_assigned" and e.get("dog") == a["holder"] and e["t"] >= a["t"] - 1.0]
+            k_done_t = min((e["t"] for e in self.run.events if
+                            (e["kind"] == "closed" and e["msg"].get(f_id) == k_task and int(e["msg"].get("status", 0)) == 1)),
+                           default=None)
+            # 需求做完之前，牠有沒有切去做告警
+            switched = any(tid in atids and (k_done_t is None or t < k_done_t) for t, tid in seq)
+            a_holders = [h for t in atids for h in self.role_holders(t, a["t"])]
+            r_done = self.role_done(k_task)
+            h = f"dog{a['holder']}"
+            if a["expect"] == "preempt":
+                good = switched and r_done
+                why = (f"{a['name']}：{h} 在需求做完之前{'切去做告警（搶占）' if switched else '沒有切走（沒搶占）'}；"
+                       f"告警由 {' → '.join(a_holders) or '沒人'} 做；被搶的需求之後 {'做完' if r_done else '沒做完'}")
+            else:
+                good = not switched and r_done
+                why = (f"{a['name']}：{h} 已接近需求點，{'沒被搶、先把需求做完' if not switched else '被搶走了'}"
+                       f"（需求 {'做完' if r_done else '沒做完'}）；告警由 {' → '.join(a_holders) or '沒人'} 做")
+            ok = ok and good
+            rows.append(("✓ " if good else "✗ ") + why)
+        if rows:
+            self.res.add("P1", "搶占：高優先級的告警搶走執行中的巡檢需求；接近目標（commit_radius）後不被搶",
+                         "PASS" if ok else "FAIL", "；".join(rows))
 
     def role_done(self, tid):
         """這個角色的任務做完：有人回報成功，或 task_closed 的 status DONE"""
@@ -5169,7 +5552,10 @@ class DemoSuite(UavSuite):
             return
         env, now = self.env, time.time()
         b = getattr(self, "_bo", None)
-        conts = list(dict.fromkeys([env.uav(v) for v in env.ids] + (env.dog_containers() if plan.get("dog") else [])))
+        # 2026-12-11：閘道（cbba_gcs，也在 mesh 上）也斷——不斷的話機器人還收得到閘道，不是全部斷網
+        gcs = getattr(getattr(self, "gcs", None), "gcs", None)
+        conts = list(dict.fromkeys([env.uav(v) for v in env.ids] + (env.dog_containers() if plan.get("dog") else []) +
+                                   ([gcs] if gcs else [])))
         if b is None:
             held = self.holders_now(plan)
             after = cfg.get("after", "dog_busy")
@@ -5203,9 +5589,13 @@ class DemoSuite(UavSuite):
             if not os.path.exists(path):
                 continue
             for line in open(path, encoding="utf-8", errors="replace"):
-                m = re.search(r"\[(\d+\.\d+)\] \[[^\]]+\]: task_result ([0-9A-F]{8})：success 1", line)
+                # task_id 的寫法：協定版本 4 起 log 印「建立者.世代.流水號」（00C8.0001.00000005），舊型 ID 是 8 位十六進位
+                m = re.search(r"\[(\d+\.\d+)\] \[[^\]]+\]: task_result "
+                              r"([0-9A-F]{4}\.[0-9A-F]{4}\.[0-9A-F]{8}|[0-9A-F]{8})：success 1", line)
                 if m:
-                    out.setdefault(int(m.group(2), 16), []).append((float(m.group(1)), f"dog{i + 1}"))
+                    c = m.group(2).split(".")
+                    tid = int(c[0], 16) << 48 | int(c[1], 16) << 32 | int(c[2], 16) if len(c) == 3 else int(c[0], 16)
+                    out.setdefault(tid, []).append((float(m.group(1)), f"dog{i + 1}"))
         return out
 
     def check_blackout(self, plan, t0):
@@ -5238,14 +5628,38 @@ class DemoSuite(UavSuite):
         for e in run.events:
             if e["kind"] == "closed" and e["msg"].get("status") == 1:
                 closed_t.setdefault(e["msg"].get(f_id), e["t"])
-        # B1 手上的任務由原本那台做完
+        # 任務的優先級（2026-12-11）：失聯接手的時限依優先級（cbba_node 的 takeover_by_priority，預設 P0 10、P1 15、P2／P3 30 s）。
+        # 新流程裡火警的空中監看、地面確認都是 P0，斷網比時限長時被接手是設計（火警寧可重複），不再只看「地面任務」
+        prio = {}
+        for e in run.events:
+            if e["kind"] in ("assigned", "dog_assigned"):
+                t_id = e["msg"].get(f_id)
+                if t_id not in (None, none, 0) and "priority" in e["msg"]:
+                    prio.setdefault(t_id, int(e["msg"]["priority"]))
+        takeover = [10.0, 15.0, 30.0, 30.0]
+
+        def limit(task):
+            return takeover[min(prio.get(task, 3), 3)]
+
+        def taken_over(task):
+            """斷網中、時限到了之後有別台接手"""
+            hs = held_by.get(task, [])
+            if not hs:
+                return None
+            first = hs[0][1]
+            later = [t for t, n in hs if n != first and t >= cut + limit(task) - 0.5]
+            return min(later) if later else None
+        # B1 手上的任務由原本那台做完（斷網比失聯接手時限長、被別台接手的：設計，不算 FAIL）
         lines, bad = [], []
         for k, task in sorted(b["held"].items()):
             # 原本那台自己回報成功的時刻（狗原本用全隊的 task_closed，會算到別隻狗做完的時間）
             tdone = min((t for t, who in reports.get(task, []) if who == k and t >= cut - 0.5), default=None)
             when = ("斷網中" if tdone is not None and tdone <= back else "恢復後") if tdone is not None else None
-            lines.append(f"{k} {task:08X} " + (f"{when}做完（{tdone - cut:.1f} s）" if when else "沒做完"))
-            if tdone is None:
+            tk = taken_over(task) if tdone is None else None
+            lines.append(f"{k} {task:08X} " + (f"{when}做完（{tdone - cut:.1f} s）" if when else
+                         (f"斷網 {tk - cut:.1f} s 後由別台接手（P{prio.get(task, 3)} 的失聯接手時限 {limit(task):g} s，設計）"
+                          if tk else "沒做完")))
+            if tdone is None and tk is None:
                 bad.append(k)
         res.add("B1", "100% 斷網：手上的任務由原本那台做完", "FAIL" if bad else "PASS",
                 f"斷網 {b['sec']:g} s，" + ("；".join(lines) if lines else "斷網時沒有人手上有任務"))
@@ -5261,10 +5675,10 @@ class DemoSuite(UavSuite):
             done_by = list(dict.fromkeys(who for t, who in sorted(reports.get(task, [])) if t >= cut - 0.5))
             text = (f"{task:08X}：派給 {'、'.join(names)}（第二台在斷網後 {second - cut:.1f} s 拿到），"
                     f"做完的 {'、'.join(done_by) or '沒有'}" + (f"（重複執行 {len(done_by) - 1} 次）" if len(done_by) > 1 else ""))
-            (dup_design if task in ground_ids and second - cut >= 10.0 else dup_bad).append(text)
+            (dup_design if second - cut >= limit(task) - 0.5 else dup_bad).append(text)
         res.add("B2", "100% 斷網：沒有重複認領", "FAIL" if dup_bad else "PASS",
                 ("重複：" + "；".join(dup_bad) if dup_bad else "斷網中、恢復後 5 s 內每個任務只有一台拿過") +
-                ("；失聯接手（設計：火警的持有者失聯 10 s 後別台接手，寧可重複）：" + "；".join(dup_design)
+                ("；失聯接手（設計：持有者失聯超過時限 P0 10、P1 15、P2／P3 30 s 後別台接手，火警寧可重複）：" + "；".join(dup_design)
                  if dup_design else ""))
         # B3 恢復後一致：斷網中做完的任務，恢復後每台無人機都收到 task_closed
         # 斷網中有人回報做完的任務（無人機、狗）：恢復後多久每台無人機都收到 task_closed
@@ -5660,16 +6074,39 @@ class DemoSuite(UavSuite):
         run, res = self.run, self.res
         safe = self.safe_radius(plan.get("exec_args"))
         alt = self.cfg["uav"]["altitude"]
-        last, best = {}, None
+        # 時間對齊（2026-12-11）：原本拿另一台「最後收到的位置」比（相差 0.3 s 內），兩台 3 m/s 對飛時 0.3 s 差到 1.8 m，
+        # 量出來偏小（20261211_172823_demo：itest 0.79 m、BT 自己記 1.01 m）。改成用另一台前後兩筆位置線性內插到同一時刻；
+        # 前後兩筆相差超過 MAX_GAP（中間缺資料）就不算。位置的時間是 ros_bridge 收到的時刻，兩台走同一條路，延遲相近
+        MAX_GAP = 0.5
+        track = {}
         for e in run.events:
-            if e["kind"] != "pos" or not t_from <= e["t"] <= t_to or e["z"] < alt - 1.5:
-                continue
-            last[e["uav"]] = (e["x"], e["y"], e["t"])
-            for o, (x, y, t) in last.items():
-                if o != e["uav"] and abs(t - e["t"]) < 0.3:
-                    dd = math.hypot(x - e["x"], y - e["y"])
+            if e["kind"] == "pos" and t_from <= e["t"] <= t_to:
+                track.setdefault(e["uav"], []).append((e["t"], e["x"], e["y"], e["z"]))
+        for v in track.values():
+            v.sort()
+
+        def at(samples, t):
+            """samples 在時刻 t 的內插位置（x, y, z）；t 不在兩筆之間、或兩筆差太遠 → None"""
+            i = bisect.bisect_left(samples, (t,))
+            if i == 0 or i >= len(samples):
+                return None
+            (t0, x0, y0, z0), (t1, x1, y1, z1) = samples[i - 1], samples[i]
+            if t1 - t0 > MAX_GAP:
+                return None
+            k = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
+            return x0 + k * (x1 - x0), y0 + k * (y1 - y0), z0 + k * (z1 - z0)
+        best = None
+        for a in track:
+            for b in track:
+                if b <= a:
+                    continue
+                for t, x, y, z in track[a]:
+                    q = at(track[b], t)
+                    if q is None or z < alt - 1.5 or q[2] < alt - 1.5:
+                        continue
+                    dd = math.hypot(x - q[0], y - q[1])
                     if best is None or dd < best[0]:
-                        best = (dd, e["t"] - (t_from if t_ref is None else t_ref), min(o, e["uav"]), max(o, e["uav"]))
+                        best = (dd, t - (t_from if t_ref is None else t_ref), a, b)
         close = []
         for v in self.env.ids:
             try:
@@ -5685,7 +6122,7 @@ class DemoSuite(UavSuite):
         res.add("D7", "CBF 避碰：空中兩台的最近水平距離", "PASS" if ok else "FAIL",
                 f"最近 {best[0]:.2f} m（uav{best[2]}–uav{best[3]}，" +
                 (f"CBBA 開始後 {best[1]:.1f} s" if best[1] >= 0 else f"CBBA 開始前 {-best[1]:.1f} s（起飛後）") +
-                f"；從起飛開始算；safe_radius {safe:g} m，"
+                f"；從起飛開始算；另一台的位置內插到同一時刻；safe_radius {safe:g} m，"
                 f"門檻 0.9 × safe_radius）；BT 記到的接近 {len(close)} 次" +
                 (f"：{'、'.join(f'uav{v} {x:.2f} m' for v, x in close)}" if close else
                  "（BT 只在鄰機進到 1.5 × safe_radius 內才記；CBF 在更遠處就繞開時這裡是 0，要看影片的路徑）"))
@@ -5832,7 +6269,8 @@ class DemoSuite(UavSuite):
                 dx, dy = u["start_xy"]
                 f = dict(repo=env.repo, world=d["world"], x=dx, y=dy, ns=u["ns"], id=u["id"], speed=dog["speed"],
                          ptz=dog.get("ptz_sec", 5.0), mission=f"{env.repo}/docker/dog/idle_mission.yaml",
-                         modes=",".join(getattr(self, "inspect_modes", {}).get(int(u["id"]), ["rgb"])))
+                         modes=",".join(getattr(self, "inspect_modes", {}).get(int(u["id"]), ["rgb"])),
+                         hwfault=",".join((sc.get("hw_fault") or {}).get(str(u["id"]), [])) or "''")
                 route = (env.cfg.get("worlds", {}).get(d["world"], {}).get("dog_patrol") or {}).get(u["ns"])
                 patrol = []
                 if bt and route:
@@ -6138,6 +6576,8 @@ class DemoSuite(UavSuite):
         self.check_dog_zones()
         self.check_dog_equipment()         # Z3（2026-12-10）
         self.check_alarm_assign(plan)      # C1（2026-12-10）
+        self.check_preempt(plan)           # P1（2026-12-11）
+        self.check_hw_fault(plan, t0)      # HW1～HW4（2026-12-12）
         self.check_load()                  # L1（2026-12-10）
         self.check_dog_spacing(t0)
         self.check_docks(plan, t0)

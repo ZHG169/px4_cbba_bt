@@ -1,0 +1,16 @@
+{
+  "_說明": "回報故障能力（2026-12-12，docs/scenario_design_cbba_gaps.md 第 3 節；使用者：故障的工具是「故障」狀態，不是拿掉，修好要能恢復）。python3 docker/itest/itest.py demo --world yard --scenario m3_hw_fault --seed 7 --dog nav2。fleet_caps：dog50、dog52 有熱像 thermal_camera。hw_fault：dog50 的熱像故障（dog_adapter.py 的 hw_fault_modes：用 thermal inspect 時回 E_HW＋failed_capability thermal_camera，狗 BT patch 第 8 項把它帶進 task_result）。1. H1：TB2 過熱（thermal_anomaly → thermal_check，要熱像，觀察姿態在 dog50 的巡檢線上）→ dog50 最近、接 → 拍照時 E_HW → cbba_node 把 thermal_camera 標成故障（不是拿掉）→ H1 交回、由 dog52 做完（HW1）。2. 閘道的 /gcs/capability_faults 列出 dog50 的 thermal_camera（HW2）。3. 故障後：H2 TB3 過熱（要熱像）不給 dog50（HW2）；R1 值班需求（不用熱像）在 dog50 的巡檢線上，dog50 照樣接（HW3）。4. 值班確認修好：/gcs/restore_capability（閘道送 CAPABILITY_RESTORE）→ dog50 的 thermal_camera 恢復、capability_faults 不再列出（HW4）。",
+  "fleet_caps": {"50": ["thermal_camera"], "52": ["thermal_camera"]},
+  "hw_fault": {"50": ["thermal"]},
+  "alarms": [
+    {"name": "H1", "alarm": "thermal", "asset": "TB2", "at": 20},
+    {"name": "H2", "alarm": "thermal", "asset": "TB3", "after_fault": {"agent": 50, "capability": "thermal_camera"}, "at": 60}
+  ],
+  "requests": [
+    {"name": "R1", "x": -10.0, "y": 7.5, "platform": "quadruped", "after_fault": {"agent": 50, "capability": "thermal_camera"}, "at": 70}
+  ],
+  "restores": [
+    {"name": "RS1", "agent": 50, "capability": "thermal_camera", "after_fault": {"agent": 50, "capability": "thermal_camera"}, "at": 200}
+  ],
+  "timeout": 600
+}
