@@ -6,7 +6,11 @@
 | 文件 | 給誰 | 內容 | 狀態 |
 |---|---|---|---|
 | [`sim_launch_guide.md`](sim_launch_guide.md) | 自己、隊友 | **模擬測試的開啟方式**：基本分配、火情偵測、巡檢＋隨機插入、弱網、離線模擬、自動整合測試 | 有效 |
-| [`progress.md`](progress.md) | 自己、隊友、老師 | **目前進度**：週進度對照、最近的測試結果、缺失清單、已定案還沒實作的 | 持續更新 |
+| [`report_20261213.md`](report_20261213.md) | 報告（老師、隊友） | **進度報告**：系統流程、里程碑 M0～M5、已完成的功能、12/11～13 測試結果、主要決定、限制、下一步 | 2026-12-13 |
+| [`editor_integration_plan.md`](editor_integration_plan.md) | 羅凡（2-1c） | **積木編輯器怎麼接上**：編輯器要的功能、地面站的 HTTP 轉接節點、分階段、單台試跑的做法、要對的事 | 2026-12-13 草案 |
+| [`sim_8f_plan.md`](sim_8f_plan.md) | 模擬環境 | **8F 室內情境**（1 台無人機＋3 隻狗）：來源、步驟、測試紀錄、狗的 Nav2 照伯宇（MPPI＋Smac）、限制、待辦 | 2026-12-14 |
+| [`gazebo_video_style_plan.md`](gazebo_video_style_plan.md) | 影片 | **Gazebo 標籤影片的新樣式**（使用者的範例圖）：只畫偵測中的監視器、任務路徑、事件卡、流程列；要先定的事；狗 track 只跟 10 s 的觀察 | 2026-12-15 分析 |
+| [`progress.md`](progress.md) | 自己、隊友、老師 | 週進度對照、缺失清單（第 1～3 週的格式） | **舊（停在 10/17）**，現況看 `report_20261213.md`、`cbba_validation_20261213.md` |
 | [`cbba_comm_status_20261012.md`](cbba_comm_status_20261012.md) | 簡報、隊友 | **CBBA 機間通訊進度**：架構、協定版本 2、已完成功能、測試結果、量測數據、介面對齊、修掉的問題、還沒做的 | 2026-10-12 快照 |
 | [`sim_scenario_plan.md`](sim_scenario_plan.md) | 自己 | 巡檢＋隨機插入、電池權重測試：當初的分析、使用者的決定、實作與第一次結果 | 已實作 |
 | [`tdr_experiment_plan.md`](tdr_experiment_plan.md) | 自己 | TDR 參數實驗（w_E、預設 half_life）：情境 S1～S6、指標、入選順序、`cbba_sim tdr`、`tdr_report.py` | 11/16 跑完、w_E 定 25 |

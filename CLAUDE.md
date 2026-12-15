@@ -630,9 +630,21 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 
 ## 目前狀態（2026-12-11）
 
-### 12/13 摘要（先看這裡；**還沒 commit**，細節在 `docs/cbba_validation_20261213.md` 第 8 節）
+### 12/15：Gazebo 標籤影片新樣式（做好，等使用者看）
 
-使用者 12/13 定、Claude 跑測試（`test.sh batch1213`，背景跑、跑完再分析，不輪詢）：O3 用**甲**（入侵範本的空中角色拿掉 return_to_dock，交接就是終點；itest A1）；追蹤交接改成**全部＋不等＋底線**（在等它的角色裡有執行者、連得上的都 target_locked 才放手，至少一個已鎖定；`handoverReady`、`Teammate.holder_lost`，swarm_interfaces 2.21.0；狗 BT patch 第 9 項 inspect 一開始就發 target_locked——**代用**，不是真的看到人，B 第一張照片／C 狗相機偵測之後再做）；Nav2 `footprint_padding` 0.15＋local costmap 20 Hz（Z2 0.77 → ≥ 1.63 m）；一件事派多台（`inspection_team_*`、m3_close_tasks、itest M1）；must_return、時鐘偏差的節點測試；全隊簽章；協同出價 A/B（group G17）；錄影重播試驗（錄得出來，畫面要人看、省多少還沒量）；`px4_sitl.sh` 開機還原 `COM_LOW_BAT_ACT`。TDR E／F、多樓層使用者說先不做。全部通過。
+照使用者的範例圖與四點建議改 `label_gazebo.py`（8F、yard 同一套）：右上主事件卡＋單行事件佇列（最多 3 件、「＋N 個事件」）、下方流程列（只對應主事件）、只畫偵測中的監視器視野、任務路徑（UAV 藍、狗橘）、左上短字幕（最多 3 行、4.5 s 淡出、不重複事件卡）、左下 3 項小圖例；放大版只留主事件卡（縮小 20%）與流程列。重新產生的影片：`out/20261214_164003_demo`、`170112_demo`、`20261211_153821_demo` 的 `*_new.mp4`。細節與決定在 `docs/gazebo_video_style_plan.md` 第 6 節。
+**同時查到**：8F 兩輪的 UAV1 都沒飛到現場（DONE 是被收掉）——T1 的原因。8F 沒有禁飛區，是格子地圖：建築外面是空地、大廳往西的門（約 0.75 m 可用）在離牆 0.5 m 時關死，A* 從建築外面繞約 100 m。**使用者 12/15：室內改用 250 級**（整機約 0.38 m），不換模型。第一次（離牆 0.3、只縮外觀）兩輪都撞大廳柱子翻機、報告照樣 PASS（x500 的槳也有碰撞）→ 碰撞也縮 0.5、拿掉槳的碰撞、`grid_clearance` 0.35，待使用者重跑 `test.sh sim8f`。建築外框、「真的到過現場」與墜機偵測的檢查先不做（細節 `docs/sim_8f_plan.md` 待辦 2）。
+itest A1 的說明改照實寫（使用者 12/15：空中角色是 optional，範本沒要它一定到場，不能寫「交接後回報成功」）：「DONE：追蹤交接後結束」或「DONE：必要角色完成，任務完成（空中角色未交接）」＋有沒有到過任務點（`DemoSuite.air_role_reach`，水平 3 m）。**只有範本規定了順序**（有角色 wait_for 空中角色，`DemoSuite.awaited_roles`；yard 的入侵範本）才判 PASS／FAIL；8F 照伯宇的規則狗不等無人機，狗先看到、先做完是對的，A1 只記錄（INFO）——使用者 12/15：不要在測試裡加範本沒有的硬性規定。
+itest 新檢查 **U2 墜機**（`DemoSuite.check_crash`）：adapter 的平台狀態是 AIRBORNE 時高度掉到巡檢高度一半以下持續 2 s → FAIL（正常降落、低電量返航會先變 LANDED／EMERGENCY）；另列 PX4 的 Attitude failure 行數。用舊輸出驗過：12/15 第一輪兩次翻機都 FAIL，第二輪、yard m3_uav_fails PASS。
+12/15 待辦順序（使用者同意）：① 8F 重跑 ② yard 回歸（robot 映像換了、itest 改了）③ commit ④ 墜機偵測（已先寫好 U2，跟 ①② 一起驗）→ 之後弱網換新流程、驗收材料。
+
+### 12/14 摘要：8F 室內情境（先看這裡；**還沒 commit**，細節在 `docs/sim_8f_plan.md`）
+
+使用者 12/13～14：換 8F 室內場（伯宇 09-15 掃描的 Nav2 地圖），**1 台無人機（起降點 (3, 15)、外觀縮小）＋3 隻狗**，yard 並存。做好：世界產生器 `docker/gz/gen_pgm_world.py`（numpy 版的伯宇 make_pgm_world）、`site-config/8f/`（照伯宇 cam_coverage 圖的兩個管制區）、無人機室內繞行 `GridRouter`（和狗同一張地圖）、外觀縮小 `scale_model_visuals.py`、監視器會被牆擋、規劃器的站位避開牆（`Site::walls`）、itest `worlds.8f`（`uav_ids`、場景速度）、情境 `8f_elev_intrusion`、`8f_fire`、`test.sh sim8f`。**兩個情境都通過**（12/14 `20261214_113645`、`114219`）。過程：我們的 RPP 在柱子旁、窄口過不去（四輪調參都沒用）→ 使用者放進伯宇 8F 的 Nav2 參數（`docs/reference/nav2_config_8f/`）→ `nav2_dog_params_8f.yaml` 改成 MPPI＋SmacPlannerHybrid，MPPI、Smac 12/14 已進 robot 映像（`./build.sh uav` 重建、重開後再跑一次兩個照樣通過：`20261214_124649`、`125425`；**yard 回歸還沒跑**）；範本照伯宇的規則（每個事件派最近的一隻狗，使用者：「它那邊怎麼做我們就照做」）＋optional 無人機角色；入侵者路線點可以寫 [x, y, 站幾秒]（照伯宇的停留）。待查：T1 無人機機上相機在室內沒鎖到人。
+
+### 12/13 摘要（細節在 `docs/cbba_validation_20261213.md` 第 8 節）
+
+使用者 12/13 定、Claude 跑測試（`test.sh batch1213`，背景跑、跑完再分析，不輪詢）：O3 用**甲**（入侵範本的空中角色拿掉 return_to_dock，交接就是終點；itest A1）；追蹤交接改成**全部＋不等＋底線**（在等它的角色裡有執行者、連得上的都 target_locked 才放手，至少一個已鎖定；`handoverReady`、`Teammate.holder_lost`，swarm_interfaces 2.21.0；狗 BT patch 第 9 項 inspect 一開始就發 target_locked——**代用**，不是真的看到人，B 第一張照片／C 狗相機偵測之後再做）；Nav2 `footprint_padding` 0.15＋local costmap 20 Hz（Z2 0.77 → ≥ 1.63 m）；一件事派多台（`inspection_team_*`、m3_close_tasks、itest M1）；must_return、時鐘偏差的節點測試；全隊簽章；協同出價 A/B（group G17）；錄影重播試驗（錄得出來，畫面要人看；即時錄影不會卡，負載不再量）；`px4_sitl.sh` 開機還原 `COM_LOW_BAT_ACT`。TDR E／F、多樓層使用者說先不做。全部通過。
 
 ### 12/10～11 摘要（舊；已 commit 到 `f6bf641`）
 
@@ -647,7 +659,7 @@ docker/scripts/zenoh_sim.sh`，Dockerfile 那段也在那個 commit）。GCS 插
 | s4（一處三件事、三隻狗各有專長） | ✅ 新範本 `gas_check`（gas_sensor）、`gauge_read`（zoom）、事件 `gas_leak`（10）、`gauge_anomaly`（11）；event_manager 的 `locate: asset`（`nearestAsset`）；itest 的 `fleet_caps`（這一輪專用的註冊表副本）、`alarms`（感測告警）、C1、`expect_assign`；`scenarios/s4_multi_dog.json`。過熱 → dog50、儀表 → dog51、氣體 → dog52 |
 | itest 其他 | ✅ Z3（狗不壓進設備，B 模式）、L1（主機負載、Nav2 等不到接單、Gazebo RTF）、`--headless`、`--no-video`、禁飛區挑點、D5 不算缺席的無人機、`tf_throttle`（照伯宇） |
 | **Nav2 等不到 controller_server 接單** | 根本原因找到：**sim 容器 DDS 的 UDP 接收緩衝區爆掉、丟封包**（RcvbufErrors 23 %），不是 CPU、不是 Nav2 本身。全文 `docs/nav2_udp_drop_analysis.md`。**使用者 12/11：先不加大緩衝區**，先跑分層 A/B（`test.sh layers`＝`layer_ab.sh`：Nav2 → 相機 → 影像辨識 → 閘道＋event_manager＋CBBA → 錄影，每層 600 s，再逐一停掉來源）找出從哪一層開始丟、主要流量；找到後影像改 BEST_EFFORT＋KEEP_LAST(1)、原始影像不出感知容器，`test.sh full`（itest `--soak 600`）確認 RcvbufErrors、Nav2 接單失敗、CBBA 降級都 0。模擬裡固定監視器、狗都沒有影像（直接發 Detection），真的影像只有三台下視相機與錄影 。**12/11 結果**：丟包 92～99.9 % 是 discovery 爆量（程式開關時；sim 約 40 個 DDS 程式、白名單 4 個 IP 一則送 4 份），Nav2 逾時 5 次都對得上（3 次爆量、2 次 controller_server 資料被丟），影像不是原因、CBBA 沒降級。使用者決定改架構：sim 只當世界，狗 Nav2＋身體 → dogK、相機橋接與 PX4 → uavK（`docs/sim_architecture_plan.md`）。**第 1 步（狗的 Nav2 → dogK，robot 映像加 Nav2）12/11 完成**：完整系統 600 s sim 丟包 20 % → 0.33 %、Nav2 等不到接單 5 → 0、Gazebo RTF 0.13 → 0.96；**第 2 步（相機橋接 → uavK、影像 BEST_EFFORT＋KEEP_LAST(1)、新網路 sim_gz_net、錄影在各 uav 容器）12/11 完成**：完整系統 11／11、回歸 63／63，影像不再經過 sim 的 DDS；下一步 PX4 → uavK（先查要不要）。**12/11 對照〈2-1〉補的**：`platforms.yaml` 的 `must_return` 生效（AgentState、耗電不算回程，參數優先）；〈2-1〉的「告警結案後從最近的巡檢點接續」**使用者決定不照做**：狗和無人機都回到被打斷的巡邏點、照順序繼續（伯宇 BT 的設計）。回歸（`test_20261211_172350`）61／63：避碰偶發擦近——D7 無人機例行巡邏交叉 itest 量 0.79 m（BT 自己記 1.01 m，取樣時間不一致會偏小）、Z2 兩隻狗 Nav2 交會 0.77 m；兩個情境重跑都過（1.49 m、1.16／1.67 m），之後再看要不要調。**12/11～13 補測**（`docs/cbba_validation_20261213.md`，commit `bf00a2a`）：弱網 30% 100%／70% 90%、新 C10 網路分區 PASS、斷網（閘道也斷）13／13、搶占 m3_preempt 兩次 10／10（commit_radius 原本沒接到規劃器，已補）、故障能力 m3_hw_fault 14／14（使用者 12/12：故障的工具是「故障」狀態、修好由閘道下達恢復：CAPABILITY_RESTORE 種類 17、`/gcs/restore_capability`、`/gcs/capability_faults`、swarm_interfaces 2.20.0、狗 patch 第 8 項）；協同出價情境還沒做；狗的 Nav2 參數（我們自己的 RPP 設定，不是伯宇的）擦近 0.77 m，`footprint_padding`＋局部 costmap 20 Hz 待決定 |
-| 待決定 | 空中角色被 O3 關掉（CANCELLED）而不是交接後 DONE；錄影改成「先跑、事後重播錄」（Gazebo 的狀態紀錄＋playback，要先試）；commit 的分法 |
+| 待決定 | ~~空中角色被 O3 關掉~~（12/13 甲）；~~錄影改成事後重播~~（12/13 試過、錄得出來；即時錄影不會卡，照舊即時錄） |
 
 ### 12/10 摘要（舊）
 

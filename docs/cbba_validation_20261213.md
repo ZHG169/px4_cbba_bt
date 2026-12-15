@@ -122,7 +122,7 @@
 | 時鐘偏差 | `swarm_cbba/test/skew_iface.sh`＋`clock_skew_shim.c`（LD_PRELOAD 只偏一個程序的 CLOCK_REALTIME） | ±2 s 各 3／3：告警、持有者沒被誤判失聯、expires 兩邊差 < 5 s |
 | 簽章 | itest 的 `--node-param` 擴充到 demo（閘道、無人機、狗），全隊 `security_mode require` 跑 m3_two_persons | `20261213_124746` 12／12，7 個節點都簽章、擋下 0 |
 | 協同出價 | group 場景三 G17 加 `coop_bidding=false` 對照組 | 預設：巡檢中的 dog1 接（90.3 對 89.1）；關掉：空閒的 dog2 接、到了乾等觀測（93.1 對 91.5）。兩組 6／6 |
-| 錄影改成事後重播 | 可行性試驗：`px4_sitl.sh` 的 `GZ_RECORD_DIR`、itest `--gz-state-log`、`docker/itest/gz_replay.sh`（重播＋錄俯瞰攝影機＋PSNR 比對）、`gz_replay_server.config` | ① 錄得出來：重播的世界叫 `default`、不載入紀錄裡的外掛 → 重播時用 `entity/system/add` 替俯瞰攝影機補掛 CameraVideoRecorder；PX4 的 server.config 重播時 Imu 當掉 → 只留場景廣播＋Sensors。248 s 對即時 228 s，差約 4 s。② 畫面一不一樣，PSNR 分不出（重播對即時 35.8～47.0 dB，即時自己隔 20 s 也有 37.9～45.2 dB）→ 要人看 `gz_replay/live_*.png`、`replay_*.png`。③ 省多少負載還沒量（這輪即時錄影也開著） |
+| 錄影改成事後重播 | 可行性試驗：`px4_sitl.sh` 的 `GZ_RECORD_DIR`、itest `--gz-state-log`、`docker/itest/gz_replay.sh`（重播＋錄俯瞰攝影機＋PSNR 比對）、`gz_replay_server.config` | ① 錄得出來：重播的世界叫 `default`、不載入紀錄裡的外掛 → 重播時用 `entity/system/add` 替俯瞰攝影機補掛 CameraVideoRecorder；PX4 的 server.config 重播時 Imu 當掉 → 只留場景廣播＋Sensors。248 s 對即時 228 s，差約 4 s。② 畫面一不一樣，PSNR 分不出（重播對即時 35.8～47.0 dB，即時自己隔 20 s 也有 37.9～45.2 dB）→ 要人看 `gz_replay/live_*.png`、`replay_*.png`。③ 省多少負載不量（使用者 12/13：即時錄影不會卡，不用再測） |
 | 順便修的 | PX4 會把改過的參數存進 `rootfs/<N>/parameters.bson`：m3_uav_fails 設的 `COM_LOW_BAT_ACT 0` 之後每一輪 uav1 都留著 → `px4_sitl.sh` 開機時還原；`test_registry` 的事件數量 11 → 13 | s4_multi_dog 第一輪 uav3 起飛時 PX4 報電池異常、自己返航（141 輪只有這一次），重跑 11／11 |
 
 **target_locked 是代用（使用者 12/13：先用 A，單純測功能）**：雲台 action 只有「每存一張照片」才回 feedback，模擬的雲台不拍照、等幾秒就回 OK，沒有「轉到位」的訊號，所以用 inspect 開始（狗已站到位、gate 開了、雲台開始轉向）代替「相機鎖到人」。
