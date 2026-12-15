@@ -1,0 +1,8 @@
+# 充電樁與起降點（site-config/8f，2026-12-13）：dock＝狗的出生點（照伯宇 8f_layout.yaml 的 robot1～3），pad＝無人機的起降點（使用者 12/13：大廳中間偏西）；PAD_2、PAD_3 只是 fleet.yaml 的 uav2、uav3 要有（閘道啟動時檢查），8F 只用 uav1，它們不起飛
+id,kind,platform,x,y,z,floor
+PAD_1,pad,uav,3.0,15.0,0.0,8F
+DOCK_1,dock,quadruped,3.0,8.0,0.0,8F
+DOCK_2,dock,quadruped,3.0,22.0,0.0,8F
+DOCK_3,dock,quadruped,-14.6,9.5,0.0,8F
+PAD_2,pad,uav,3.0,13.0,0.0,8F
+PAD_3,pad,uav,3.0,17.0,0.0,8F

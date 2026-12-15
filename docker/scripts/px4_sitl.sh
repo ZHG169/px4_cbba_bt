@@ -44,6 +44,13 @@ AIRFRAME_DIR="${PX4_DIR}/ROMFS/px4fmu_common/init.d-posix/airframes"
 # 同名的模型（mono_cam）用專案的版本
 CBBA_GZ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../gz" && pwd)"
 export GZ_SIM_RESOURCE_PATH="${CBBA_GZ_DIR}/models:${CBBA_GZ_DIR}/worlds${GZ_SIM_RESOURCE_PATH:+:${GZ_SIM_RESOURCE_PATH}}"
+# UAV_VISUAL_SCALE（2026-12-13，8F 室內）：無人機外觀縮小（12/15 起碰撞也縮、螺旋槳的碰撞拿掉；飛行模型照舊是 x500）。從 PX4 的 x500_base 產生同名副本，
+# 放在模型路徑最前面；要在開 Gazebo 之前設（模型由伺服器解析）
+if [ -n "${UAV_VISUAL_SCALE:-}" ]; then
+    SMALL_DIR="/tmp/cbba_models_small"
+    python3 "${CBBA_GZ_DIR}/scale_model_visuals.py" "${PX4_DIR}/Tools/simulation/gz/models" "${SMALL_DIR}" "${UAV_VISUAL_SCALE}" \
+        && export GZ_SIM_RESOURCE_PATH="${SMALL_DIR}:${GZ_SIM_RESOURCE_PATH}"
+fi
 
 # ---------- 第 N 台的 Agent IP ----------
 read -r -a AGENTS <<< "${UAV_AGENT_IPS}"

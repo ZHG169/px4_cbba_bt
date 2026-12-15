@@ -32,10 +32,22 @@ double UavContext::moveTo(const Vec3 & goal, bool yield_to_busy)
   const VehicleState v = platform.vehicle();
   // 禁飛區（2026-12-08）：目標在裡面 → 邊線外最近的點；路上穿過 → 先飛繞行的角落（aim）
   std::string clamped_by;
-  const Vec3 target = nofly.empty() ? goal : nofly.clamp(goal, &clamped_by);
+  Vec3 target = nofly.empty() ? goal : nofly.clamp(goal, &clamped_by);
   NoFlyRoute route;
   route.next = target;
-  if (!nofly.empty()) {
+  // 室內的牆（2026-12-13，8F）：格子地圖的繞行取代禁飛區的可視圖（節點已經把禁飛區畫進格子裡）
+  if (!grid.empty()) {
+    bool moved = false;
+    target = grid.clamp(target, &moved);
+    if (moved && clamped_by.empty()) {
+      clamped_by = "牆";
+    }
+    const GridRoute gr = grid.route(v.position, target);
+    route.next = gr.next;
+    route.detour = gr.detour;
+    route.blocked = gr.blocked;
+    route.zone = "牆";
+  } else if (!nofly.empty()) {
     route = nofly.route(v.position, target);
   }
   const Vec3 aim = route.next;

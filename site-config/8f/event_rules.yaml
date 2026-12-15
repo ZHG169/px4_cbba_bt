@@ -1,0 +1,269 @@
+# 8F 室內場的事件範本（2026-12-14，使用者：「它那邊怎麼做我們就照做」）：狗的部分照伯宇的規則（site-config/yard/event_rules_boyu.yaml：
+# 每個事件只派一隻狗，CBBA 挑最近的 → 電梯廳的事件自然是 dog3，大廳的狗不會被帶進辦公區、西南走廊——它們過不去，
+# 伯宇的 demo 也是大廳的兩隻狗只留在大廳）。8F 是「1 台無人機＋狗」：入侵、火警另外加一個 optional 的無人機空中角色
+# （同 site-config/yard/event_rules.yaml 的 aerial_overwatch；沒人接也不影響狗）。12/13～14 用 yard 的完整範本（front／rear／observer）時，
+# 大廳的狗被規劃器帶進辦公區卡住（docs/sim_8f_plan.md 第 3 節）
+# 事件範本：照伯宇 event_bridge 的規則（2026-11-25；他 bt_ws 6273c0a 的 src/event_bridge/config/event_rules.yaml）
+#
+# 和 event_rules.yaml（itest group 用的多角色範本）同一個 yard 場域、同一組規則名稱（event_types.yaml 的 default_rule），
+# 只換內容：每個事件都是 1 隻狗，沒有空中角色、沒有包夾與會合。event_manager 用參數切換：
+#   ros2 run swarm_events event_manager --ros-args ... -p rules_file:=<repo>/site-config/yard/event_rules_boyu.yaml
+# 不寫 rules_file 時照舊用 event_rules.yaml（itest group 不受影響）。
+#
+# 和他原本的差別（照 2-1b 的 actions.yaml，他的 BT 要照 REG-2 對齊）：
+#   - 參數名稱：go_to 的站開距離 distance → standoff_m；track 的 duration → duration_s；alert_operator 的 level → severity
+#   - 站開距離：他依事件種類（event_types 的 standoff_m：火、煙 2.5 m，其他沒設、狗用自己的 0.6 m）放進第一步 go_to；
+#     這裡寫在範本上。single_dog_verify 是各種事件共用的確認範本，沒辦法依種類變，一律 2.5 m（人的最小安全距離是 1.5 m）
+#   - track 要有 object（2-1b：追的是什麼）；inspect 沒寫參數 = 照 actions.yaml 的預設（rgb、5 s）
+#   - 他沒有自己範本的種類（熱異常、遺留物：use_default）用 single_dog_verify 的內容；告警風暴的 zone_patrol 他沒有，照我們的
+# 欄位說明見 event_rules.yaml 開頭。
+schema_version: "1.0"
+
+rules:
+  # 他的 intrusion_response：到場 → 跟著人 30 s → 喊話 → 通知值班看照片（不下結論）
+  perimeter_intrusion:
+    fallback_template: single_dog_verify
+    roles:
+      - role: aerial_overwatch
+        platform: uav
+        required_capabilities: [mobility_air, rgb_camera]
+        optional: true
+        skip_satisfies: true
+        location: incident
+        offset: [0, 0]
+        retarget: true
+        steps:
+          - {action: go_to}
+          # 交接就是終點（2026-12-13，O3 甲）；狗的角色不等它，跟滿 30 s 上限才結束
+          - {action: track, object: "person:{incident.track_id}", params: {duration_s: 30}}
+      - role: front
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 40
+        steps:
+          - {action: go_to}
+          - {action: track, object: person, params: {duration_s: 30}}
+          - {action: speak, params: {template: intrusion_warning}}
+          - {action: alert_operator, params: {severity: critical, message: "狗已到入侵地點並喊話，請看照片判斷"}}
+
+  # 他的 fire_response：站在火前 2.5 m → 拍照 → 通知值班看照片
+  fire_response:
+    fallback_template: single_dog_verify
+    report_policy: {channels: [gcs, operator], required_findings: [image]}
+    roles:
+      - role: aerial_overwatch
+        platform: uav
+        required_capabilities: [mobility_air, rgb_camera]
+        optional: true
+        skip_satisfies: true
+        location: incident
+        offset: [0, 2]
+        steps:
+          - {action: go_to}
+          - {action: inspect, object: fire, params: {duration_s: 60, stream: true}}
+      - role: ground_fire_verify
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 20
+        steps:
+          - {action: go_to, params: {standoff_m: 2.5}}
+          - {action: inspect, object: fire}
+          - {action: alert_operator, params: {severity: critical, message: "狗已到火警地點，請看照片判斷"}}
+
+  # 他的 smoke_check：和火警相同的步驟
+  smoke_check:
+    fallback_template: single_dog_verify
+    roles:
+      - role: observer
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 20
+        steps:
+          - {action: go_to, params: {standoff_m: 2.5}}
+          - {action: inspect, object: smoke_region}
+          - {action: alert_operator, params: {severity: critical, message: "狗已到煙霧地點，請看照片判斷"}}
+
+  # 他的 single_dog_verify（中信心的確認、降級）：到場 → 拍照
+  single_dog_verify:
+    roles:
+      - role: verify
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 15
+        steps:
+          - {action: go_to, params: {standoff_m: 2.5}}
+          - {action: inspect, object: "{incident.object}"}
+
+  # 他沒有自己範本的種類（use_default → single_dog_verify）
+  thermal_check:
+    roles:
+      - role: verify
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 15
+        steps:
+          - {action: go_to, params: {standoff_m: 2.5}}
+          - {action: inspect, object: "{incident.object}"}
+
+  left_object_check:
+    roles:
+      - role: verify
+        platform: quadruped
+        required_capabilities: [mobility_ground, rgb_camera]
+        location: incident
+        service_time_s: 15
+        steps:
+          - {action: go_to, params: {standoff_m: 2.5}}
+          - {action: inspect, object: "{incident.object}"}
+
+  # 告警風暴（他沒有）：照 event_rules.yaml
+  zone_patrol:
+    priority: P1
+    roles:
+      - role: area_patroller
+        platform: any
+        required_capabilities: [rgb_camera]
+        location: {zone: "{incident.zone}"}
+        service_time_s: 60
+        steps:
+          - {action: go_to}
+          - {action: patrol, params: {area: "{incident.zone}", loops: 1}}
+
+  # ---- 以下從 site-config/yard/event_rules.yaml 補（2026-12-14）：伯宇的規則是 11/25 做的，之後加的事件種類沒有範本，
+  #      event_manager 的檢查會拒絕啟動 ----
+  inspection_point:
+    priority: P2
+    roles:
+    - role: inspector
+      platform: any
+      required_capabilities: [rgb_camera]
+      location: incident
+      service_time_s: 10
+      commit_radius_m: 3.0
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+  gas_check:
+    priority: P1
+    roles:
+    - role: gas_checker
+      platform: quadruped
+      required_capabilities: [mobility_ground, gas_sensor]
+      location: incident
+      service_time_s: 20
+      steps:
+      - action: go_to
+        params: {standoff_m: 2.0}
+      - action: inspect
+        params: {duration_s: 10}
+  gauge_read:
+    priority: P2
+    roles:
+    - role: gauge_reader
+      platform: quadruped
+      required_capabilities: [mobility_ground, rgb_camera, zoom]
+      location: {asset: '{incident.asset}'}
+      service_time_s: 15
+      steps:
+      - {action: go_to}
+      - action: inspect
+        object: '{incident.asset}'
+        params: {mode: zoom, duration_s: 5}
+  inspection_point_air:
+    priority: P2
+    roles:
+    - role: inspector
+      platform: uav
+      required_capabilities: [mobility_air, rgb_camera]
+      location: incident
+      service_time_s: 10
+      commit_radius_m: 3.0
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+  inspection_point_ground:
+    priority: P2
+    roles:
+    - role: inspector
+      platform: quadruped
+      required_capabilities: [mobility_ground, rgb_camera]
+      location: incident
+      service_time_s: 10
+      commit_radius_m: 3.0
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+  inspection_team_air:
+    priority: P2
+    coupling:
+      all_or_nothing: true
+      distinct: [team_a, team_b, team_c]
+    roles:
+    - role: team_a
+      platform: uav
+      required_capabilities: [mobility_air, rgb_camera]
+      location: incident
+      service_time_s: 10
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+    - role: team_b
+      platform: uav
+      required_capabilities: [mobility_air, rgb_camera]
+      location: incident
+      service_time_s: 10
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+    - role: team_c
+      platform: uav
+      required_capabilities: [mobility_air, rgb_camera]
+      location: incident
+      service_time_s: 10
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+  inspection_team_ground:
+    priority: P2
+    coupling:
+      all_or_nothing: true
+      distinct: [team_a, team_b, team_c]
+    roles:
+    - role: team_a
+      platform: quadruped
+      required_capabilities: [mobility_ground, rgb_camera]
+      location: incident
+      service_time_s: 10
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+    - role: team_b
+      platform: quadruped
+      required_capabilities: [mobility_ground, rgb_camera]
+      location: incident
+      service_time_s: 10
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}
+    - role: team_c
+      platform: quadruped
+      required_capabilities: [mobility_ground, rgb_camera]
+      location: incident
+      service_time_s: 10
+      steps:
+      - {action: go_to}
+      - action: inspect
+        params: {duration_s: 5}

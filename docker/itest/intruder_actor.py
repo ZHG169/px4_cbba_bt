@@ -25,25 +25,28 @@ HALF_HEIGHT = 0.85
 
 
 def position(path, speed, t, stay):
-    """出現後 t 秒的位置（同 itest.py 的 intruder_at）；已經離開 → None"""
+    """沿 path 以 speed 走；點可以是 [x, y, 站幾秒]（中途停留，2026-12-14），走完停 stay 秒後離開（None）。和 itest.py 的 intruder_at 同一個算法"""
+    speed = max(speed, 0.05)
     if t < 0:
         return None
-    walked = t * speed
-    for a, b in zip(path, path[1:]):
-        seg = math.hypot(b[0] - a[0], b[1] - a[1])
-        if walked <= seg:
-            k = walked / seg if seg > 1e-6 else 1.0
+    for i, (a, b) in enumerate(zip(path, path[1:])):
+        seg = math.hypot(b[0] - a[0], b[1] - a[1]) / speed
+        if t <= seg:
+            k = t / seg if seg > 1e-6 else 1.0
             return a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k
-        walked -= seg
-    total = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
-    return tuple(path[-1]) if t - total / speed <= stay else None
+        t -= seg
+        w = float(b[2]) if len(b) > 2 and i + 2 < len(path) else 0.0
+        if t <= w:
+            return tuple(b[:2])
+        t -= w
+    return tuple(path[-1][:2]) if t <= stay else None
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--world", required=True)
     ap.add_argument("--name", required=True)
-    ap.add_argument("--path", required=True, help="JSON：[[x, y], …]")
+    ap.add_argument("--path", required=True, help="JSON：[[x, y], …]；點可以是 [x, y, 站幾秒]（中途停留）")
     ap.add_argument("--speed", type=float, default=0.6)
     ap.add_argument("--stay", type=float, default=10.0)
     ap.add_argument("--start", type=float, required=True, help="出現的時間（epoch 秒）")

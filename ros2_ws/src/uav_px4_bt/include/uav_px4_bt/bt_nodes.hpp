@@ -15,6 +15,7 @@
 
 #include "uav_px4_bt/avoidance.hpp"
 #include "uav_px4_bt/cbf.hpp"
+#include "uav_px4_bt/grid_router.hpp"
 #include "uav_px4_bt/motion.hpp"
 #include "uav_px4_bt/nofly.hpp"
 #include "uav_px4_bt/uav_platform.hpp"
@@ -68,6 +69,7 @@ public:
   UavPlatform & platform;
   UavContextConfig config;
   NoFlyRouter nofly;                  // 禁飛區（節點讀 zones_file；空的 = 沒有）
+  GridRouter grid;                    // 室內的牆（節點讀 occupancy_map，2026-12-13；空的 = 沒有）。有的話路上繞行改用它，禁飛區也畫進來
   // 起降點（UavFlight 記第一次起飛的位置時設；進場限速 cbf.home_approach_* 用，2026-12-09）
   bool have_home{false};
   Vec3 home;

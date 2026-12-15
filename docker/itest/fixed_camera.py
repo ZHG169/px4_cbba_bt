@@ -11,7 +11,8 @@
                                      label inspection、source operator（event_types 的 inspection_request → inspection_point）
   alarms    [{name, alarm, x, y}]    感測告警（2026-12-10）：gas → gas_detector／label gas（source sensor）、gauge → gauge_analytics／
                                      gauge_abnormal（scada）、thermal → thermal_hotspot／hot_spot（熱像攝影機）；處理完才不送
-固定監視器只看距離與扇形視野、不算遮蔽。--cameras：JSON [{id, x, y, radius, yaw_deg?, fov_deg?}]（可以是空的：只發巡檢需求；
+固定監視器看距離與扇形視野；--map（Nav2 的 map.yaml，2026-12-13 8F 室內）有給時牆會擋（從監視器到目標的直線經過牆就看不到），
+沒給時不算遮蔽（yard 是戶外）。--cameras：JSON [{id, x, y, radius, yaw_deg?, fov_deg?}]（可以是空的：只發巡檢需求；
 yaw_deg 朝向〔ENU，0 = +x〕、fov_deg 水平視角，沒給 = 360°，2026-12-09）。
 舊格式（--world 是火的清單）照收。
 """
@@ -26,10 +27,57 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from swarm_interfaces.msg import Detection
 
 
+class WallMap:
+    """Nav2 的 map.yaml＋pgm：直線上有沒有牆（2026-12-13，8F）。地面站容器沒有 PIL、numpy：自己讀 P5 的 pgm"""
+
+    def __init__(self, path):
+        import os
+        import yaml
+        meta = yaml.safe_load(open(path, encoding="utf-8"))
+        with open(os.path.join(os.path.dirname(path), meta["image"]), "rb") as f:
+            data = f.read()
+        fields, pos = [], 0
+        while len(fields) < 4:   # P5、寬、高、最大值（中間可能有 # 註解）
+            while data[pos:pos + 1].isspace():
+                pos += 1
+            if data[pos:pos + 1] == b"#":
+                pos = data.index(b"\n", pos) + 1
+                continue
+            end = pos
+            while not data[end:end + 1].isspace():
+                end += 1
+            fields.append(data[pos:end])
+            pos = end
+        if fields[0] != b"P5" or int(fields[3]) != 255:
+            raise ValueError(f"只支援 8 位元的 P5 pgm：{fields[0]!r}")
+        self.w, self.h = int(fields[1]), int(fields[2])
+        self.px = data[pos + 1:pos + 1 + self.w * self.h]
+        self.limit = int(255 * (1 - float(meta.get("occupied_thresh", 0.65))))
+        self.res = float(meta["resolution"])
+        self.ox, self.oy = (float(v) for v in meta["origin"][:2])
+
+    def wall(self, x, y):
+        c = int((x - self.ox) / self.res)
+        r = self.h - 1 - int((y - self.oy) / self.res)
+        return 0 <= r < self.h and 0 <= c < self.w and self.px[r * self.w + c] <= self.limit
+
+    def blocked(self, x0, y0, x1, y1):
+        # 監視器貼在牆上（離牆面 0.2～0.3 m）：起點附近 0.4 m、終點附近 0.2 m 不看
+        d = math.hypot(x1 - x0, y1 - y0)
+        step = self.res / 2.0
+        t = 0.4
+        while t < d - 0.2:
+            if self.wall(x0 + (x1 - x0) * t / d, y0 + (y1 - y0) * t / d):
+                return True
+            t += step
+        return False
+
+
 class GcsSim(Node):
-    def __init__(self, cameras, world_path, hz):
+    def __init__(self, cameras, world_path, hz, wall_map=None):
         super().__init__("itest_fixed_camera")
         self.cameras = cameras
+        self.walls = WallMap(wall_map) if wall_map else None
         self.world_path = world_path
         self.pub = self.create_publisher(Detection, "/gcs/detections", QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
         self.seq = 0
@@ -63,11 +111,13 @@ class GcsSim(Node):
         d.received = d.t
         self.pub.publish(d)
 
-    @staticmethod
-    def sees(cam, x, y):
-        """在範圍內（radius）而且在扇形視野裡（yaw_deg、fov_deg；2026-12-09，畫面上畫成扇形；沒給 = 360°）"""
+    def sees(self, cam, x, y):
+        """在範圍內（radius）而且在扇形視野裡（yaw_deg、fov_deg；2026-12-09，畫面上畫成扇形；沒給 = 360°）；有牆的地圖時不被牆擋"""
+        if self.walls is not None and self.walls.blocked(cam["x"], cam["y"], x, y):
+            return False
         dx, dy = x - cam["x"], y - cam["y"]
-        if math.hypot(dx, dy) > cam["radius"]:
+        # min_range（2026-12-14，8F）：裝在 3 m 高、往下 15° 的監視器，腳下 2.4 m 內看不到（伯宇 cam_coverage）
+        if math.hypot(dx, dy) > cam["radius"] or math.hypot(dx, dy) < float(cam.get("min_range", 0.0)):
             return False
         fov = float(cam.get("fov_deg", 360.0))
         if fov >= 359.0:
@@ -119,9 +169,10 @@ def main():
     ap.add_argument("--cameras", required=True)
     ap.add_argument("--world", "--fires", dest="world", required=True)
     ap.add_argument("--hz", type=float, default=2.0)
+    ap.add_argument("--map", default="", help="Nav2 的 map.yaml：牆會擋視線（室內場）；沒給 = 不算遮蔽")
     a = ap.parse_args()
     rclpy.init()
-    node = GcsSim(json.loads(a.cameras), a.world, a.hz)
+    node = GcsSim(json.loads(a.cameras), a.world, a.hz, a.map or None)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

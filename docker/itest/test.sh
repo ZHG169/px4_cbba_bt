@@ -267,6 +267,29 @@ batch1213() {
     done
 }
 
+# ---------- 10 8F 室內情境（2026-12-13，docs/sim_8f_plan.md）：1 台無人機＋3 隻狗 ----------
+#   bash docker/itest/test.sh sim8f            unit → shared → 8F 的兩個情境（不錄影、不做影片）
+#   SIM8F_STEPS="itest" SIM8F_ARGS="" bash docker/itest/test.sh sim8f    只跑情境、要錄影與影片
+sim8f() {
+    local steps="${SIM8F_STEPS:-unit shared itest}"
+    say "=== 10 8F 室內情境：${steps}"
+    for st in ${steps}; do
+        case "${st}" in
+        unit|shared) "${st}" ;;
+        itest)
+            for sc in ${SIM8F_SCENARIOS:-8f_elev_intrusion 8f_fire}; do
+                python3 "${REPO}/docker/itest/itest.py" demo --world 8f --scenario "${sc}" --seed 7 --dog nav2 --kill-existing \
+                    ${SIM8F_ARGS---headless --no-record --no-video} > "${OUT}/itest_${sc}.log" 2>&1
+                no_result "${OUT}/itest_${sc}.log"
+                rep=$(grep -o '報告：[^ ]*report.md' "${OUT}/itest_${sc}.log" | tail -1 | sed 's/報告：//')
+                say "--- ${sc}：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/itest_${sc}.log" | tail -1 | sed 's/；報告.*//') ${rep}"
+                grep -E '^\s+[✓✗·] (E1|E2|A1|T1|Z1|Z2|Z3|D5|D7|L1) ' "${OUT}/itest_${sc}.log" | cut -c1-500 | tee -a "${SUMMARY}"
+            done ;;
+        *) say "不認得的步驟 ${st}" ;;
+        esac
+    done
+}
+
 case "${STAGE}" in
     unit) unit ;;
     shared) shared ;;
@@ -277,7 +300,8 @@ case "${STAGE}" in
     full) full ;;
     network) network ;;
     batch1213) batch1213 ;;
+    sim8f) sim8f ;;
     all) unit && shared && itest ;;
-    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network|batch1213]"; exit 1 ;;
+    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network|batch1213|sim8f]"; exit 1 ;;
 esac
 say "=== SUMMARY 寫在 ${SUMMARY}"

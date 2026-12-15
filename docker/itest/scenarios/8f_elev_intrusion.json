@@ -1,0 +1,46 @@
+{
+  "_說明": "8F 電梯廳入侵（2026-12-13；12/14 照伯宇 cam_coverage 圖的路線與區域）。python3 docker/itest/itest.py demo --world 8f --scenario 8f_elev_intrusion --seed 7 --dog nav2。入侵者 P1 照伯宇 11-09 的 demo：從電梯 (−18, 6.9) 走出來 → 電梯門口 (−15.3, 6.9) → 往南 (−14.4, 1.9) → (−15.4, 1.1) → 走進西走廊到底 (−19.9, 0.8) 站著。停留照伯宇（12/14）：電梯門口站 50 s（等狗來查）、往南後站 30 s、西走廊底站 120 s（點的第三個值）。先進電梯廳（管制區 Z_ELEV_LOBBY，off_hours；cam4 看到）→ perimeter_intrusion；之後走進西走廊（Z_WEST_CORR，只有 cam5 看得到）——同一個人，事件關聯要併成同一件（E3）。無人機從大廳的起降點穿過西門（1.5 m）飛進走廊追蹤（格子地圖繞行、離牆 0.5 m）；front／rear 狗到電梯廳南、北兩側包夾。fleet_caps：8F 是室內，無人機要 indoor_flight",
+  "fleet_caps": {
+    "1": [
+      "indoor_flight"
+    ]
+  },
+  "intruders": [
+    {
+      "name": "P1",
+      "path": [
+        [
+          -18.0,
+          6.9
+        ],
+        [
+          -15.3,
+          6.9,
+          50
+        ],
+        [
+          -14.4,
+          1.9,
+          30
+        ],
+        [
+          -15.4,
+          1.1
+        ],
+        [
+          -19.9,
+          0.8
+        ]
+      ],
+      "speed": 0.5,
+      "stay": 120,
+      "at": 30
+    }
+  ],
+  "timeout": 600,
+  "zoom": {
+    "x": -12.0,
+    "y": 8.0,
+    "width": 30
+  }
+}

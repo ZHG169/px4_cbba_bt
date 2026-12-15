@@ -1,0 +1,20 @@
+# 8F 室內場（2026-12-13，docs/sim_8f_plan.md）：伯宇 09-15 現場掃的 Nav2 地圖當世界。
+# 由 docker/gz/gen_pgm_world.py 產生 worlds/8f.sdf、models/8f_walls、site-config/8f/map.{pgm,yaml}；改完重跑：
+#   docker exec cbba_sim python3 /home/ncrl/CBBA_BT/docker/gz/gen_pgm_world.py /home/ncrl/CBBA_BT/docker/gz/8f_layout.yaml
+# 牆的參數、門的挖開照伯宇的 v60_sim/config/8f_layout.yaml（12/09 版）；伯宇的固定監視器、入侵者在我們這邊是 itest 的模擬
+# （fixed_camera.py、itest 的入侵者），不放進世界
+world: 8f
+# 相對 repo 根目錄
+source_map: "docs/reference/bt_ws_src_2026-12-09_d3db09a_wip /bt_ws/src/v60_sim/config/8f_map/live_map_8f_new.yaml"
+site_dir: site-config/8f
+walls:
+  height: 3.2            # 伯宇：比監視器（z 3.0）高，相機不能看過牆
+  min_neighbours: 2      # 3×3 內至少幾個佔用格才留（去掃描雜點）
+  min_component_px: 30   # 小於這個面積（格）的連通塊丟掉
+  dilate_px: 1           # 牆加厚幾格（5 cm 一格）
+  # [x0, y0, x1, y1]（m）：從掃描圖挖掉的門洞（伯宇：西門、西南辦公區口、走道進西門口的門框殘塊）
+  clear_rects: [[0.5, 16.8, 1.4, 17.8], [-2.1, 0.4, -0.9, 1.25], [-1.7, 16.3, -0.4, 16.95]]
+# 無人機的起降點（使用者 12/13：先放大廳中間偏西）：淺色圓盤標記
+uav_pad: {name: PAD_1, x: 3.0, y: 15.0}
+# 整層的俯瞰錄影（itest 的 gazebo.mp4）：正上方往下看，北朝上
+overview: {height: 120.0}   # 2026-12-15：60 → 120 m（視角跟著縮，範圍不變）：透視讓 3.2 m 的牆頂在畫面邊緣往外偏 1 m 多，路徑看起來貼到牆上；拉高後偏移減半

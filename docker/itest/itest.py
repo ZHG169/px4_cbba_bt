@@ -236,6 +236,12 @@ class Env:
             self.cfg["vehicles"]["spawn_offsets"] = w["spawn_offsets"]
         self.cbf = dict(w.get("cbf") or {})   # 場景的避碰參數（2026-12-09，yard：停機位只隔 1.5 m）
         self.bat_drain = w.get("bat_drain")
+        # 8F 室內（2026-12-13）：這個場景只用這幾台無人機（其他容器閒置、不起 PX4）、預設巡航速度、無人機外觀縮小
+        if "uav_ids" in w:
+            self.ids = list(w["uav_ids"])
+            self.uav_ids = list(w["uav_ids"])
+        self.world_speed = w.get("speed")
+        self.uav_visual_scale = w.get("uav_visual_scale")
         for u in (self.cfg.get("dog") or {}).get("units", []):
             if u["ns"] in w.get("dog_start", {}):
                 u["start_xy"] = w["dog_start"][u["ns"]]
@@ -257,6 +263,13 @@ class Env:
         if self.bat_drain:
             out["SIM_BAT_DRAIN"] = f"{self.bat_drain:g}"    # px4_sitl.sh 設模擬電池、cbba_uav.sh 算能量模型，兩邊要一樣
         return out
+
+    def site(self, cmd):
+        """指令裡的 site-config/yard 換成這個場景的（2026-12-13，8F）：config 的閘道、event_manager 指令寫的是 yard"""
+        world = self.cfg["demo"].get("world", "yard")
+        if world != "yard" and os.path.isdir(os.path.join(self.host_repo, "site-config", world)):
+            return cmd.replace("site-config/yard", f"site-config/{world}")
+        return cmd
 
     def ns(self, vid):
         if self.is_dog(vid):
@@ -622,7 +635,7 @@ class GcsPipeline:
 
     def start(self):
         state, ev_state = f"{self.run.cout}/gw_state", f"{self.run.cout}/ev_state"
-        self.env.exec(self.gcs, f"mkdir -p {state}; exec " + self.env.reg(self.g["gateway_start"].format(state_dir=state)) +
+        self.env.exec(self.gcs, f"mkdir -p {state}; exec " + self.env.site(self.env.reg(self.g["gateway_start"].format(state_dir=state))) +
                       self.env.cbba_extra(), detach=True,
                       log=f"{self.run.cout}/node_gcs.log")
         for topic, typ, path in (("/gcs/detections", "swarm_interfaces/msg/Detection", self.detection_file),
@@ -631,7 +644,7 @@ class GcsPipeline:
                                  ("/gcs/capability_faults", "std_msgs/msg/String",           # 2026-12-12：E_HW 的故障能力
                                   os.path.join(self.run.out, "gcs_capability_faults.txt"))):
             self.env.exec(self.gcs, f"exec ros2 topic echo {topic} {typ}", detach=True, log=self.env.to_container(path))
-        self.env.exec(self.gcs, f"mkdir -p {ev_state}; exec " + self.env.reg(self.p["events_start"].format(state_dir=ev_state)),
+        self.env.exec(self.gcs, f"mkdir -p {ev_state}; exec " + self.env.site(self.env.reg(self.p["events_start"].format(state_dir=ev_state))),
                       detach=True, log=f"{self.run.cout}/node_events.log")
         ok = self.run.until(lambda: self.env.exec(self.gcs, "ros2 service list 2>/dev/null | grep -q '^/gcs/inject_task$'")
                             .returncode == 0, 30, step=1.0)
@@ -3218,6 +3231,8 @@ class UavSuite(Suite):
                 senv["CBBA_WORLD"] = world
                 if getattr(env, "gz_state_log", False):   # --gz-state-log（2026-12-13）：重播錄影的試驗
                     senv["GZ_RECORD_DIR"] = f"{run.cout}/gz_log"
+                if getattr(env, "uav_visual_scale", None):   # 8F（2026-12-13）：無人機外觀縮小（開 Gazebo 的那一台設）
+                    senv["UAV_VISUAL_SCALE"] = f"{env.uav_visual_scale:g}"
             env.exec(env.sim(), u["px4_start"].format(id=vid), detach=True, env=senv,
                      log=f"{run.cout}/px4_{vid}.log")
             if i == 0 and together and world:
@@ -3464,7 +3479,7 @@ class DemoSuite(UavSuite):
                 if kind == "restore":
                     x = y = 0.0                   # 能力恢復（2026-12-12）：沒有位置
                 elif kind == "intruder":
-                    x, y = it["path"][0]          # 入侵者：沿 path 走（2026-11-28）
+                    x, y = it["path"][0][:2]      # 入侵者：沿 path 走（2026-11-28）；點可以是 [x, y, 站幾秒]（2026-12-14）
                 elif kind == "alarm" and "asset" in it and "x" not in it:
                     x, y = self.device_xy(it["asset"])   # 感測告警（2026-12-10）：設備清單的位置
                 elif it.get("random") or it.get("pair") or it.get("behind") or it.get("near_holder"):
@@ -3681,7 +3696,10 @@ class DemoSuite(UavSuite):
         n = len(plan.setdefault("intruders", []))
         # bystander（2026-12-02，M3 第 4 項）：路人，走在禁區外、不該成立事件；監視器、無人機機上相機照樣看得到，
         # 用來測無人機接手時有沒有跟錯人（E1 不要求它變成事件，T1 檢查無人機沒有跟它）
-        plan["intruders"].append(dict(name=it["name"], path=[list(p) for p in it["path"]], speed=it["speed"],
+        # 路線的點可以是 [x, y, 站幾秒]（2026-12-14，照伯宇 8F 的入侵者：出電梯在門口站 50 s 等狗來查）：path 只留 (x, y)
+        # （其他檢查照舊），每個點的停留另外放 waits
+        plan["intruders"].append(dict(name=it["name"], path=[list(p[:2]) for p in it["path"]], speed=it["speed"],
+                                      waits=[float(p[2]) if len(p) > 2 else 0.0 for p in it["path"]],
                                       stay=it["stay"], t=now, track=7001 + n, bystander=bool(it.get("bystander"))))
         # Gazebo 的替身（2026-11-30 使用者：Gazebo 看不到入侵者）：紅色直立方塊，同一條路線、同一個時間（intruder_actor.py）
         self.env.exec(self.env.sim(), f"exec python3 {self.env.repo}/docker/itest/intruder_actor.py --world "
@@ -3783,18 +3801,24 @@ class DemoSuite(UavSuite):
         os.makedirs(out, exist_ok=True)
         repo = self.env.host_repo
         nm = self.cfg.get("worlds", {}).get(world, {}).get("nav2_map") or {}   # 照伯宇的地圖（解析度、範圍、起降板）
-        gen = [sys.executable, os.path.join(repo, "docker/scripts/gen_nav2_map.py"),
+        # 室內場（2026-12-13，8F）：地圖本身就是來源（site-config/<場景>/map.yaml，docker/gz/gen_pgm_world.py 產生，和 Gazebo 的牆一樣）
+        site_map = os.path.join(repo, f"site-config/{world}/map.yaml")
+        if os.path.exists(site_map):
+            shutil.copy(site_map, os.path.join(out, "map.yaml"))
+            shutil.copy(os.path.join(repo, f"site-config/{world}/map.pgm"), os.path.join(out, "map.pgm"))
+            print(f"  Nav2 地圖：site-config/{world}/map.yaml")
+        gen = None if os.path.exists(site_map) else [sys.executable, os.path.join(repo, "docker/scripts/gen_nav2_map.py"),
                "--world", os.path.join(repo, f"docker/gz/worlds/{world}_env.sdf.inc"),
                "--zones", os.path.join(repo, f"site-config/{world}/zones.geojson"), "--out", os.path.join(out, "map")] + \
             (["--resolution", str(nm["resolution"])] if "resolution" in nm else []) + \
             (["--extent", str(nm["extent"][0]), str(nm["extent"][1])] if "extent" in nm else []) + \
             [arg for o in nm.get("obstacles", []) for arg in ("--obstacle", o)]
-        for cmd in (gen,
+        for cmd in ([gen] if gen else []) + [
                     # 禁區是 costmap 膨脹層前的一層（2026-11-30）：和地圖同一個格網（--like）；外擴只留 0.1 m（邊線的
                     # 離散誤差），機身的距離交給膨脹層；規劃器的站位離邊線 zone_clearance_m（0.8 m）
                     [sys.executable, os.path.join(repo, "ros2_ws/src/swarm_events/scripts/zones_to_keepout.py"),
                      os.path.join(repo, f"site-config/{world}/zones.geojson"), "--out", os.path.join(out, "keepout"),
-                     "--like", os.path.join(out, "map.yaml"), "--margin", "0.1"]):
+                     "--like", os.path.join(out, "map.yaml"), "--margin", "0.1"]]:
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 raise SystemExit(f"Nav2 地圖產生失敗：{' '.join(cmd)}\n{r.stderr or r.stdout}")
@@ -3821,7 +3845,12 @@ class DemoSuite(UavSuite):
 
     def nav2_params(self, ns, speed):
         """一隻狗的 Nav2 參數（docker/dog/nav2_dog_params.yaml 換掉 {ns}、{map}、{keepout}、{speed}）→ 容器裡的路徑"""
-        tpl = open(os.path.join(self.env.host_repo, "docker/dog/nav2_dog_params.yaml"), encoding="utf-8").read()
+        # 場景自己的參數（2026-12-14，8F 室內：docker/dog/nav2_dog_params_8f.yaml）；沒有就用共用的
+        world = self.cfg["demo"]["world"]
+        name = f"docker/dog/nav2_dog_params_{world}.yaml"
+        if not os.path.exists(os.path.join(self.env.host_repo, name)):
+            name = "docker/dog/nav2_dog_params.yaml"
+        tpl = open(os.path.join(self.env.host_repo, name), encoding="utf-8").read()
         cdir = self.env.to_container(self.nav2_dir)
         text = tpl.replace("{ns}", ns).replace("{map}", f"{cdir}/map.yaml").replace("{keepout}", f"{cdir}/keepout.yaml") \
             .replace("{speed}", f"{float(speed):g}")
@@ -3841,7 +3870,11 @@ class DemoSuite(UavSuite):
         with open(self.world_file, "w", encoding="utf-8") as f:
             json.dump({}, f)
         hz = self.cfg["pipeline"].get("camera_hz", 2.0)
-        self.env.exec(self.gcs.gcs, f"exec python3 {self.env.repo}/docker/itest/fixed_camera.py --hz {hz} "
+        # 室內場（2026-12-13，8F）：牆會擋監視器的視線（site-config/<場景>/map.yaml）
+        world = self.cfg["demo"]["world"]
+        wall_map = f" --map {self.env.repo}/site-config/{world}/map.yaml" if os.path.exists(
+            os.path.join(self.env.host_repo, "site-config", world, "map.yaml")) else ""
+        self.env.exec(self.gcs.gcs, f"exec python3 {self.env.repo}/docker/itest/fixed_camera.py --hz {hz}{wall_map} "
                       f"--world {self.env.to_container(self.world_file)} --cameras " + shlex.quote(json.dumps(cams)),
                       detach=True, log=f"{self.run.cout}/fixed_camera.log")
         if cams:
@@ -3857,20 +3890,24 @@ class DemoSuite(UavSuite):
 
     @staticmethod
     def intruder_at(q, now):
-        """入侵者在 now 的位置（沿 path 以 speed 走，走完停 stay 秒後離開）；還沒出現、已經離開 → None"""
+        """入侵者在 now 的位置（沿 path 以 speed 走，中途的點照 waits 站幾秒〔2026-12-14〕，走完停 stay 秒後離開）；
+        還沒出現、已經離開 → None。和 intruder_actor.py 的 position 同一個算法"""
         t = now - q["t"]
         if t < 0:
             return None
         path, speed = q["path"], max(q.get("speed", 0.6), 0.05)
-        walked = t * speed
-        for a, b in zip(path, path[1:]):
-            seg = math.hypot(b[0] - a[0], b[1] - a[1])
-            if walked <= seg:
-                k = walked / seg if seg > 1e-6 else 1.0
+        waits = q.get("waits") or [0.0] * len(path)
+        for i, (a, b) in enumerate(zip(path, path[1:])):
+            seg = math.hypot(b[0] - a[0], b[1] - a[1]) / speed
+            if t <= seg:
+                k = t / seg if seg > 1e-6 else 1.0
                 return a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k
-            walked -= seg
-        total = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
-        return tuple(path[-1]) if t - total / speed <= q.get("stay", 10.0) else None
+            t -= seg
+            w = waits[i + 1] if i + 2 < len(path) else 0.0   # 終點的停留看 stay
+            if t <= w:
+                return tuple(b[:2])
+            t -= w
+        return tuple(path[-1][:2]) if t <= q.get("stay", 10.0) else None
 
     def discoverer(self, ev, plan):
         """事件最早的偵測是誰：無人機 → 機號；狗 → "dogN"；固定監視器 → 監視器 id"""
@@ -4316,6 +4353,30 @@ class DemoSuite(UavSuite):
             except (OSError, yaml.YAMLError):
                 pass
         return self._optional
+
+    def awaited_roles(self):
+        """範本裡有別的角色在等它的角色：{範本: {角色}}（steps 的 wait_for 指到它，或 coupling.precedence 排在前面）。
+        A1 用（2026-12-15）：範本規定了「等無人機定位」才檢查交接；沒規定順序（8F 照伯宇的規則）就只記錄"""
+        if not hasattr(self, "_awaited"):
+            path = os.path.join(self.env.host_repo, "site-config", self.cfg["demo"]["world"], "event_rules.yaml")
+            self._awaited = {}
+            try:
+                doc = yaml.safe_load(open(path, encoding="utf-8")) or {}
+                for name, r in (doc.get("rules") or doc).items():
+                    if not isinstance(r, dict):
+                        continue
+                    got = set()
+                    for x in r.get("roles") or []:
+                        for st in x.get("steps") or []:
+                            for w in st.get("wait_for") or []:
+                                if isinstance(w, dict) and w.get("role"):
+                                    got.add(w["role"])
+                    prec = (r.get("coupling") or {}).get("precedence") or []
+                    got.update(prec[:-1] if prec and isinstance(prec[0], str) else [])
+                    self._awaited[name] = got
+            except (OSError, yaml.YAMLError):
+                pass
+        return self._awaited
 
     def check_first_seen(self, plan):
         """E3（2026-12-03）：每個入侵者只成立一個事件（不同機器人、監視器斷斷續續看到同一個走動的人，要併成同一個事件，不能重複派遣；
@@ -4896,14 +4957,19 @@ class DemoSuite(UavSuite):
     def check_air_role_end(self, plan, t0):
         """A1（2026-12-13，使用者選「甲」）：入侵範本的空中角色交接就是終點（不再接 return_to_dock）。無人機接了、而且不是
         故意讓它出事的那台（uav_fail）時，角色要由它回報成功（DONE），不能被閘道 O3 略過（node_gcs.log「略過（O3」）。
-        沒有無人機接（缺席、O1／O2 略過）不檢查——那是 F1 的範圍"""
+        沒有無人機接（缺席、O1／O2 略過）不檢查——那是 F1 的範圍。
+        2026-12-15（使用者）：空中角色是 optional，範本沒有要它一定到場；狗先做完時 BT 照 O3 甲結束它、回報成功，這不是交接。
+        說明照實寫結束方式（追蹤交接／必要角色完成）與有沒有到過任務點（水平 3 m 內）。
+        只有範本規定了順序（有角色等空中角色，awaited_roles；yard 的入侵範本）才判 PASS／FAIL；沒規定的（8F 照伯宇：狗不等無人機）
+        誰先看到、先到都是對的，只記錄（INFO）——不要在測試裡加範本沒有的硬性規定（使用者 12/15）"""
         fail = (plan.get("uav_fail") or {}).get("uav")
         optional = self.optional_roles()
         try:
             gcs_log = open(os.path.join(self.run.out, "node_gcs.log"), encoding="utf-8", errors="replace").read()
         except OSError:
             gcs_log = ""
-        rows, ok, n = [], True, 0
+        awaited = self.awaited_roles()
+        rows, ok, n, n_ordered = [], True, 0, 0
         for eid, e in sorted(self.gcs.events_now().items()):
             if e.get("event_type") != "perimeter_intrusion" or "-fb" in eid:
                 continue
@@ -4918,7 +4984,10 @@ class DemoSuite(UavSuite):
                 skipped = re.search(re.escape(hex_id) + r" 略過（O3", gcs_log) is not None
                 done = self.role_done(t)
                 good = done and not skipped
-                ok = ok and good
+                ordered = r in awaited.get(e.get("rule"), set())
+                if ordered:
+                    n_ordered += 1
+                    ok = ok and good
                 # 交接當下在等它的角色的狀況（2026-12-13 起「全部鎖定才交接」：uav_task_manager_node 的「追蹤交接：…」）
                 hand = ""
                 for v in (int(h[3:]) for h in who):
@@ -4929,11 +4998,108 @@ class DemoSuite(UavSuite):
                                 hand = f"；交接時 {m.group(1)}"
                     except OSError:
                         pass
-                rows.append(f"{eid} {r} → {' → '.join(who)}：" + ("DONE（交接後回報成功）" if good else
-                            "被 O3 略過" if skipped else "沒有回報成功") + hand)
+                near = self.air_role_reach(t, who)
+                if good:
+                    how = "DONE：追蹤交接後結束" if hand else "DONE：必要角色完成，任務完成（空中角色未交接）"
+                else:
+                    how = "被 O3 略過" if skipped else "沒有回報成功"
+                order = "" if ordered else "（範本沒規定順序，狗不等無人機：只記錄）"
+                rows.append(f"{eid} {r} → {' → '.join(who)}：{how}{near}{hand}{order}")
         if n == 0:
             return
-        self.res.add("A1", "空中角色交接後以 DONE 結束（不是被 O3 略過）", "PASS" if ok else "FAIL", "；".join(rows))
+        self.res.add("A1", "空中角色以 DONE 結束（不是被 O3 略過）",
+                     ("PASS" if ok else "FAIL") if n_ordered else "INFO", "；".join(rows))
+
+    def check_crash(self, plan, t0, hold_s=2.0):
+        """U2（2026-12-15）：墜機。adapter 認為自己在空中（stack log 最後的「平台狀態」是 AIRBORNE）時，高度掉到巡檢高度一半以下
+        持續 hold_s 秒 → FAIL。正常降落、低電量返航時平台狀態會先變 LANDED／EMERGENCY，不算。
+        起因：8F 離牆 0.3 m 時無人機撞到大廳柱子翻機（20261215_140055、141743），adapter 一直是 AIRBORNE、報告全部 PASS。
+        另外列出 PX4 的「Attitude failure」行數（只記錄：PX4 的 log 沒有時間）"""
+        alt = float(self.cfg["uav"]["altitude"])
+        try:
+            evs = [json.loads(l) for l in open(os.path.join(self.run.out, "events.jsonl"), encoding="utf-8") if l.strip()]
+        except (OSError, ValueError):
+            return
+        absent = {int(a) for a in plan.get("uav_absent") or []}
+        stamp = re.compile(r"\[(\d{9,}\.\d+)\]")
+        rows, ok, n = [], True, 0
+        for v in sorted({e["uav"] for e in evs if e.get("kind") == "pos" and isinstance(e.get("uav"), int) and e["uav"] < 50}):
+            if v in absent:
+                continue
+            states = []          # (牆上時間, 平台狀態)
+            try:
+                for line in open(os.path.join(self.run.out, f"stack_uav{v}.log"), encoding="utf-8", errors="replace"):
+                    m = re.search(r"平台狀態 ([A-Z]+)", line)
+                    ts = stamp.search(line)
+                    if m and ts:
+                        states.append((float(ts.group(1)), m.group(1)))
+            except OSError:
+                pass
+            if not states:
+                continue
+            n += 1
+            st_t = [x[0] for x in states]
+
+            def state_at(t):
+                i = bisect.bisect_right(st_t, t)
+                return states[i - 1][1] if i else ""
+            pos = [e for e in evs if e.get("kind") == "pos" and e.get("uav") == v]
+            up = next((e["t"] for e in pos if e.get("z", 0.0) >= 0.8 * alt), None)
+            crash, low_since = None, None
+            for e in pos:
+                if up is None or e["t"] < up:
+                    continue
+                low = e.get("z", 0.0) < 0.5 * alt and state_at(e["t"]) == "AIRBORNE"
+                if low:
+                    low_since = e["t"] if low_since is None else low_since
+                    if e["t"] - low_since >= hold_s:
+                        crash = (low_since, e["x"], e["y"], min(q.get("z", 0.0) for q in pos if q["t"] >= low_since))
+                        break
+                else:
+                    low_since = None
+            att = 0
+            try:
+                att = sum(1 for l in open(os.path.join(self.run.out, f"px4_{v}.log"), encoding="utf-8", errors="replace")
+                          if "Attitude failure" in l)
+            except OSError:
+                pass
+            att_txt = f"；PX4 Attitude failure {att} 行" if att else ""
+            if crash:
+                ok = False
+                rows.append(f"uav{v} 墜機：開始後 {crash[0] - t0:.0f} s 在 ({crash[1]:.1f}, {crash[2]:.1f}) 高度掉到 "
+                            f"{0.5 * alt:.1f} m 以下（最低 {crash[3]:.1f} m），adapter 還是 AIRBORNE{att_txt}")
+            else:
+                lowest = min((e.get("z", 0.0) for e in pos if up and e["t"] >= up and state_at(e["t"]) == "AIRBORNE"),
+                             default=None)
+                rows.append(f"uav{v} 沒有墜機" + (f"（在空中時最低 {lowest:.2f} m）" if lowest is not None else "") + att_txt)
+        if n:
+            self.res.add("U2", "沒有墜機：在空中時高度沒掉到巡檢高度一半以下", "PASS" if ok else "FAIL", "；".join(rows))
+
+    def air_role_reach(self, task_id, who, radius=3.0):
+        """空中角色的無人機有沒有到過任務點（2026-12-15）：接任務（assigned）到下一次派遣之間，水平離任務點 radius m 內。
+        回傳「；到過任務點（xx s）」或「；沒到任務點（最近 xx m）」；讀不到紀錄回傳空字串"""
+        try:
+            evs = [json.loads(l) for l in open(os.path.join(self.run.out, "events.jsonl"), encoding="utf-8") if l.strip()]
+        except (OSError, ValueError):
+            return ""
+        uids = {int(h[3:]) for h in who if h[3:].isdigit()}
+        best, hit = None, None
+        for v in uids:
+            asg = [e for e in evs if e.get("kind") == "assigned" and e.get("uav") == v]
+            for i, a in enumerate(asg):
+                if int(a["msg"].get("task_id") or 0) != task_id:
+                    continue
+                end = next((b["t"] for b in asg[i + 1:] if int(b["msg"].get("task_id") or 0) != task_id), float("inf"))
+                tx, ty = a["msg"]["position"]["x"], a["msg"]["position"]["y"]
+                for e in evs:
+                    if e.get("kind") == "pos" and e.get("uav") == v and a["t"] <= e["t"] <= end:
+                        d = math.hypot(e["x"] - tx, e["y"] - ty)
+                        best = d if best is None else min(best, d)
+                        if hit is None and d <= radius:
+                            hit = e["t"] - a["t"]
+        if best is None:
+            return ""
+        return f"；到過任務點（接任務後 {hit:.0f} s）" if hit is not None else f"；沒到任務點（最近 {best:.1f} m）"
 
     def check_stations(self, plan):
         """S1（2026-12-07，任務點太近 → agent 反覆避讓、晃動）：event_manager 的站位間距——別的事件還開著的角色，同平台的站位
@@ -6675,6 +6841,7 @@ class DemoSuite(UavSuite):
         self.check_first_seen(plan)        # E3（2026-12-03；12/04 改成「每個入侵者一個事件」）
         self.check_degrade(plan)           # F1（2026-12-04，M3 第 5 項）
         self.check_air_role_end(plan, t0)  # A1（2026-12-13，O3 甲）
+        self.check_crash(plan, t0)         # U2（2026-12-15）
         self.check_stations(plan)          # S1（2026-12-07）
         self.check_team(plan, t0)          # M1（2026-12-13）
         self.check_events(plan, t0)
@@ -6726,6 +6893,14 @@ class DemoSuite(UavSuite):
         # 2026-12-08：錄影器收到開始指令後約 3 s 才開始錄，label_gazebo.py 改成對齊結束（t1、t1_stop）
         plan["record"] = dict(t0=rec.get("t0"), t1=rec_end, t1_stop=rec_stop) if recording else None
         plan["zoom"] = sc.get("zoom")       # 放大視角的區域（跑完從 gazebo.mp4 裁切，label_gazebo.py --crop）
+        # 錄影當下的俯瞰鏡頭（2026-12-15：8F 的鏡頭 60 → 120 m）：label_gazebo.py 優先用它，世界檔之後改了鏡頭，舊錄影照樣對得準
+        if recording:
+            try:
+                import label_gazebo
+                cam = label_gazebo.camera(plan.get("world", ""))
+                plan["overview_camera"] = list(cam) if cam else None
+            except Exception:       # noqa: BLE001 —— 只是加工用的資料，讀不到就照舊在加工時讀世界檔
+                pass
         # 人工指派實際做完的時刻（2026-11-07）：2D 動畫的 Live Agent Status、旗子變灰用，不再用距離猜
         # （無人機：BT log「平板任務 N 完成」；狗：mode 從 MANUAL 回到 AUTO）
         for m in plan.get("manual") or []:
@@ -6801,7 +6976,7 @@ class DemoSuite(UavSuite):
                  ("；下視相機沒有合成（看 compose_cameras.log、record_cameras.log）" if gz_ok and self.record else "")))
 
     # 影片：group 的版面（2026-11-27 使用者：demo 的影片改成 group 的格式）
-    DEMO_NAMES = {"U0": "Gateway + event manager", "U1": "Takeoff", "D1": "CBBA tasks done",
+    DEMO_NAMES = {"U0": "Gateway + event manager", "U1": "Takeoff", "U2": "No crash", "D1": "CBBA tasks done",
                   "E1": "Events detected", "E2": "Events handled", "Z1": "Dogs stay out of no-dog zones", "Z2": "Dogs keep apart", "Z3": "Dogs stay off equipment", "C1": "Each task to the dog with the capability", "L1": "Host load",
                   "R1": "Return to dock + auto takeoff",
                   "D5": "Routine patrol + resume", "D7": "Min separation (CBF)", "M1": "Manual dispatch",
@@ -7066,7 +7241,8 @@ def main():
     ap.add_argument("--soak", type=float, default=0.0,
                     help="demo：從開始算滿這麼多秒才檢查（完整系統的 UDP 丟包量測，2026-12-11）")
     ap.add_argument("--seed", type=int, default=None)
-    ap.add_argument("--speed", type=float, default=3.0)
+    ap.add_argument("--speed", type=float, default=None,
+                    help="demo 的無人機巡航速度（m/s）；沒給時用場景的 worlds.<場景>.speed，再沒有是 3.0")
     ap.add_argument("--no-record", action="store_true")
     ap.add_argument("--no-video", action="store_true",
                     help="demo：跑完不做影片（2D 動畫、加標籤、放大、相機合成；2026-12-10）。gazebo.mp4 照錄，只要測試結果時用")
@@ -7201,7 +7377,8 @@ def main():
             with open(path, encoding="utf-8") as f:
                 scenario = json.load(f)
             scenario["_file"] = os.path.basename(path)
-        suite = DemoSuite(env, run, only, args.hold, seed, args.speed, not args.no_record, args.fire_mode, scenario,
+        suite = DemoSuite(env, run, only, args.hold, seed,
+                          args.speed if args.speed is not None else (getattr(env, "world_speed", None) or 3.0), not args.no_record, args.fire_mode, scenario,
                           args.interactive, args.area, not args.no_patrol)
         suite.headless = args.headless
         suite.no_video = args.no_video

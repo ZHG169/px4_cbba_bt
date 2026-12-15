@@ -1,0 +1,2 @@
+# 設備清單（site-config/8f，2026-12-13）：8F 還沒有標設備（格式同 site-config/yard/devices.csv）
+id,class,x,y,z,floor,zone,safety_quadruped_m,safety_uav_m,obs_quadruped_x,obs_quadruped_y,obs_quadruped_yaw_deg,obs_uav_x,obs_uav_y,obs_uav_z,name

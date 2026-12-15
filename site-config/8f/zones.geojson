@@ -1,0 +1,134 @@
+{
+  "type": "FeatureCollection",
+  "_說明": "8F 室內場的區域（site-config/8f，2026-12-13，docs/sim_8f_plan.md）。座標是 map ENU（m），和伯宇 09-15 掃描的 Nav2 地圖同一個座標系（docker/gz/gen_pgm_world.py 產生的 map.pgm 和 Gazebo 的牆）。格式同 site-config/yard/zones.geojson。牆不在這裡：無人機用 map.pgm 的格子地圖繞行（uav_adapter 的 GridRouter，離牆 0.5 m），狗用 Nav2；1.0～1.2 m 的西、南走廊加寬後自然過不去，不另畫禁飛區。indoor：無人機要 indoor_flight（itest 的 8F 情境用 fleet_caps 加給 uav1）。floor_id 照 fleet.yaml 的 1（單一樓層的模擬，名稱寫 8F）。限制區照伯宇 8F 的 cam_coverage 圖（使用者 12/14）：Z_ELEV_LOBBY 電梯廳 off_hours（itest 的上班時段 0～0，模擬裡一直生效）、Z_WEST_CORR 西走廊 always。version 2：拿掉 12/13 自己加的 Z_HALL_E（大廳不是管制區，大廳有人不算入侵）",
+  "version": 2,
+  "policies": [],
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "id": "Z_8F",
+        "name": "8 樓全層",
+        "floor": "8F",
+        "floor_id": 1,
+        "restricted": false,
+        "high_voltage": false,
+        "no_entry": [],
+        "cruise_altitude_m": 2.0,
+        "ceiling_m": 3.2,
+        "indoor": true
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -26,
+              -9
+            ],
+            [
+              34,
+              -9
+            ],
+            [
+              34,
+              30
+            ],
+            [
+              -26,
+              30
+            ],
+            [
+              -26,
+              -9
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "id": "Z_ELEV_LOBBY",
+        "name": "電梯廳（下班後管制；伯宇 8F 的 elevator_lobby）",
+        "floor": "8F",
+        "floor_id": 1,
+        "restricted": true,
+        "restricted_hours": "off_hours",
+        "high_voltage": false,
+        "no_entry": [],
+        "ceiling_m": 3.2,
+        "indoor": true
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -17.0,
+              5.0
+            ],
+            [
+              -12.5,
+              5.0
+            ],
+            [
+              -12.5,
+              9.0
+            ],
+            [
+              -17.0,
+              9.0
+            ],
+            [
+              -17.0,
+              5.0
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "id": "Z_WEST_CORR",
+        "name": "西走廊（全天管制；伯宇 8F 的 west_corridor，狗進不去、只有 cam5 看得到）",
+        "floor": "8F",
+        "floor_id": 1,
+        "restricted": true,
+        "restricted_hours": "always",
+        "high_voltage": false,
+        "no_entry": [],
+        "ceiling_m": 3.2,
+        "indoor": true
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -21.5,
+              -0.8
+            ],
+            [
+              -16.5,
+              -0.8
+            ],
+            [
+              -16.5,
+              2.7
+            ],
+            [
+              -21.5,
+              2.7
+            ],
+            [
+              -21.5,
+              -0.8
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

@@ -293,6 +293,10 @@ bool clearOfZones(const swarm_cbba::Site & site, const std::string & platform, d
   if (!forbiddenZone(site, platform, x, y).empty()) {
     return false;
   }
+  // 室內的牆（2026-12-14，8F）：離牆也要 clearance（站位、錨點不能在牆上或貼著牆）
+  if (site.walls.wallNear(x, y, clearance)) {
+    return false;
+  }
   for (int k = 0; k < 8; ++k) {
     const double a = kPi * k / 4.0;
     if (!forbiddenZone(site, platform, x + clearance * std::cos(a), y + clearance * std::sin(a)).empty()) {
@@ -306,7 +310,7 @@ bool clearOfZones(const swarm_cbba::Site & site, const std::string & platform, d
 std::optional<std::array<double, 2>> safeAnchor(const swarm_cbba::Site & site, const std::string & platform,
   double x, double y, double clearance)
 {
-  if (forbiddenZone(site, platform, x, y).empty()) {
+  if (forbiddenZone(site, platform, x, y).empty() && !site.walls.wallNear(x, y, clearance)) {
     return std::array<double, 2>{{x, y}};
   }
   // 由內往外繞圈找最近的「離邊線 ≥ clearance」的點（不停在邊線上：射線法在邊上的結果不一定，閘道可能判在區內，
@@ -344,7 +348,9 @@ std::optional<std::array<double, 2>> standPoint(const swarm_cbba::Site & site, c
 {
   constexpr double kPi = 3.14159265358979323846;
   auto clear = [&](double x, double y) {   // 離邊線 ≥ clearance（＋呼叫者的條件：離別的站位夠遠）
-      return clearOfZones(site, platform, x, y, clearance) && (!extra || extra(x, y));
+      // 室內（2026-12-14）：站位要看得到目標——中間不能隔著牆（不然會挑到牆另一邊房間的空地，狗也走不到）
+      return clearOfZones(site, platform, x, y, clearance) && !site.walls.wallBetween(tx, ty, x, y) &&
+             (!extra || extra(x, y));
     };
   // 偏好的方向：背離最近的禁入區（區域頂點的平均當中心）；附近沒有禁入區 → 南邊（任意，固定才可重現）
   double pref = -kPi / 2.0;
@@ -522,7 +528,11 @@ Plan expand(const Incident & incident, const EventRules & rules, const swarm_cbb
     }
 
     // ---- 2 preflight：限平台的角色，觀察點在禁入區 → 最近的可達點 ----
-    const std::string fz = forbiddenZone(site, r.platform, x, y);
+    // 室內的牆（2026-12-14）：觀察點在牆上或貼著牆也要移開（理由記成「牆」）
+    std::string fz = forbiddenZone(site, r.platform, x, y);
+    if (fz.empty() && site.walls.wallNear(x, y, options.zone_clearance_m)) {
+      fz = "牆";
+    }
     if (!fz.empty()) {
       const auto anchor = safeAnchor(site, r.platform, x, y, options.zone_clearance_m);
       if (!anchor) {

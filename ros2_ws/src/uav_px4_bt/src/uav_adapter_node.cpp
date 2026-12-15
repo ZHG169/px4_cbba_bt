@@ -29,6 +29,8 @@
 //   zones_file（patrol 的 area、禁飛區〔no_entry 含 uav，2026-12-08：所有移動都繞開〕；預設環境變數 CBBA_SITE_DIR/zones.geojson）、
 //   nofly_clearance（1 m：繞行的角落、目標在禁飛區裡時停的點離邊線多遠）、battery_return_offboard（true：低電量自己飛回起降點
 //   上空再降落；false：PX4 RTL）、track_lost_s（5）、
+//   occupancy_map（室內的牆，2026-12-13：Nav2 格式的 map.yaml；預設 CBBA_SITE_DIR/map.yaml，沒有這個檔＝不用）、
+//   grid_clearance（0.5 m：牆往外加寬多少不能飛）、
 //   platform_state_period（1 s）、detection_period（0.5 s：看得到的火多久再送一次 Detection）
 #include <algorithm>
 #include <atomic>
@@ -36,9 +38,11 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -109,6 +113,9 @@ public:
       RCLCPP_INFO(get_logger(), "禁飛區 %zu 個（%s）：路上繞開、目標在裡面時停在邊線外 %.1f m", nofly_.size(), ids.c_str(),
         nofly_clearance);
     }
+    // 室內的牆（2026-12-13，8F）：和狗的 Nav2 同一張地圖，路上用格子地圖繞行（grid_router.hpp），禁飛區也畫進去
+    loadOccupancy(declare_parameter<std::string>("occupancy_map", site && *site ? std::string(site) + "/map.yaml" : ""),
+      declare_parameter<double>("grid_clearance", 0.5));
     flight_ = std::make_unique<UavFlight>(*ctx_, platform_->altitude(), min_battery, return_home_delay);
     flight_->setStayLanded(!takeoff_on_start);
     // 低電量返航（2026-12-09）：自己維持巡檢高度飛回起降點（避碰、禁飛區繞行）再降落；false = 交給 PX4 的 RTL（爬到 30 m、直線）
@@ -158,6 +165,60 @@ public:
   }
 
 private:
+  // Nav2 的 map.yaml＋pgm（P5、8 位元）→ GridRouter。檔案不存在＝這個場景沒有室內的牆（yard），不印警告
+  void loadOccupancy(const std::string & yaml_file, double clearance)
+  {
+    if (yaml_file.empty() || !std::ifstream(yaml_file).good()) {
+      return;
+    }
+    try {
+      const YAML::Node m = YAML::LoadFile(yaml_file);
+      std::string image = m["image"].as<std::string>();
+      if (image.empty() || image[0] != '/') {
+        image = yaml_file.substr(0, yaml_file.find_last_of('/') + 1) + image;
+      }
+      const double res = m["resolution"].as<double>();
+      const double ox = m["origin"][0].as<double>();
+      const double oy = m["origin"][1].as<double>();
+      const double occ_th = m["occupied_thresh"] ? m["occupied_thresh"].as<double>() : 0.65;
+      const bool negate = m["negate"] && m["negate"].as<int>() != 0;
+      std::ifstream f(image, std::ios::binary);
+      std::string magic;
+      int w = 0, h = 0, maxv = 0;
+      f >> magic;
+      const auto skip = [&f]() {   // 空白與 # 開頭的註解
+          for (;;) {
+            f >> std::ws;
+            if (f.peek() != '#') {
+              return;
+            }
+            std::string line;
+            std::getline(f, line);
+          }
+        };
+      skip(); f >> w; skip(); f >> h; skip(); f >> maxv;
+      f.get();
+      if (magic != "P5" || w <= 0 || h <= 0 || maxv != 255) {
+        throw std::runtime_error("只支援 8 位元的 P5 pgm（" + magic + "）");
+      }
+      std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * h);
+      f.read(reinterpret_cast<char *>(px.data()), static_cast<std::streamsize>(px.size()));
+      std::vector<std::uint8_t> occ(px.size());
+      for (std::size_t i = 0; i < px.size(); ++i) {
+        const double p = negate ? px[i] / 255.0 : (255.0 - px[i]) / 255.0;   // 佔據機率
+        occ[i] = p > occ_th ? 1 : 0;
+      }
+      ctx_->grid.setMap(w, h, res, ox, oy, occ, clearance);
+      for (const auto & b : nofly_) {
+        ctx_->grid.blockBox(b.x0, b.y0, b.x1, b.y1);
+      }
+      RCLCPP_INFO(get_logger(), "室內的牆：%s（%d × %d 格、%.2f m）；路上用格子地圖繞行，離牆 %.2f m%s", yaml_file.c_str(), w, h, res,
+        clearance, nofly_.empty() ? "" : "（禁飛區也畫進去）");
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(get_logger(), "讀不了 occupancy_map %s：%s（不用室內繞行）", yaml_file.c_str(), e.what());
+    }
+  }
+
   // zones.geojson：區域 ID → 頂點（patrol 的 area）。讀不到只警告（用到 area 時才拒絕）
   void loadZones(const std::string & file)
   {

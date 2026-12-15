@@ -1,0 +1,7 @@
+# 觀察點（site-config/8f，2026-12-14 照伯宇的區域改）：格式同 site-config/yard/pois.csv。front／rear 給入侵範本的兩隻狗（地圖上量過走得到）
+# Z_ELEV_LOBBY：電梯廳南、北兩側的走廊上；Z_WEST_CORR：狗不進西走廊（伯宇：Nav2 過不去），在走廊東口外看
+id,zone,role,platform,x,y,z,yaw_deg,floor
+OBS_LOBBY_FRONT,Z_ELEV_LOBBY,front,quadruped,-14.2,3.5,0.0,90,8F
+OBS_LOBBY_REAR,Z_ELEV_LOBBY,rear,quadruped,-14.2,11.5,0.0,270,8F
+OBS_WCORR_FRONT,Z_WEST_CORR,front,quadruped,-13.6,1.8,0.0,180,8F
+OBS_WCORR_REAR,Z_WEST_CORR,rear,quadruped,-14.2,4.5,0.0,225,8F

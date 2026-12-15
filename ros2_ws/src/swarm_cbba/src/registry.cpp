@@ -1198,6 +1198,98 @@ bool Zone::contains(double x, double y) const
   return inside;
 }
 
+bool WallMap::wallNear(double x, double y, double radius) const
+{
+  if (empty()) {
+    return false;
+  }
+  const int cx = static_cast<int>(std::floor((x - origin_x) / resolution));
+  const int cy = height - 1 - static_cast<int>(std::floor((y - origin_y) / resolution));
+  const int n = static_cast<int>(std::ceil(radius / resolution));
+  for (int dr = -n; dr <= n; ++dr) {
+    for (int dc = -n; dc <= n; ++dc) {
+      if ((dr * dr + dc * dc) * resolution * resolution > radius * radius) {
+        continue;
+      }
+      const int r = cy + dr;
+      const int c = cx + dc;
+      if (r >= 0 && c >= 0 && r < height && c < width && occupied[static_cast<std::size_t>(r) * width + c]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool WallMap::wallBetween(double x0, double y0, double x1, double y1) const
+{
+  if (empty()) {
+    return false;
+  }
+  const double len = std::hypot(x1 - x0, y1 - y0);
+  const int steps = std::max(1, static_cast<int>(std::ceil(len / (resolution * 0.5))));
+  for (int i = 0; i <= steps; ++i) {
+    const double t = static_cast<double>(i) / steps;
+    if (wallNear(x0 + t * (x1 - x0), y0 + t * (y1 - y0), 0.0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+namespace
+{
+// map.yaml＋P5 pgm（8 位元）→ WallMap；檔案不存在 = 空的
+WallMap loadWalls(const std::string & dir)
+{
+  WallMap m;
+  const std::string file = dir + "/map.yaml";
+  if (!std::ifstream(file).good()) {
+    return m;
+  }
+  const YAML::Node meta = YAML::LoadFile(file);
+  std::string image = meta["image"].as<std::string>();
+  if (image.empty() || image[0] != '/') {
+    image = dir + "/" + image;
+  }
+  std::ifstream f(image, std::ios::binary);
+  if (!f) {
+    failSite("map.yaml", "讀不到 " + image);
+  }
+  const auto skip = [&f]() {
+      for (;;) {
+        f >> std::ws;
+        if (f.peek() != '#') {
+          return;
+        }
+        std::string line;
+        std::getline(f, line);
+      }
+    };
+  std::string magic;
+  int maxv = 0;
+  f >> magic;
+  skip(); f >> m.width; skip(); f >> m.height; skip(); f >> maxv;
+  f.get();
+  if (magic != "P5" || m.width <= 0 || m.height <= 0 || maxv != 255) {
+    failSite("map.yaml", "只支援 8 位元的 P5 pgm（" + image + "）");
+  }
+  std::vector<std::uint8_t> px(static_cast<std::size_t>(m.width) * m.height);
+  f.read(reinterpret_cast<char *>(px.data()), static_cast<std::streamsize>(px.size()));
+  m.resolution = meta["resolution"].as<double>();
+  m.origin_x = meta["origin"][0].as<double>();
+  m.origin_y = meta["origin"][1].as<double>();
+  const double occ_th = meta["occupied_thresh"] ? meta["occupied_thresh"].as<double>() : 0.65;
+  const bool negate = meta["negate"] && meta["negate"].as<int>() != 0;
+  m.occupied.resize(px.size());
+  for (std::size_t i = 0; i < px.size(); ++i) {
+    const double p = negate ? px[i] / 255.0 : (255.0 - px[i]) / 255.0;
+    m.occupied[i] = p > occ_th ? 1 : 0;
+  }
+  return m;
+}
+}  // namespace
+
 const Zone * Site::zone(const std::string & id) const
 {
   for (const Zone & z : zones) {
@@ -1390,6 +1482,7 @@ Site loadSite(const std::string & dir)
       site.docks.push_back(d);
     }
   }
+  site.walls = loadWalls(dir);   // 室內的牆（2026-12-14）：選用
   return site;
 }
 

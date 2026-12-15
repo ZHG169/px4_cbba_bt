@@ -619,3 +619,31 @@ TEST(Expander, StationBlockedWhenNoRoomToMove)
   ASSERT_TRUE(off.ok);
   EXPECT_TRUE(role(off, "front").blocked_by.empty());
 }
+
+TEST(Expander, StandPointAvoidsWalls)
+{
+  // 2026-12-14（8F 室內）：場域有牆（map.yaml）時，站開點不能在牆上、也不能隔著牆（8F 火警的站開點原本挑到牆後，狗到不了）。
+  // 火在 (20, −25)，正下方 1 m 有一道東西向的牆（x 10～30、厚 0.2 m）：站位要在牆的北邊、看得到火
+  swarm_cbba::Site site = fx().site;
+  auto & w = site.walls;
+  w.width = 1000;
+  w.height = 1000;
+  w.resolution = 0.1;
+  w.origin_x = -50.0;
+  w.origin_y = -50.0;
+  w.occupied.assign(static_cast<std::size_t>(w.width) * w.height, 0);
+  for (double x = 10.0; x <= 30.0; x += 0.05) {
+    for (double y = -26.2; y <= -26.0; y += 0.05) {
+      const int c = static_cast<int>(std::floor((x - w.origin_x) / w.resolution));
+      const int r = w.height - 1 - static_cast<int>(std::floor((y - w.origin_y) / w.resolution));
+      w.occupied[static_cast<std::size_t>(r) * w.width + c] = 1;
+    }
+  }
+  const Plan plan = swarm_events::expand(incident("fire", 20.0, -25.0), fx().rules, fx().registry, site);
+  ASSERT_TRUE(plan.ok) << plan.code << " " << plan.reason;
+  const auto & gnd = role(plan, "ground_fire_verify");
+  EXPECT_GT(gnd.station_y, -26.0) << "站位 (" << gnd.station_x << ", " << gnd.station_y << ") 在牆後";
+  EXPECT_FALSE(site.walls.wallBetween(20.0, -25.0, gnd.station_x, gnd.station_y));
+  EXPECT_FALSE(site.walls.wallNear(gnd.station_x, gnd.station_y, 0.8));
+  EXPECT_GE(std::hypot(gnd.station_x - 20.0, gnd.station_y + 25.0), 2.5 - 1e-6);
+}

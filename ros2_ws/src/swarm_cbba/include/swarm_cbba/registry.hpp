@@ -347,9 +347,28 @@ struct ZonePolicyEntry
   std::vector<Forbid> forbid;
 };
 
+// 室內的牆（2026-12-14，8F）：場域目錄的 map.yaml（Nav2 格式，docker/gz/gen_pgm_world.py 產生，和 Gazebo 的牆一樣）。
+// 範本展開器挑站位、移出禁區時也要避開牆（原本只看區域，8F 火警的站開點落在牆後，狗到不了）。沒有 map.yaml 的場域（yard）是空的
+struct WallMap
+{
+  int width{0};
+  int height{0};
+  double resolution{0.05};
+  double origin_x{0.0};
+  double origin_y{0.0};
+  std::vector<std::uint8_t> occupied;   // width × height，第 0 列是 y 最大的那一列（pgm 的順序）
+
+  bool empty() const {return width == 0;}
+  // (x, y) 半徑 radius 內有牆（地圖外不算牆）
+  bool wallNear(double x, double y, double radius) const;
+  // 兩點之間的直線穿過牆（每半格取一點；地圖外不算牆）
+  bool wallBetween(double x0, double y0, double x1, double y1) const;
+};
+
 struct Site
 {
   std::string dir;
+  WallMap walls;                       // 室內的牆（map.yaml；沒有 = 空的）
   std::uint16_t version{0};            // zones.geojson 的 version（內容改了就 + 1）；0 = 沒寫
   std::vector<ZonePolicyEntry> policies;
   std::vector<Zone> zones;
@@ -362,7 +381,7 @@ struct Site
   const Dock * dock(const std::string & id) const;
 };
 
-// 讀 dir 底下的四份（zones.geojson、devices.csv、pois.csv、docks.csv）；格式錯誤丟 std::runtime_error
+// 讀 dir 底下的四份（zones.geojson、devices.csv、pois.csv、docks.csv）＋選用的 map.yaml（室內的牆）；格式錯誤丟 std::runtime_error
 Site loadSite(const std::string & dir);
 
 // 場域設定和註冊表的一致性：id 不重複；設備 id 是「類別:實例」、類別要在 objects.yaml、和 class 欄一致；

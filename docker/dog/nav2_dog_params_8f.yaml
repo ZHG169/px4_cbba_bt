@@ -1,0 +1,280 @@
+# 8F 室內場的狗 Nav2 參數（2026-12-14，docs/sim_8f_plan.md）：從 nav2_dog_params.yaml 複製，只改室內窄的地方；itest 在 --world 8f 時自動用這份
+# （itest.py 的 nav2_params：docker/dog/nav2_dog_params_<場景>.yaml 存在就用它）。
+# 原因：第一次在 8F 跑（20261214_015308_demo），RPP「detected collision ahead」2303 次、Controller patience exceeded，連大廳的巡邏都到不了：
+#   局部 costmap 0.1 m 把 0.05 m 的掃描牆重取樣變厚、footprint_padding 0.15、膨脹 1.2 m，在柱子、雜點之間的路被判成會撞。
+# 改：局部 costmap 0.05 m（和地圖同）、footprint_padding 0（室內不加；狗之間的擦近在 yard 已經處理，8F 狗分區巡邏）、
+#     膨脹 1.2 → 0.6 m、cost_scaling 2 → 3（走道 2～3 m 寬，膨脹 1.2 m 時整條走道都是高代價）
+# 第二次（20261214_021624_demo）照樣「detected collision ahead」：dog1 每次去 (24, 5) 都卡在大廳柱子 (9.2, 5.2) 西邊 (7.9, 5.1)、
+#   dog3 卡在電梯走廊北端通中段走道的窄口 (−10.3, 15.6)——RPP 前瞻 1.2 m 時追蹤的弧線切過轉角、判定會撞而停住（路上沒柱子的 dog2 正常）
+#   → 前瞻 0.3～0.6 m、碰撞預看 1.0 → 0.5 s
+# 第三次（20261214_023423_demo）：碰撞警告 2409 → 100 次，但 dog3 照樣卡在電梯走廊北端的窄口 (−10.3, 15.6)（地圖量：1.58 m 寬）：
+#   半徑 0.45 m 的圓（直徑 0.9 m）兩邊只剩 0.34 m → 機身改成長方形 1.0 × 0.7 m（footprint 取代 robot_radius；伯宇：狗 0.7 m 寬）
+# 一隻狗的 Nav2 參數（2026-11-29，B 模式：真 Nav2＋運動學身體，docs/dog_nav2_b_mode.md）
+# 範本：itest 把 {ns}（v60、v60_1…）、{map}、{keepout}、{speed} 換掉，每隻狗寫一份。節點都在 /{ns} 底下；
+# TF 是全域的 /tf（身體 fake_nav_body.py --nav2 發 map → {ns}/odom → {ns}/base_link），frame 名稱帶 {ns}/ 前綴。
+# 只起需要的：地圖、禁區遮罩（KeepoutFilter）、規劃、控制、恢復動作、bt_navigator；沒有 AMCL（身體給的位置就是真值）、
+# 沒有感測器（場景的障礙物都在靜態地圖裡；別隻狗不當障礙，和方塊身體一樣）。
+# 第四次（20261214_025208_demo）：長方形機身也照樣卡（RPP 在柱子旁、窄口就是過不去）→ 2026-12-14 使用者把伯宇 8F 實際生效的 Nav2 參數
+#   放進 docs/reference/nav2_config_8f/ → 規劃器 SmacPlannerHybrid、控制器 MPPI（Omni）、機身、膨脹 0.8／cost_scaling 10、進度與到點檢查都照他的；
+#   座標框（{ns}/base_link、{ns}/odom）、別隻狗那一層（our others_layer，他的是 STVL）、禁區遮罩照我們的。
+#   要 ros-jazzy-nav2-mppi-controller、ros-jazzy-nav2-smac-planner（robot.Dockerfile）
+
+/{ns}/map_server:
+  ros__parameters:
+    yaml_filename: "{map}"
+    topic_name: map
+    frame_id: map
+
+/{ns}/filter_mask_server:
+  ros__parameters:
+    yaml_filename: "{keepout}"
+    topic_name: keepout_filter_mask
+    frame_id: map
+
+/{ns}/costmap_filter_info_server:
+  ros__parameters:
+    type: 0                        # 0 = keepout
+    filter_info_topic: costmap_filter_info
+    # 絕對名稱（2026-11-30）：costmap 照 filter info 裡的名稱訂閱，相對名稱會變成 /{ns}/local_costmap/… 找不到，
+    # log 一直「KeepoutFilter: Filter mask was not received」、禁區完全沒作用（狗走進 Z_HV_B、Z_HV_C）
+    mask_topic: /{ns}/keepout_filter_mask
+    base: 0.0
+    multiplier: 1.0
+
+/{ns}/planner_server:
+  ros__parameters:
+    # 2026-12-14：照伯宇 8F 實際生效的參數（docs/reference/nav2_config_8f/nav2_params_robot1_8f_effective.yaml）：SmacPlannerHybrid
+    expected_planner_frequency: 1.0
+    planner_plugins: ["GridBased"]
+    GridBased:
+      plugin: "nav2_smac_planner::SmacPlannerHybrid"
+      allow_primitive_interpolation: true
+      allow_unknown: false
+      angle_quantization_bins: 48
+      change_penalty: 0.2
+      downsample_costmap: false
+      downsampling_factor: 1
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 2.0
+      minimum_turning_radius: 0.35
+      motion_model_for_search: "REEDS_SHEPP"
+      non_straight_penalty: 1.05
+      reverse_penalty: 1.5
+      smooth_path: true
+      smoother:
+        max_iterations: 1000
+        tolerance: 1.0e-10
+        w_data: 0.2
+        w_smooth: 0.3
+      tolerance: 0.25
+
+/{ns}/controller_server:
+  ros__parameters:
+    # 2026-12-14：照伯宇 8F 的 MPPI（Omni 全向：狗可以橫移；fake_nav_body 本來就吃 vx、vy、wz）
+    controller_frequency: 20.0
+    odom_topic: /{ns}/odom
+    min_x_velocity_threshold: 0.05
+    min_y_velocity_threshold: 0.05
+    min_theta_velocity_threshold: 0.05
+    failure_tolerance: 0.3
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.5
+      movement_time_allowance: 5.0
+    general_goal_checker:
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.2
+      yaw_goal_tolerance: 0.3
+      stateful: true
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      motion_model: "Omni"
+      time_steps: 50
+      model_dt: 0.05
+      batch_size: 2000
+      temperature: 0.3
+      gamma: 0.1
+      open_loop: true
+      regenerate_noises: false
+      prune_distance: 5.0
+      transform_tolerance: 0.1
+      visualize: false
+      vx_max: {speed}            # 伯宇 8F 的有效值 1.5（itest 的狗速度）
+      vx_min: -1.0
+      vx_std: 0.5
+      vy_max: 1.0
+      vy_std: 0.5
+      wz_max: 1.0
+      wz_std: 0.5
+      ax_max: 0.6
+      ax_min: -0.6
+      ay_max: 0.6
+      ay_min: -0.6
+      az_max: 0.6
+      critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "GoalAngleCritic", "VelocityDeadbandCritic",
+                "PathAlignCritic", "PathFollowCritic", "PathAngleCritic", "PreferForwardCritic"]
+      ConstraintCritic: {enabled: true, cost_power: 1, cost_weight: 4.0}
+      CostCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, collision_cost: 1000000.0, consider_footprint: true,
+                   critical_cost: 300.0, near_goal_distance: 1.0, trajectory_point_step: 4}
+      GoalCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, threshold_to_consider: 0.5}
+      GoalAngleCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, threshold_to_consider: 0.5}
+      VelocityDeadbandCritic: {enabled: true, cost_power: 1, cost_weight: 1.0, deadband_velocities: [0.1, 0.1, 0.1]}
+      PathAlignCritic: {enabled: true, cost_power: 1, cost_weight: 10.0, max_path_occupancy_ratio: 0.1, offset_from_furthest: 5,
+                        threshold_to_consider: 0.5, trajectory_point_step: 2, use_path_orientations: true}
+      PathAngleCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, max_angle_to_furthest: 1.0, mode: 2,
+                        offset_from_furthest: 20, threshold_to_consider: 0.5}
+      PathFollowCritic: {enabled: true, cost_power: 1, cost_weight: 5.0, offset_from_furthest: 10, threshold_to_consider: 0.5}
+      PreferForwardCritic: {enabled: true, cost_power: 1, cost_weight: 1.0, threshold_to_consider: 0.5}
+
+/{ns}/local_costmap/local_costmap:
+  ros__parameters:
+    # 2026-12-09：StaticLayer 從 costmap 這一層讀 use_maximum（不是 plugin 底下）。原本寫在 keepout_layer 底下沒作用，
+    # 禁區遮罩那層用預設的覆寫，把靜態地圖的設備整張蓋掉 → 路徑直接穿過 TB2、TA5（itest 實測 global costmap 那格是 0）。
+    # 禁區縮小前整排變壓器都是禁區，看不出來
+    use_maximum: true
+    # 2026-12-13：5 → 20 Hz。兩隻狗 Nav2 交會擦近到 0.77 m（Z2）：別隻狗（others_layer）在 costmap 裡最多落後 0.2 s，
+    # 3 m/s 對向時差 1.2 m；20 Hz 時最多 0.05 s
+    update_frequency: 20.0
+    publish_frequency: 2.0
+    global_frame: {ns}/odom
+    robot_base_frame: {ns}/base_link
+    rolling_window: true
+    width: 12                     # 3 m/s 時 8 m 太小（RPP：costmap 裝不下目前速度的前瞻，2026-11-30）
+    height: 12
+    resolution: 0.05              # 8F：和地圖同（0.1 時掃描牆被重取樣變厚）
+    footprint: "[[0.45, 0.35], [0.45, -0.35], [-0.70, -0.35], [-0.70, 0.35]]"   # 伯宇 8F（基準點在前段：前 0.45、後 0.70、左右 0.35）
+    footprint_padding: 0.0        # 8F：室內窄，不加
+    transform_tolerance: 0.3
+    plugins: ["static_layer", "keepout_layer", "others_layer", "inflation_layer"]
+    static_layer:
+      plugin: "nav2_costmap_2d::StaticLayer"
+      map_topic: /{ns}/map
+      map_subscribe_transient_local: true
+    keepout_layer:
+      # 禁區（2026-11-30）：同一張遮罩（filter_mask_server 發 /{ns}/keepout_filter_mask，和地圖同一個格網）用 StaticLayer
+      # 載入、排在膨脹層前 → 膨脹層把禁區當致命障礙往外擴，路徑離禁區留機身的距離（KeepoutFilter 在所有層之後才套、
+      # 不會被膨脹，路徑貼邊）。和靜態地圖疊加取較大的：use_maximum 要設在 costmap 這一層（見上面），設在 plugin 底下沒作用
+      plugin: "nav2_costmap_2d::StaticLayer"
+      map_topic: /{ns}/keepout_filter_mask
+      map_subscribe_transient_local: true
+    others_layer:
+      # 別隻狗（2026-12-03）：身體依別隻狗的位置發的模擬光達 /{ns}/others_scan（fake_nav_body.py --others）。真狗有光達會看到彼此，
+      # 沒有這層時兩隻狗會穿過去（20261203_130045_demo 最近 0.15 m）。沒看到狗的方向回 inf，沿那束清掉舊的位置
+      plugin: "nav2_costmap_2d::ObstacleLayer"
+      observation_sources: others
+      others:
+        topic: /{ns}/others_scan
+        data_type: "LaserScan"
+        marking: true
+        clearing: true
+        inf_is_valid: true
+        obstacle_max_range: 7.5
+        raytrace_max_range: 8.0
+        max_obstacle_height: 2.0
+        expected_update_rate: 0.0
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      # 2026-12-09：0.7 → 1.2、cost_scaling 3.0 → 2.0，路徑離設備留多一點（狗擦過 TA5、TB2 的真正原因是 use_maximum 設錯層、
+      # 設備不在 costmap 裡，見上面；這個是順便留的餘裕）
+      cost_scaling_factor: 10.0     # 伯宇 8F
+      inflation_radius: 0.8         # 伯宇 8F
+
+/{ns}/global_costmap/global_costmap:
+  ros__parameters:
+    # 2026-12-09：StaticLayer 從 costmap 這一層讀 use_maximum（不是 plugin 底下）。原本寫在 keepout_layer 底下沒作用，
+    # 禁區遮罩那層用預設的覆寫，把靜態地圖的設備整張蓋掉 → 路徑直接穿過 TB2、TA5（itest 實測 global costmap 那格是 0）。
+    # 禁區縮小前整排變壓器都是禁區，看不出來
+    use_maximum: true
+    update_frequency: 1.0
+    publish_frequency: 1.0
+    global_frame: map
+    robot_base_frame: {ns}/base_link
+    resolution: 0.1
+    footprint: "[[0.45, 0.35], [0.45, -0.35], [-0.70, -0.35], [-0.70, 0.35]]"   # 伯宇 8F（基準點在前段：前 0.45、後 0.70、左右 0.35）
+    footprint_padding: 0.0        # 8F：和 local costmap 一致
+    track_unknown_space: false
+    transform_tolerance: 0.3
+    plugins: ["static_layer", "keepout_layer", "others_layer", "inflation_layer"]
+    static_layer:
+      plugin: "nav2_costmap_2d::StaticLayer"
+      map_topic: /{ns}/map
+      map_subscribe_transient_local: true
+    keepout_layer:
+      # 禁區（2026-11-30）：同一張遮罩（filter_mask_server 發 /{ns}/keepout_filter_mask，和地圖同一個格網）用 StaticLayer
+      # 載入、排在膨脹層前 → 膨脹層把禁區當致命障礙往外擴，路徑離禁區留機身的距離（KeepoutFilter 在所有層之後才套、
+      # 不會被膨脹，路徑貼邊）。和靜態地圖疊加取較大的：use_maximum 要設在 costmap 這一層（見上面），設在 plugin 底下沒作用
+      plugin: "nav2_costmap_2d::StaticLayer"
+      map_topic: /{ns}/keepout_filter_mask
+      map_subscribe_transient_local: true
+    others_layer:
+      # 別隻狗（2026-12-03）：身體依別隻狗的位置發的模擬光達 /{ns}/others_scan（fake_nav_body.py --others）。真狗有光達會看到彼此，
+      # 沒有這層時兩隻狗會穿過去（20261203_130045_demo 最近 0.15 m）。沒看到狗的方向回 inf，沿那束清掉舊的位置
+      plugin: "nav2_costmap_2d::ObstacleLayer"
+      observation_sources: others
+      others:
+        topic: /{ns}/others_scan
+        data_type: "LaserScan"
+        marking: true
+        clearing: true
+        inf_is_valid: true
+        obstacle_max_range: 7.5
+        raytrace_max_range: 8.0
+        max_obstacle_height: 2.0
+        expected_update_rate: 0.0
+    inflation_layer:
+      plugin: "nav2_costmap_2d::InflationLayer"
+      # 2026-12-09：0.7 → 1.2、cost_scaling 3.0 → 2.0，路徑離設備留多一點（狗擦過 TA5、TB2 的真正原因是 use_maximum 設錯層、
+      # 設備不在 costmap 裡，見上面；這個是順便留的餘裕）
+      cost_scaling_factor: 10.0     # 伯宇 8F
+      inflation_radius: 0.8         # 伯宇 8F
+
+/{ns}/behavior_server:
+  ros__parameters:
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0
+    behavior_plugins: ["spin", "backup", "wait"]
+    spin:
+      plugin: "nav2_behaviors::Spin"
+    backup:
+      plugin: "nav2_behaviors::BackUp"
+    wait:
+      plugin: "nav2_behaviors::Wait"
+    local_frame: {ns}/odom
+    global_frame: map
+    robot_base_frame: {ns}/base_link
+    transform_tolerance: 0.3
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 1.0
+    min_rotational_vel: 0.4
+    rotational_acc_lim: 3.2
+
+/{ns}/bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: {ns}/base_link
+    odom_topic: /{ns}/odom
+    bt_loop_duration: 10
+    # 2026-12-08（itest 20261208_211321_demo）：巡邏中被插單時，取消舊目標後 controller_server 超過 1 s 才確認新的 follow_path，
+    # bt_navigator 就回 FAILURE（狗 BT 報 NAV_FAILED、60 s 不出價，入侵的 rear 沒人接、整組降級）。負載高（3 套 Nav2＋Gazebo
+    # 兩台錄影鏡頭）時常見 → 放寬（原本 20、1000 ms）
+    default_server_timeout: 500
+    wait_for_service_timeout: 5000
+    navigators: ["navigate_to_pose", "navigate_through_poses"]
+    navigate_to_pose:
+      plugin: "nav2_bt_navigator::NavigateToPoseNavigator"
+    navigate_through_poses:
+      plugin: "nav2_bt_navigator::NavigateThroughPosesNavigator"
+
+/{ns}/lifecycle_manager_navigation:
+  ros__parameters:
+    autostart: true
+    bond_timeout: 0.0
+    node_names: ["map_server", "filter_mask_server", "costmap_filter_info_server", "planner_server",
+                 "controller_server", "behavior_server", "bt_navigator"]

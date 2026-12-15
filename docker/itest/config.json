@@ -20,6 +20,43 @@
   },
 
   "worlds": {
+    "8f": {
+      "_說明": "8F 室內場（2026-12-13，docs/sim_8f_plan.md；python3 docker/itest/itest.py demo --world 8f --scenario <8f_*> --dog nav2）：伯宇 09-15 掃描的 Nav2 地圖擠出的牆（docker/gz/gen_pgm_world.py）。使用者 12/13：1 台無人機（uav_ids）、3 隻狗（照伯宇 8f_layout 的 robot1～3：大廳南半、大廳北半、電梯走廊）；無人機外觀縮小（uav_visual_scale，只縮 visual，飛行模型照舊 x500）、起降點 PAD_1 (3, 15)、飛 2 m 高（牆 3.2 m）、1 m/s。牆：無人機用 site-config/8f/map.yaml 的格子地圖繞行（離牆 0.5 m），狗用同一張地圖的 Nav2。固定監視器照伯宇的 6 台（cam_coverage：地面 2.4～25 m 看得到，牆會擋，fixed_camera.py --map）。巡邏點都量過起降點、狗的出生點走得到（大廳東北角 x 20～28、y 18～20 與 (10, 5) 走不到）",
+      "uav_ids": [1],
+      "spawn_origin": [3.0, 15.0],
+      "spawn_spacing": 2.0,
+      "spawn_offsets": [[0.0, 0.0]],
+      "altitude": 2.0,
+      "speed": 1.0,
+      "bat_drain": 1800,
+      "uav_visual_scale": 0.5,
+      "_uav_size說明": "2026-12-15（使用者：室內改用 250 級的無人機，整機約 0.38 m）：外觀與碰撞 x500 × 0.5（scale_model_visuals.py；螺旋槳的碰撞拿掉，機身方塊半對角約 0.125 m），飛行模型照舊 x500；uav_adapter 的室內繞行離牆 grid_clearance 0.5 → 0.35 m。0.5 m 時大廳往西的門（8f_layout 的 clear_rects 挖開約 0.9～1 m、牆加厚後可用約 0.75 m）關死，A* 從建築外面繞約 100 m（20261214 兩輪無人機都沒到現場）；建築裡的路最多只能留 0.35 m。試過 0.3 m＋只縮外觀：x500 原本的碰撞（含螺旋槳，外緣約 0.39 m）繞大廳柱子時撞上、翻機（20261215_140055、141743）。巡邏點 H1 (8, 5) → (7, 3.5)、H2 (24, 5) → (24, 3.5)：原本在大廳兩根方柱（x 8.7～9.7、19.7～20.7，y 4.74～5.69）那一排上，H1 → H2 的直線穿過柱子、繞行貼著柱子 0.35 m 飛（20261215_143915、145555 空中離牆最近 0.25 m）；挪到柱子南邊後這段直線離牆 1.24 m",
+      "demo": {
+        "exec_args": "-p grid_clearance:=0.35",
+        "fixed_cameras": [
+          {"id": "cam1", "x": 2.0, "y": 18.3, "radius": 25.0, "min_range": 2.4, "yaw_deg": 0.0, "fov_deg": 90.0},
+          {"id": "cam2", "x": 31.3, "y": 12.0, "radius": 25.0, "min_range": 2.4, "yaw_deg": 180.0, "fov_deg": 90.0},
+          {"id": "cam3", "x": -1.0, "y": -5.5, "radius": 25.0, "min_range": 2.4, "yaw_deg": 45.0, "fov_deg": 90.0},
+          {"id": "cam4", "x": -14.2, "y": 12.7, "radius": 25.0, "min_range": 2.4, "yaw_deg": 270.0, "fov_deg": 90.0},
+          {"id": "cam5", "x": -12.8, "y": 0.6, "radius": 25.0, "min_range": 2.4, "yaw_deg": 180.0, "fov_deg": 90.0},
+          {"id": "cam6", "x": -10.1, "y": 17.5, "radius": 25.0, "min_range": 2.4, "yaw_deg": 0.0, "fov_deg": 90.0}
+        ],
+        "timeout": 600.0,
+        "timeout_min": 600.0,
+        "return_wait": 120.0,
+        "area": [1.0, 31.0, -5.0, 28.0],
+        "keep_out": []
+      },
+      "dog_start": {"v60": [3.0, 8.0], "v60_1": [3.0, 22.0], "v60_2": [-14.6, 9.5]},
+      "uav_patrol": {
+        "1": [{"name": "H1", "x": 7.0, "y": 3.5}, {"name": "H2", "x": 24.0, "y": 3.5}, {"name": "H3", "x": 28.0, "y": 10.0}, {"name": "H4", "x": 15.0, "y": 20.0}]
+      },
+      "dog_patrol": {
+        "v60": [[6.0, 5.0], [24.0, 5.0], [24.0, 12.0], [6.0, 12.0]],
+        "v60_1": [[6.0, 14.0], [18.0, 14.0], [18.0, 22.0], [6.0, 22.0]],
+        "v60_2": [[-14.5, 8.0], [-14.0, 12.0], [-8.6, 16.8]]
+      }
+    },
     "yard": {
       "spawn_origin": [-40.0, -30.0],
       "spawn_spacing": 5.0,

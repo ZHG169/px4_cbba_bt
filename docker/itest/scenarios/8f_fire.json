@@ -1,0 +1,22 @@
+{
+  "_說明": "8F 火警（2026-12-14，取代 12/13 的大廳入侵：大廳不是管制區）。python3 docker/itest/itest.py demo --world 8f --scenario 8f_fire --seed 7 --dog nav2。火點照伯宇 8f_layout 的 fire1 (−15.3, 1.3)：電梯走廊南口，cam4、cam5 都看得到 → fire_response → 無人機從大廳飛過去盯火（optional）、一隻狗站開 2.5 m 確認。fleet_caps：無人機要 indoor_flight",
+  "fleet_caps": {
+    "1": [
+      "indoor_flight"
+    ]
+  },
+  "fires": [
+    {
+      "name": "F1",
+      "x": -15.3,
+      "y": 1.3,
+      "at": 30
+    }
+  ],
+  "timeout": 600,
+  "zoom": {
+    "x": -12.0,
+    "y": 5.0,
+    "width": 30
+  }
+}

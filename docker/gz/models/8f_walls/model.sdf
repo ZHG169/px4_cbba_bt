@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<sdf version="1.9"><model name="8f_walls"><static>true</static><link name="link">
+  <collision name="c"><geometry><mesh><uri>model://8f_walls/meshes/walls.obj</uri></mesh></geometry></collision>
+  <visual name="v"><geometry><mesh><uri>model://8f_walls/meshes/walls.obj</uri></mesh></geometry>
+    <material><ambient>0.8 0.8 0.78 1</ambient><diffuse>0.8 0.8 0.78 1</diffuse>
+      <pbr><metal><albedo_map>model://8f_walls/materials/textures/wall.png</albedo_map><metalness>0.0</metalness><roughness>0.9</roughness></metal></pbr></material></visual>
+</link></model></sdf>
