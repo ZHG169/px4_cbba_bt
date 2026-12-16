@@ -283,14 +283,38 @@ sim8f() {
                 no_result "${OUT}/itest_${sc}.log"
                 rep=$(grep -o '報告：[^ ]*report.md' "${OUT}/itest_${sc}.log" | tail -1 | sed 's/報告：//')
                 say "--- ${sc}：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/itest_${sc}.log" | tail -1 | sed 's/；報告.*//') ${rep}"
-                grep -E '^\s+[✓✗·] (E1|E2|A1|T1|Z1|Z2|Z3|D5|D7|L1) ' "${OUT}/itest_${sc}.log" | cut -c1-500 | tee -a "${SUMMARY}"
+                grep -E '^\s+[✓✗·] (E1|E2|A1|U2|T1|Z1|Z2|Z3|D5|D7|L1) ' "${OUT}/itest_${sc}.log" | cut -c1-500 | tee -a "${SUMMARY}"
             done ;;
         *) say "不認得的步驟 ${st}" ;;
         esac
     done
 }
 
+# ---------- 11 弱網換新流程（2026-12-15）：閘道注入角色組（TaskSpec、Group Commit）的掉包梯度，和舊流程對照 ----------
+#   bash docker/itest/test.sh netgw            新流程（loss --dogs 3 --via-gateway）→ 舊流程（loss --dogs 3），同樣的掉包率與次數
+#   NETGW_STEPS="new"、LOSS_LEVELS="0,30,70"（預設）、LOSS_TRIALS=20（預設）、GROUP_SIZE=3（預設；1 = 單獨任務）
+#   一輪（3 個掉包率 × 20 次）約 25～30 分鐘；兩個流程約 1 小時
+netgw() {
+    local steps="${NETGW_STEPS:-new old}"
+    say "=== 11 弱網換新流程：${steps}（掉包 ${LOSS_LEVELS:-0,30,70}，每級 ${LOSS_TRIALS:-20} 次）"
+    for st in ${steps}; do
+        local extra=""
+        case "${st}" in
+        new) extra="--via-gateway --group-size ${GROUP_SIZE:-3}" ;;
+        old) extra="" ;;
+        *) say "不認得的步驟 ${st}"; continue ;;
+        esac
+        # shellcheck disable=SC2086
+        python3 "${REPO}/docker/itest/itest.py" loss --dogs 3 --levels "${LOSS_LEVELS:-0,30,70}" --trials "${LOSS_TRIALS:-20}" \
+            ${extra} --kill-existing > "${OUT}/netgw_${st}.log" 2>&1
+        no_result "${OUT}/netgw_${st}.log"
+        say "--- ${st}：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/netgw_${st}.log" | tail -1 | sed 's/；報告.*//') $(grep -o '報告：[^ ]*' "${OUT}/netgw_${st}.log" | tail -1)"
+        grep -E '^\s+[✓✗·] L[0-9IX]+D? ' "${OUT}/netgw_${st}.log" | cut -c1-600 | tee -a "${SUMMARY}"
+    done
+}
+
 case "${STAGE}" in
+    netgw) netgw ;;
     unit) unit ;;
     shared) shared ;;
     itest) itest ;;
@@ -302,6 +326,6 @@ case "${STAGE}" in
     batch1213) batch1213 ;;
     sim8f) sim8f ;;
     all) unit && shared && itest ;;
-    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network|batch1213|sim8f]"; exit 1 ;;
+    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network|batch1213|sim8f|netgw]"; exit 1 ;;
 esac
 say "=== SUMMARY 寫在 ${SUMMARY}"

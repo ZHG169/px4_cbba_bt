@@ -1159,10 +1159,22 @@ class LossSuite(CommSuite):
     每次試驗從「三台都沒有任務、再等 idle_gap 秒」開始（掉包時確認完成要 1～3 s）；收尾把這次的任務全部做完
     （含排在路徑後面的）。開始時不乾淨的試驗不計；收不了尾時停止這個掉包率（2026-10-12 第一次量測：
     只收拾看得到持有者的任務，排在後面的留下來變成執行中、沒人回報，之後每一次都被它卡住）
+
+    --via-gateway（2026-12-15，2-1b 的新流程）：任務不再由機器人自己建（new_task），改由閘道（cbba_gcs，機號 200）注入
+    角色組，每個角色帶 TaskSpec（go_to → inspect）。每 group_size 個任務（照上面的擺法，相鄰的理論執行者不同台，空地混合）
+    組成一件事：同一個 incident、role_index、all_or_nothing、distinct。所以多了 TASK_SPEC（沒收齊不發 current_task）、
+    Group Commit（同組都有得標者、穩定 1 s 才各自提交）兩段要在掉包下完成。閘道的 mesh 也一起掉包（tc 套在 cbba_gcs）。
+    多量：派出（注入 → 那台真的收到 current_task；含等 TaskSpec、等同組湊齊；只算每台路徑上的第一個，排在後面的要等前一個做完）、
+    「5 s 內派出」（全部派出 ≤ 5 s 而且沒有重複認領）。建立者只有閘道（2-1b：機器人的偵測送閘道，不自己建任務）
     """
 
-    def __init__(self, env, run, only, levels, trials, delay, jitter, idle_gap=3.0, tasks=9, window=10.0, fresh=True):
+    def __init__(self, env, run, only, levels, trials, delay, jitter, idle_gap=3.0, tasks=9, window=10.0, fresh=True,
+                 via_gateway=False, group_size=3):
         super().__init__(env, run, only)
+        self.via_gateway = via_gateway
+        self.group_size = min(3, max(1, group_size))     # 角色名稱只有 team_a～c
+        self.gcs = env.cfg["group"]["container"]
+        self.inject_fail = 0
         self.fresh = fresh            # 每個掉包率重新啟動 cbba_node（2026-10-27）
         self.levels, self.trials, self.delay, self.jitter = levels, trials, delay, jitter
         self.idle_gap = idle_gap
@@ -1203,9 +1215,85 @@ class LossSuite(CommSuite):
             out.append((owner, creator, x + 2.5 * math.cos(a), y + 2.5 * math.sin(a), ttype))
         return out
 
+    def tc(self, loss, delay=50, jitter=30):
+        """--via-gateway：閘道（cbba_gcs）的 mesh 也一起掉包（tc 只影響送出方向，每個容器都要設）"""
+        super().tc(loss, delay, jitter)
+        if self.via_gateway:
+            if loss is None:
+                self.env.exec(self.gcs, "mesh_tc.sh clear")
+            else:
+                self.env.exec(self.gcs, f"mesh_tc.sh set {loss} {delay} {jitter}", check=True)
+
+    def start_gateway(self):
+        """閘道：config 的 group.gateway_start（註冊表照用：TaskSpec 檢查），拿掉 site_dir（comm 的位置是抽象的 (0, 0)、(0, 20)…，
+        不是 yard 的場域，不檢查區域）。每次啟動世代 + 1（state_dir），task_id 不會和上一次重複"""
+        g = self.env.cfg["group"]
+        state = f"{self.run.cout}/gw_state"
+        cmd = re.sub(r" -p site_dir:=\S+", "", g["gateway_start"].format(state_dir=state))
+        tag = getattr(self, "log_tag", "")
+        self.env.exec(self.gcs, f"mkdir -p {state}; exec " + self.env.reg(cmd) + self.env.cbba_extra(), detach=True,
+                      log=f"{self.run.cout}/node_gcs{tag}.log")
+        ok = self.run.until(lambda: self.env.exec(self.gcs, "ros2 service list 2>/dev/null | grep -q '^/gcs/inject_task$'")
+                            .returncode == 0, 30, step=1.0)
+        return ok is not None
+
+    def stop_gateway(self):
+        self.env.pkill(self.gcs, self.env.cfg["group"]["gateway_stop_pattern"])
+        self.run.until(lambda: not self.env.running(self.gcs, self.env.cfg["group"]["gateway_stop_pattern"]), 10.0)
+
+    def inject_batch(self, k, level, layout):
+        """--via-gateway：把這次試驗的任務照 group_size 分組，一次注入（gcs_inject.py）。
+        回傳 {task_id: (理論執行者, 種類)}、這批最後一個被閘道接受的時刻、這批最早到最晚接受差多久"""
+        reqs, meta = [], {}
+        for j, (o, _creator, x, y, ty) in enumerate(layout):
+            gi, ri = divmod(j, self.group_size)
+            count = min(self.group_size, len(layout) - gi * self.group_size)
+            ground = ty != 1
+            steps = [{"action": "go_to", "location": {"x": round(float(x), 2), "y": round(float(y), 2)}},
+                     {"action": "inspect", "params": {"duration_s": 5.0}}]
+            name = f"g{gi}r{ri}"
+            # 角色名稱要是 task_types.yaml 登記過的（閘道有註冊表時拒絕不認得的）：用「一件事派多台」的 team_a～c
+            req = {"name": name, "incident_id": f"loss_{level}_{k}_{gi}", "role": f"team_{'abc'[ri]}" if count > 1 else "",
+                   "revision": 1, "platform": 2 if ground else 1,
+                   "required_capabilities": GcsPipeline.GROUND if ground else GcsPipeline.AIR,
+                   # 優先級照舊型任務的對應（火警 P0、空中巡檢 P2、地面巡檢 P3）
+                   "priority": {1: 2, 2: 0, 3: 3}[ty], "position": {"x": float(x), "y": float(y)},
+                   "value": 100.0, "service_time_s": 5.0, "spec": json.dumps({"steps": steps}, separators=(",", ":"))}
+            if count > 1:
+                req.update(role_index=ri, role_count=count, all_or_nothing=True, distinct_agent_set=(1 << count) - 1)
+            reqs.append(req)
+            meta[name] = (o, ty)
+        path = os.path.join(self.run.out, f"inject_L{level}_{k + 1}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(reqs, f, ensure_ascii=False)
+        r = self.env.exec(self.gcs, f"python3 {self.env.to_container(os.path.join(HERE, 'gcs_inject.py'))} "
+                          f"{self.env.to_container(path)}")
+        owner, t_acc = {}, []
+        for line in r.stdout.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("accepted") and d.get("task_id"):
+                owner[int(d["task_id"])] = meta[d["name"]]
+                if d.get("t_resp"):
+                    t_acc.append(d["t_resp"])
+            elif "name" in d or "error" in d:
+                self.inject_fail += 1
+                print(f"    注入失敗：{d}")
+        if len(owner) < len(layout):
+            print(f"    注入只成功 {len(owner)}／{len(layout)} 個：{r.stderr.strip()[-300:]}")
+        # t0 ＝ 這批最後一個被接受的時刻：收斂、派出都從全部注入完才算（服務剛連上時偶爾要重送，2026-12-15 冒煙測試晚了 5 s）
+        spread = max(t_acc) - min(t_acc) if t_acc else 0.0
+        if spread > 0.5:
+            print(f"    注入這批前後差 {spread:.2f} s（有請求重送）")
+        return owner, (max(t_acc) if t_acc else time.time()), spread
+
     def restart_all(self):
         """三台 cbba_node 全部關掉再開（全新的 session、不記得之前的任務），等到都上線"""
         run, ids = self.run, self.env.ids
+        if self.via_gateway:               # 閘道也重開（新的世代、不記得之前的任務）
+            self.stop_gateway()
         for v in ids:
             self.stop_node(v)
         run.until(lambda: not any(self.env.running(self.env.uav(v), self.env.node_pattern(v))
@@ -1215,6 +1303,8 @@ class LossSuite(CommSuite):
             run.paths.pop(v, None)
         for v in ids:
             self.start_node(v)
+        if self.via_gateway:
+            self.start_gateway()
         run.until(lambda: all(v in run.assigned for v in ids), self.cfg["comm"]["warmup"] + 15)
         run.sleep(self.cfg["comm"]["warmup"])
 
@@ -1269,10 +1359,17 @@ class LossSuite(CommSuite):
         t0 = time.time()
         owner = {}                               # 任務 → 理論上的執行者
         ttype = {}                               # 任務 → 種類（1 空中、2 火警、3 巡檢）
-        for o, creator, x, y, ty in self.layout(k):
-            tid, _ = self.new_task(x, y, creator=creator, task_type=ty if self.env.dogs else None)
-            owner[tid] = o
-            ttype[tid] = ty
+        spread = 0.0
+        if self.via_gateway:
+            got_ids, t0, spread = self.inject_batch(k, level, self.layout(k))   # t0：這批全部被閘道接受的時刻
+            for tid, (o, ty) in got_ids.items():
+                owner[tid] = o
+                ttype[tid] = ty
+        else:
+            for o, creator, x, y, ty in self.layout(k):
+                tid, _ = self.new_task(x, y, creator=creator, task_type=ty if self.env.dogs else None)
+                owner[tid] = o
+                ttype[tid] = ty
         tasks = list(owner)
         expect = {v: sum(o == v for o in owner.values()) for v in ids}
 
@@ -1326,6 +1423,16 @@ class LossSuite(CommSuite):
                     for t in tasks)
         conv = t_conv - t0 if t_conv is not None else None
         corr = t_corr - t0 if t_corr is not None else None
+        # 派出（2026-12-15）：注入 → 第一次真的出現在某台的 current_task（新流程含等 TaskSpec、等同組湊齊）。
+        # 只算每台路徑上的第一個（排在後面的要等前一個做完才派，和網路無關；冒煙測試每台 2 個時只派出 6／12）
+        heads = {next((t for t in run.paths.get(v, []) if t in owner), None) for v in ids} - {None}
+        first = {}
+        for (tt, _u, task, _v) in run.history:
+            if task in heads and tt >= t0 and task not in first:
+                first[task] = tt - t0
+        disp = sorted(first.values())
+        disp_med = disp[len(disp) // 2] if disp else None
+        disp_all = max(disp) if heads and len(disp) == len(heads) else None
 
         t1 = time.time()
         leftover = self.close_all(tasks, timeout=30.0 + 5.0 * len(tasks))   # 每台依序做完路徑上的幾個
@@ -1334,7 +1441,7 @@ class LossSuite(CommSuite):
         rel = [self.released[t] - self.done_at[t] for t in tasks if t in self.released and t in self.done_at]
         clo = [self.closed_at[t] - self.done_at[t] for t in tasks if t in self.closed_at and t in self.done_at]
         rel_s, close_s = med(rel), med(clo)
-        batch_s = max(self.closed_at.values()) - t1 if len(self.closed_at) == len(tasks) else None
+        batch_s = max(self.closed_at.values()) - t1 if tasks and len(self.closed_at) == len(tasks) else None
         # 完成後又派：回報完成之後，這個任務又出現在某台的 current_task（2026-10-27 修正：原本和量測當下的路徑比，
         # 完成後其他任務重新規劃、換台是正常的，被算成「又派」）
         reassigned = sum(any(task == t and tt > self.done_at[t] for (tt, _, task, _) in run.history)
@@ -1355,6 +1462,11 @@ class LossSuite(CommSuite):
                    batch_s=round(batch_s, 3) if batch_s is not None else "", reassigned_after_done=reassigned,
                    cross_type=cross, ground_tasks=sum(ty != 1 for ty in ttype.values()),
                    agents="/".join(self.env.name(v) for v in ids),
+                   via_gateway=int(self.via_gateway), group_size=self.group_size if self.via_gateway else 1,
+                   inject_spread_s=round(spread, 3),
+                   dispatch_median_s=round(disp_med, 3) if disp_med is not None else "",
+                   dispatch_all_s=round(disp_all, 3) if disp_all is not None else "",
+                   dispatched_5s=int(disp_all is not None and disp_all <= 5.0 and dup == 0),
                    tx_window_s=self.tx_window, tx_vehicles=len(tx_ok),
                    tx_total_bytes=tx_sum[0] if tx_sum[0] is not None else "",
                    tx_retry_bytes=tx_sum[1] if tx_sum[1] is not None else "",
@@ -1367,7 +1479,10 @@ class LossSuite(CommSuite):
         print(f"    {level:>3}% #{k + 1:<3} 送達 " + (f"{known_s:.2f} s" if known_s is not None else
                                                     f"{row['known_pct']:.0f}%（{fmt_counts(known)}）") +
               f"　分配 {fmt_counts(got)}（理論 {fmt_counts(expect)}" + (f"，非最近 {wrong}" if wrong else "") + "）" +
-              f"　收斂 {mark}　重複 {dup}　完成→撤下 " + (f"{rel_s:.2f} s" if rel_s is not None else "—") +
+              f"　收斂 {mark}　重複 {dup}" +
+              (f"　派出 " + (f"{len(heads)} 個都 {disp_all:.2f} s" if disp_all is not None else f"{len(disp)}／{len(heads)}")
+               if self.via_gateway else "") +
+              "　完成→撤下 " + (f"{rel_s:.2f} s" if rel_s is not None else "—") +
               "、→全隊確認 " + (f"{close_s:.2f} s" if close_s is not None else "—") +
               (f"　完成後又派 {reassigned}" if reassigned else "") + (f"　跨能力 {cross}" if cross else "") +
               ("" if clean else "　（開始時還有任務，不計）") + (f"　做不完 {leftover}" if leftover else ""))
@@ -1377,6 +1492,9 @@ class LossSuite(CommSuite):
         env, run, res = self.env, self.run, self.res
         if not self.start_all():
             res.add("L0", "節點上線", "FAIL", "收不到各台的 assigned")
+            return
+        if self.via_gateway and not self.start_gateway():
+            res.add("L0", "閘道上線", "FAIL", "30 s 內沒有 /gcs/inject_task（node_gcs.log）")
             return
         run.sleep(self.cfg["comm"]["warmup"])
         rows, levels = [], []
@@ -1452,6 +1570,12 @@ class LossSuite(CommSuite):
                            reassigned=sum(r["reassigned_after_done"] for r in lv),
                            cross_type=sum(r["cross_type"] for r in lv), dogs=len(env.dogs),
                            mesh_kBps=round(sum(kbs) / len(kbs), 2) if kbs else None,
+                           via_gateway=int(self.via_gateway), group_size=self.group_size if self.via_gateway else 1,
+                           dispatch_rate_5s=sum(r["dispatched_5s"] for r in lv) / len(lv),
+                           dispatch_median=q(sorted(r["dispatch_median_s"] for r in lv if r["dispatch_median_s"] != ""), 0.5),
+                           dispatch_all_median=q(sorted(r["dispatch_all_s"] for r in lv if r["dispatch_all_s"] != ""), 0.5),
+                           dispatch_all_p90=q(sorted(r["dispatch_all_s"] for r in lv if r["dispatch_all_s"] != ""), 0.9),
+                           not_dispatched=sum(r["dispatch_all_s"] == "" for r in lv),
                            tx_kBps_median=q(txs, 0.5), tx_kBps_p90=q(txs, 0.9),
                            retry_kBps_median=q(rts, 0.5), retry_kBps_p90=q(rts, 0.9))
             levels.append(summary)
@@ -1459,6 +1583,7 @@ class LossSuite(CommSuite):
             ok = (level != 30 or summary["rate_5s"] >= 0.95) and not aborted and summary["cross_type"] == 0
             n_ground = lv[0].get("ground_tasks", 0)
             name = f"掉包 {level}%（延遲 {self.delay}±{self.jitter} ms，{self.n_tasks} 個任務" + \
+                (f"，閘道注入、每組 {self.group_size} 個角色（all-or-nothing）" if self.via_gateway else "") + \
                 (f"（空中 {self.n_tasks - n_ground}＋地面 {n_ground}），{len(env.uav_ids)} 架無人機＋{len(env.dogs)} 隻狗"
                  if env.dogs else "") + \
                 (f"，{self.params_tag()}" if self.params_tag() else "") + "）"
@@ -1486,8 +1611,18 @@ class LossSuite(CommSuite):
                      f"P90 {summary['tx_kBps_p90']:.2f}，其中重傳 {summary['retry_kBps_median']:.2f}／"
                      f"{summary['retry_kBps_p90']:.2f} kB/s" if summary["tx_kBps_median"] is not None else "") +
                     ("；**有任務做不完，提早停止**" if aborted else ""))
+            if self.via_gateway:
+                # 新流程（2026-12-15）：注入 → 真的派到 BT（current_task），含等 TaskSpec、同組湊齊。30% 照週計畫的 ≥ 95%
+                ok_d = summary["dispatch_rate_5s"] >= 0.95 and not aborted
+                res.add(f"L{level}D", name + "：派出（注入 → 每台路徑上的第一個任務到了它的 current_task）",
+                        ("PASS" if ok_d else "FAIL") if level == 30 else "INFO",
+                        f"5 s 內全部派出 {summary['dispatch_rate_5s'] * 100:.0f}%（{len(lv)} 次；而且沒有重複認領）、"
+                        f"全部派出中位數 {fmt(summary['dispatch_all_median'])}、P90 {fmt(summary['dispatch_all_p90'])}、"
+                        f"每個任務派出中位數 {fmt(summary['dispatch_median'])}、沒全部派出 {summary['not_dispatched']} 次")
             if aborted and not self.fresh:        # 沒有重新啟動時，留下的任務會干擾之後的掉包率
                 break
+        if self.inject_fail:
+            res.add("LI", "閘道注入", "FAIL", f"有 {self.inject_fail} 個任務注入失敗（看輸出的「注入失敗」、node_gcs.log）")
         if crashed:
             res.add("LX", "cbba_node 當掉", "FAIL", "、".join(f"{lv}% 第 {k} 次之後 uav{v}" for lv, k, v in crashed) +
                     "（node_uavN.log；--gdb 會印 backtrace）")
@@ -7235,6 +7370,10 @@ def main():
     ap.add_argument("--dogs", type=int, default=0,
                     help="comm、loss：加幾隻狗（2026-11-09，第 5 週空地 CBBA）：每隻在自己的容器 cbba_dogK 跑 cbba_node（UGV），"
                          "loss 的任務改成空中＋地面（火警、巡檢）混合；要先在 docker/.env 設 DOG_COUNT 並 ./start.sh")
+    ap.add_argument("--via-gateway", action="store_true",
+                    help="loss：任務由閘道（cbba_gcs）注入角色組、帶 TaskSpec（2026-12-15，2-1b 的新流程）；閘道的 mesh 也一起掉包")
+    ap.add_argument("--group-size", type=int, default=3,
+                    help="loss --via-gateway：每組幾個角色（all-or-nothing、不同載具）；1 = 單獨任務")
     ap.add_argument("--delay", type=int, default=50)
     ap.add_argument("--jitter", type=int, default=30)
     ap.add_argument("--hold", type=float, default=10.0)
@@ -7366,7 +7505,8 @@ def main():
     run = Run(env, out_dir, with_px4=args.suite in ("uav", "demo"))
     if args.suite == "loss":
         suite = LossSuite(env, run, only, [int(x) for x in args.levels.split(",") if x.strip()],
-                          args.trials, args.delay, args.jitter, tasks=args.tasks, fresh=not args.no_restart)
+                          args.trials, args.delay, args.jitter, tasks=args.tasks, fresh=not args.no_restart,
+                          via_gateway=args.via_gateway, group_size=args.group_size)
     elif args.suite == "demo":
         seed = args.seed if args.seed is not None else int(time.time()) % 10000
         scenario = None
@@ -7432,6 +7572,9 @@ def main():
         if args.suite in ("comm", "loss", "group"):
             for vid in env.ids:
                 env.exec(env.uav(vid), "mesh_tc.sh clear")
+        if args.suite == "loss" and getattr(suite, "via_gateway", False):
+            env.exec(suite.gcs, "mesh_tc.sh clear")
+            suite.stop_gateway()
         if args.suite == "demo" and (getattr(suite, "scenario", None) or {}).get("blackout"):
             # 情境檔的 100% 斷網（2026-11-09）：中途停掉時也要恢復，不然下一次測試的網路是斷的
             for c in dict.fromkeys([env.uav(v) for v in env.ids] + env.dog_containers()):
