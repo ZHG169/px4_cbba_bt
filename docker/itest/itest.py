@@ -1656,7 +1656,8 @@ class GroupSuite(CommSuite):
         → Planner 改成單狗確認 G7 → 那隻斷線、10 s 後別隻接手 G9 → 無人機恢復、兩隻狗被人工接管、剩下那隻也斷線 → 接手逾時才
         fallback G10 → 值班取消一個角色、連鎖撤銷 G11
       場景三 禁區＋協同排程＋優先級搶占（5）：禁狗區的觀察點由無人機接、限狗的被拒 G16 → 巡檢中的狗接下要等 UAV 觀測的地面角色
-        G17 → 唯一能做的狗被 P0 搶占、做完接回 P3 G13 → 同級搶占遲滯 G21A → 狗都被接管時的 P0 看門狗 G21B
+        G17 → 唯一能做的狗被 P0 搶占、做完接回 P3 G13 → 搶走 all-or-nothing 組裡的角色 G22A（別隻接走）、G22B（只有它能做、
+        做完接回）→ 同級搶占遲滯 G21A → 狗都被接管時的 P0 看門狗 G21B
       場景四 事件流水線（3，2-1 階段 1）：VLM 中信心只派 1 隻 E3 → 遺留物（P2）和火（P0）同時、只剩 1 隻狗先做火 E5 →
         同一區 5 件火警、上限 3 → 合併成區域巡查 E9
       L5＋L6 C 批另外加在場景一、二：小位移不重新拍賣 E6、事件依有效進度聚合 EP1（改版後退回）、EP2（接手後退回）
@@ -1741,6 +1742,89 @@ class GroupSuite(CommSuite):
         self.plan["vehicles"][str(vid)] = {"name": self.env.name(vid), "platform": "dog" if dog else "uav",
                                            "speed": speed}
 
+    def g22(self, code, only_d, d, caps, GROUND, dogs):
+        """G22A／G22B（2026-12-16）：all-or-nothing 的兩個角色 front、rear（distinct），d（只有它有 special 能力）拿 front 走在路上時，
+        來一個只有 d 能做的 P0 → d 改做 P0。
+          G22A（front 只要地面能力）：front 在 group_recovery_timeout 10 s 內由第三隻狗接走（不能是拿 rear 的）
+          G22B（front 也要 special 能力，只有 d 能做）：front 仍由 d 得標（排在 P0 後面；有得標者就不算沒人接），做完 P0 回來做
+        兩者都要：rear 一直由原本那隻拿著（沒被打斷）、front／rear 沒被關閉（整組沒取消）、沒有 fallback_request"""
+        run, env = self.run, self.env
+        inc = self.incident_name("g22b" if only_d else "g22a")
+        dx, dy = self.here(d)
+        other = [v for v in dogs if v != d]
+        ox, oy = self.here(other[0])
+        f_caps = caps if only_d else GROUND
+        # 擺法要讓 front 明確是 d 的、rear 明確是 other[0] 的（2026-12-16 第一次：front 放在 d 旁 20～35 m 的隨機點，剛好也離
+        # dog1 近，CBBA 加上 distinct 選了對調的分法，情境沒佈置起來）：front 離 d 10～15 m、其他狗都比 d 遠 10 m 以上；rear 同理
+        pos = {v: self.here(v) for v in dogs}
+
+        def closest(owner, margin=10.0):
+            return lambda x, y: all(math.dist((x, y), pos[v]) >= math.dist((x, y), pos[owner]) + margin
+                                    for v in dogs if v != owner)
+        def pick(owner, near, away=()):
+            for margin in (10.0, 5.0, 2.0):      # 狗擠在一起時找不到：放寬差距（spot 找不到會丟例外）
+                try:
+                    return self.spot(2, near=near, rmin=10, rmax=15, check=closest(owner, margin), away=away, gap=8.0)
+                except RuntimeError:
+                    continue
+            return self.spot(2, near=near, rmin=10, rmax=15, away=away, gap=8.0)
+        p_front = pick(d, (dx, dy))
+        p_rear = pick(other[0], (ox, oy), away=[p_front])
+        front = self.inject(inc, "front", 0, 2, 2, f_caps, *p_front, priority=2, all_or_nothing=True, distinct=0b11)
+        rear = self.inject(inc, "rear", 1, 2, 2, GROUND, *p_rear, priority=2, all_or_nothing=True, distinct=0b11)
+        hf, _ = self.wait_holder(front, 15)
+        hr, _ = self.wait_holder(rear, 15)
+        t_sw = h2 = t_back = None
+        rear_kept = front_open = no_fb = False
+        lat = None
+        if hf == d and hr not in (None, d):
+            run.sleep(3.0)                                   # 整組已提交、兩隻都在路上
+            hx, hy = self.here(d)
+            self.note(f"{code}: urgent P0 (needs special capability) while {env.name(d)} holds group role front", vehicle=d)
+            t0 = time.time()
+            # G22A：P0 的執行時間 120 s——d 做完 P0 才能回 front，時間折扣讓它對 front 的出價變低，front 由別隻接走才測得到
+            # （d 一直對 front 出價、排在 P0 後面是正常的 CBBA；P0 短時 d 可能仍是 front 的最高價，G22A 就驗不到「別台接走」）
+            p0 = self.inject(self.incident_name(code.lower() + "_p0"), "urgent_P0", 0, 1, 2, caps,
+                             *self.spot(2, near=(hx, hy), rmin=8, rmax=20), priority=0,
+                             service_time=30.0 if only_d else 120.0)
+            t_sw = run.until(lambda: run.assigned.get(d, (None,))[0] == p0, 10.0)
+            if t_sw is not None:
+                lat = t_sw - t0
+                if not only_d:
+                    h2, _ = self.wait_holder(front, 12, exclude=(d,))     # 10 s 恢復期限內別隻接走
+                run.sleep(2.0)
+                self.finish_role(p0)
+                if only_d:
+                    t_back = run.until(lambda: run.assigned.get(d, (None,))[0] == front, 20.0)
+            # rear：從注入到現在一直是同一隻拿著（history 裡 rear 只出現在 hr）
+            rear_kept = run.holders(rear) == [hr] and {u for (t, u, task, _) in run.history if task == rear} == {hr}
+            front_open = not self.closed_anywhere(front) and not self.closed_anywhere(rear)
+            no_fb = not self.fallback_for(inc)
+        unfinished = self.finish_any((front, rear), timeout=20.0)
+        if not (hf == d and hr not in (None, d)):
+            # 前提沒成立：不要印預設值（第一次印出「組被取消、fallback 有」，其實沒發生）
+            self.check(code, "搶走 all-or-nothing 組裡的角色", False,
+                       f"情境沒佈置起來：front → {env.name(hf) if hf else '沒人'}、rear → {env.name(hr) if hr else '沒人'}"
+                       f"（要 front 給 {env.name(d)}、rear 給別隻），沒測搶占", "setup failed")
+            return
+        if only_d:
+            ok = hf == d and t_sw is not None and t_back is not None and rear_kept and front_open and no_fb and not unfinished
+            how = (f"front 由 {env.name(d)} 在做完 P0 後接回" if t_back else "front 沒有回到原本那隻")
+        else:
+            ok = hf == d and t_sw is not None and h2 not in (None, d, hr) and rear_kept and front_open and no_fb \
+                and not unfinished
+            how = (f"front 由 {env.name(h2)} 接走" if h2 else "front 10 s 內沒人接走")
+        self.check(code, ("搶走 all-or-nothing 組裡的角色：只有原本那台能做 → 有得標者、整組不取消，做完 P0 接回" if only_d else
+                          "搶走 all-or-nothing 組裡的角色：別台在 10 s 恢復期限內接走，整組不取消、另一個角色不受影響"),
+                   ok,
+                   f"front → {env.name(hf) if hf else '沒人'}、rear → {env.name(hr) if hr else '沒人'}；" +
+                   (f"{lat:.2f} s 換成 P0；" if lat is not None else "沒換成 P0；") + how +
+                   f"；rear {'一直同一隻' if rear_kept else '被打斷或換人'}；組 {'沒被取消' if front_open else '被取消（錯）'}；"
+                   f"fallback {'沒有' if no_fb else '有（錯）'}" + (f"；{len(unfinished)} 個沒做完" if unfinished else ""),
+                   f"{env.name(d)} preempted for P0; " + ("front stayed with it and resumed" if only_d else
+                                                         f"front taken over by {env.name(h2) if h2 else 'nobody'}") +
+                   "; group kept", latency=round(lat, 3) if lat is not None else None)
+
     def special_dog(self):
         """G13 唯一能做 P0、P3 的狗（group.special_dog：機號與多宣告的能力）；設定裡沒有 → None"""
         sp = self.g.get("special_dog") or {}
@@ -1802,7 +1886,7 @@ class GroupSuite(CommSuite):
     SCENE_CODES = {
         "S1": ["G0", "G14", "G14D", "G8", "G4", "E6", "G1", "G3", "G2", "G6", "EP1", "G20", "G18", "G15", "G15R", "G19"],
         "S2": ["G12", "G5", "G7", "G9", "EP2", "G10", "G11"],
-        "S3": ["G16", "G17", "G13", "G21A", "G21B"],
+        "S3": ["G16", "G17", "G13", "G22A", "G22B", "G21A", "G21B"],
         "S4": ["E3", "E5", "E9"],
     }
 
@@ -3071,6 +3155,12 @@ class GroupSuite(CommSuite):
                        f"；P3 {'沒被關閉' if p3_open else '被關閉或沒測'}、之後由 {env.name(h3b) if h3b else '沒人'} 接回",
                        f"{env.name(d)} interrupted P3 for P0 in {t_sw - t0:.2f} s, then returned to P3"
                        if t_sw else "no preemption", latency=round(t_sw - t0, 3) if t_sw else None)
+
+            # ---------- 搶走 all-or-nothing 組裡的一個角色（G22A、G22B，2026-12-16）----------
+            # docs/cbba_scope_single_vs_team.md 第 4 節：搶占原本只驗過單一任務（G13、m3_preempt）。cb4_design.md：角色被搶走是
+            # 「暫時不完整」（撤銷、重新競標），閘道等 group_recovery_timeout_s 10 s；期間有人得標就算恢復、整組不取消
+            for code, only_d in (("G22A", False), ("G22B", True)):
+                self.g22(code, only_d, d, caps, GROUND, dogs)
 
             # ---------- 搶占遲滯（G21A）：同級 B1 沒超過 margin 不搶，B2 超過才搶 ----------
             MASK = 0b1100

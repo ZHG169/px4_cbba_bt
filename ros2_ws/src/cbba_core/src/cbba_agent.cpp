@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace cbba_core
 {
@@ -479,8 +480,51 @@ bool CbbaAgent::reevaluate(double now)
   if (new_path.size() == bundle_.size()) {
     path_ = new_path;
   }
+  changed = rebidDisplacedRoles(now) || changed;
 
   changed = buildBundle(now) || changed;
+  return changed;
+}
+
+// 團隊角色被搶占後重新出價（2026-12-16，itest group G22A；只管團隊，單一任務照舊）。
+// 上面照「加入 bundle 的順序」重算，比它晚加入、卻插到它前面的高優先級任務（搶占）不在算它時的路徑裡，
+// 出價一直是搶占前的值：別台明明比較適合（這台要先做完 P0），也贏不了這個過期的高價，角色就被卡住。
+// 這裡照現在完整的路徑（含搶占的任務）重算它的邊際價值，變低就降低出價（不會升高：照 CBBA 的出價不增）；
+// 別台出價比較高時，照消解規則接走。已接受（pinned）的不動
+bool CbbaAgent::rebidDisplacedRoles(double now)
+{
+  bool changed = false;
+  for (std::size_t b = 0; b < bundle_.size(); ++b) {
+    const TaskId id = bundle_[b];
+    const Task & task = tasks_.at(id);
+    if (task.ext.group_id == 0 ||
+      std::find(exec_.pinned.begin(), exec_.pinned.end(), id) != exec_.pinned.end())
+    {
+      continue;
+    }
+    const auto pos = std::find(path_.begin(), path_.end(), id);
+    if (pos == path_.end()) {
+      continue;
+    }
+    // 路徑上排在它前面、比它晚加入 bundle、優先級比它高的任務 → 它是被搶占擠到後面的
+    const bool displaced = std::any_of(path_.begin(), pos, [&](TaskId ahead) {
+        const auto ab = std::find(bundle_.begin(), bundle_.end(), ahead);
+        return ab != bundle_.end() && static_cast<std::size_t>(ab - bundle_.begin()) > b &&
+               taskPriority(tasks_.at(ahead)) > taskPriority(task);
+      });
+    if (!displaced) {
+      continue;
+    }
+    std::vector<TaskId> rest;
+    std::copy_if(path_.begin(), path_.end(), std::back_inserter(rest), [id](TaskId t) {return t != id;});
+    const Insertion ins = bestInsertion(state_, pathTasks(rest), task, now, params_, limitsFor(task, rest, now));
+    const double new_bid = ins.feasible ? std::max(0.0, ins.score) : 0.0;
+    const double old_bid = score(id);
+    if (new_bid < old_bid - params_.rebid_threshold * std::max(old_bid, params_.score_epsilon)) {
+      y_[id] = new_bid;
+      changed = true;
+    }
+  }
   return changed;
 }
 

@@ -230,3 +230,53 @@ TEST(ExecConstraints, FaultReleasesUnacceptedBids)
   EXPECT_EQ(dog.path(), std::vector<TaskId>{1});
   EXPECT_EQ(dog.winner(2), kNoAgent);
 }
+
+namespace
+{
+// 狗接下 first（還沒被搶占），回傳搶占前 first 的出價；之後來一個要做很久的火警（P0）把它擠到後面，
+// BT 接受火警（pinned 換成火警）後重新評估
+double preemptAfterAccepting(CbbaAgent & dog, const Task & first)
+{
+  dog.onTask(first, kNow);
+  ExecConstraints c;
+  c.pinned = {first.id};
+  c.active_pinned = true;
+  c.preemptible = true;
+  c.active_remaining = 40.0;
+  dog.setExecConstraints(c, kNow);
+  const double before = dog.score(first.id);
+  Task urgent = fire(2, 3, 0);
+  urgent.duration_sec = 300.0;          // 要做很久：做完才能回 first
+  dog.onTask(urgent, kNow + 1.0);
+  EXPECT_EQ(dog.path(), (std::vector<TaskId>{2, 1}));
+  c.pinned = {2};                       // BT 接受火警，first 的正式指派撤銷
+  // 被擠到後面的要等多久，核心看執行中任務的預估剩餘時間（active_remaining），不是任務的 duration_sec。
+  // 2026-12-16 第一次沿用 40 s：只延後約 40 s、出價只降約 4%（< rebid_threshold 10%），測不出來
+  c.active_remaining = 300.0;
+  dog.setExecConstraints(c, kNow + 2.0);
+  return before;
+}
+}  // namespace
+
+TEST(ExecConstraints, PreemptedGroupRoleRebidsWithTheNewPath)
+{
+  // 團隊角色（group_id ≠ 0）被 P0 搶占擠到後面：出價照現在的路徑（先做約 300 s 的火警）重算、變低，
+  // 別台比較適合時才接得走（2026-12-16 itest group G22A：原本一直是搶占前的出價，角色被卡住）
+  CbbaAgent dog(makeDog(), ScoringParams{});
+  Task role = patrol(1, 30, 0);
+  role.ext.group_id = 7;
+  role.ext.role_index = 0;
+  role.ext.role_count = 2;
+  const double before = preemptAfterAccepting(dog, role);
+  EXPECT_EQ(dog.winner(1), 50u);                     // 還在自己的 bundle（排在火警後面）
+  EXPECT_LT(dog.score(1), before * 0.9) << "before " << before << " after " << dog.score(1);
+}
+
+TEST(ExecConstraints, PreemptedSingleTaskKeepsItsBid)
+{
+  // 單一任務（group_id 0）不變：搶占後出價照舊（使用者 12/16：這次只改團隊）
+  CbbaAgent dog(makeDog(), ScoringParams{});
+  const double before = preemptAfterAccepting(dog, patrol(1, 30, 0));
+  EXPECT_EQ(dog.winner(1), 50u);
+  EXPECT_DOUBLE_EQ(dog.score(1), before);
+}

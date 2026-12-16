@@ -313,7 +313,18 @@ netgw() {
     done
 }
 
+# ---------- 12 搶走 all-or-nothing 組裡的角色（2026-12-16，docs/cbba_scope_single_vs_team.md 第 4 節）----------
+#   bash docker/itest/test.sh g22             group 場景三（--only S3：G16、G17、G13、G22A、G22B、G21A、G21B），約 5～8 分鐘
+g22() {
+    say "=== 12 搶走 all-or-nothing 組裡的角色（group 場景三）"
+    python3 "${REPO}/docker/itest/itest.py" group --dogs 3 --only S3 --kill-existing --no-video > "${OUT}/g22.log" 2>&1
+    no_result "${OUT}/g22.log"
+    say "--- group S3：$(grep -E '通過 [0-9]+、失敗 [0-9]+' "${OUT}/g22.log" | tail -1 | sed 's/；報告.*//') $(grep -o '報告：[^ ]*' "${OUT}/g22.log" | tail -1)"
+    grep -E '^\s+[✓✗·] (G13|G22A|G22B|G21A|G21B) ' "${OUT}/g22.log" | cut -c1-600 | tee -a "${SUMMARY}"
+}
+
 case "${STAGE}" in
+    g22) g22 ;;
     netgw) netgw ;;
     unit) unit ;;
     shared) shared ;;
@@ -326,6 +337,6 @@ case "${STAGE}" in
     batch1213) batch1213 ;;
     sim8f) sim8f ;;
     all) unit && shared && itest ;;
-    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network|batch1213|sim8f|netgw]"; exit 1 ;;
+    *) echo "用法：$0 [all|unit|shared|itest|load|nav2exp|layers|full|network|batch1213|sim8f|netgw|g22]"; exit 1 ;;
 esac
 say "=== SUMMARY 寫在 ${SUMMARY}"
